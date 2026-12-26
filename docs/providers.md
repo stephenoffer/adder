@@ -45,7 +45,9 @@ cannot amortize them. `adder` now prices an unknown provider as *no cache*,
 deliberately: between a report that is too cautious and one that is confidently
 wrong, this repo picks too cautious.
 
-**Automatic caching has no write premium, because it has no write decision.**
+**Automatic caching usually has no write premium, because it has no write
+decision.** OpenAI is the exception since GPT-6, at 1.25x input. adder charges a
+premium only where the catalog publishes a write rate above the input rate.
 An uncached prefix is billed as ordinary input and the cache happens as a side
 effect. Applying Anthropic's 1.25x to an OpenAI transcript invents a quarter of
 the write side of the bill. It also means "place a cache breakpoint" is not
@@ -75,6 +77,44 @@ the same question and gets a `ModelSpec` back, with `rate_provenance` saying
 which layer answered: `published`, `derived from <vendor>'s published
 multiplier`, or `MODELLED from a <vendor> default`. A number and the reason to
 believe it travel together.
+
+### The same model, bought from somebody else
+
+A model id often names who served it, and that decides the price.
+`groq/openai/gpt-oss-120b` used to be priced at the cheapest host on
+OpenRouter, $0.09 a million input tokens, where Groq charges $0.33. Claude on
+Bedrock, Vertex or Databricks had no price at all.
+
+`adder/pricing/data/offers.json` holds what 23 providers charge for what they
+serve themselves: 2,424 prices from [models.dev](https://models.dev) and
+[LiteLLM's price list](https://github.com/BerriAI/litellm). A price the two
+disagree on is dropped. One that only a single list has is kept, and the report
+names the list.
+
+| id | priced as |
+|---|---|
+| `groq/...`, `together_ai/...`, `fireworks_ai/...`, `azure/...`, `vertex_ai/...` | that provider's own price |
+| `us.anthropic.claude-opus-5-6-v1:0` | Bedrock's regional price, 1.1x list |
+| `global.anthropic...`, `claude-...@20250929`, `databricks-claude-...` | Anthropic's list price |
+| `kimi-k3` | its maker's price: gateways always write `vendor/model` |
+| `moonshotai/kimi-k3` | OpenRouter's price: that is OpenRouter's id |
+
+When the provider is known and its price for that model or region is not, the
+model is left unpriced and counted as unknown. A provider that is not in the list
+at all gets OpenRouter's price for the bare model. A few ids are spelled the same
+by OpenRouter and by the maker (`minimax/...`, `openai/...`), and those mean
+OpenRouter unless a log says who served the call. DeepSeek's own prices are
+missing because the two lists disagree on all of them, so a bare DeepSeek name
+still gets OpenRouter's price.
+
+Negotiated, committed-use and batch prices are not known here. To use your own,
+put a row in `.adder/catalog.json` in the project. A key and id with the provider
+in front price that provider's offer only; a bare name prices the bare model:
+
+```json
+{"schema": 1, "models": [{"key": "groq/my-model", "id": "groq/my-model",
+                          "inp": 0.2, "out": 0.5, "context": 131072}]}
+```
 
 ### Two data traps that were live
 

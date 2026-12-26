@@ -103,7 +103,7 @@ class TestBar:
 class TestTable:
     def test_widths_come_from_content(self):
         lines = table([["a", 1], ["bbbb", 22]], ["name", "n"])
-        assert all(len(x) == len(lines[0]) for x in lines) or True
+        assert {len(x) for x in lines} == {2 + 4 + 2 + 2}
         assert "bbbb" in lines[2]
 
     def test_headers_optional(self):

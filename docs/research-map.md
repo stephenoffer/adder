@@ -119,9 +119,9 @@ actually run, not the ones that flatter it.
   capacity is only cheap if being interrupted is survivable, and a transcript
   records exactly how much context an interruption would destroy. The
   conclusion did **not** match the hardware version, which is why building it
-  was worth it: measured on 87 real sessions, the discount dwarfs the rebuild
-  (breakeven at 13.3 interruptions per session) and a 2,000-token handoff
-  removes 1% of the loss rather than most of it. "Checkpointing is what makes
+  was worth it: measured on 4,379 real sessions, the discount dwarfs the rebuild
+  (breakeven at 13.1 interruptions per session) and a 2,000-token handoff
+  removes 2% of the loss rather than most of it. "Checkpointing is what makes
   preemptible capacity pay" holds only where the checkpoint is large relative
   to the state, and a handoff summary against a 500K context is not.
 - *Universal text-parameter optimisation.* The system prompt, CLAUDE.md and

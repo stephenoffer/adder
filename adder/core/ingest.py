@@ -51,12 +51,14 @@ have re-introduced a 1.25x premium nobody was charged.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
 from adder.core.trace import Turn
-from adder.pricing.registry import is_priced, provider_for
+from adder.pricing.catalog import self_hosted
+from adder.pricing.registry import is_priced, provider_for, sold_by
 
 # Format identifiers, in the order `sniff` tries them.
 CLAUDE_CODE = "claude-code"
@@ -65,10 +67,14 @@ OPENAI_CHAT = "openai-chat"
 OPENAI_RESPONSES = "openai-responses"
 GEMINI = "gemini"
 OTEL = "otel"
+OPENINFERENCE = "openinference"
+LITELLM = "litellm"
+LANGFUSE = "langfuse"
+HELICONE = "helicone"
 GENERIC = "generic"
 
 FORMATS = (CLAUDE_CODE, ANTHROPIC_API, OPENAI_CHAT, OPENAI_RESPONSES, GEMINI,
-           OTEL, GENERIC)
+           OTEL, OPENINFERENCE, LITELLM, LANGFUSE, HELICONE, GENERIC)
 
 
 def _int(v: Any) -> int:
@@ -89,7 +95,7 @@ def _int(v: Any) -> int:
         return 0
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     if f != f or f in (float("inf"), float("-inf")):
         return 0
@@ -172,12 +178,20 @@ def sniff(d: dict) -> str | None:
     if "usageMetadata" in d or "usage_metadata" in d:
         return GEMINI
 
-    # OTel: either a flat attribute dict or a span with one.
-    attrs = d.get("attributes") if isinstance(d.get("attributes"), dict) else d
-    if isinstance(attrs, dict) and any(
-        k.startswith("gen_ai.usage.") for k in attrs
-    ):
+    # Before the rest: each of these also carries a field a later test matches.
+    if "call_type" in d and "prompt_tokens" in d:
+        return LITELLM
+    if isinstance(_first(d, "usageDetails", "usage_details"), dict):
+        return LANGFUSE
+    if "prompt_cache_read_tokens" in d or "helicone_user" in d:
+        return HELICONE
+
+    # A trace span: its attributes flat, nested or in OpenTelemetry's own list.
+    attrs = _attributes(d)
+    if any(k.startswith(("gen_ai.usage.", "ai.usage.")) for k in attrs):
         return OTEL
+    if any(k.startswith("llm.token_count.") for k in attrs):
+        return OPENINFERENCE
 
     usage = d.get("usage")
     if isinstance(usage, dict):
@@ -295,10 +309,14 @@ def _from_openai_chat(d: dict) -> Usage | None:
     cached = _int(_sub(u, "prompt_tokens_details").get("cached_tokens"))
     reasoning = _int(_sub(u, "completion_tokens_details").get("reasoning_tokens"))
     cached = min(cached, prompt)          # a log that disagrees with itself
+    # OpenRouter reports writes, for the vendors that bill them. Inside the
+    # total like the reads, so they come out of it too. Absent means none billed.
+    written = min(_int(_sub(u, "prompt_tokens_details").get("cache_write_tokens")),
+                  prompt - cached)
     return Usage(
-        uncached_in=prompt - cached,
+        uncached_in=prompt - cached - written,
         cache_read=cached,
-        cache_write=0,                    # automatic caching: no write to price
+        cache_write=written,
         out=_int(_first(u, "completion_tokens")),
         thinking=reasoning,
         model=_first(d, "model") or "",
@@ -324,10 +342,12 @@ def _from_openai_responses(d: dict) -> Usage | None:
     cached = _int(_sub(u, "input_tokens_details").get("cached_tokens"))
     reasoning = _int(_sub(u, "output_tokens_details").get("reasoning_tokens"))
     cached = min(cached, inp)
+    written = min(_int(_sub(u, "input_tokens_details").get("cache_write_tokens")),
+                  inp - cached)
     return Usage(
-        uncached_in=inp - cached,
+        uncached_in=inp - cached - written,
         cache_read=cached,
-        cache_write=0,
+        cache_write=written,
         out=_int(_first(u, "output_tokens")),
         thinking=reasoning,
         model=_first(d, "model") or "",
@@ -414,39 +434,166 @@ def _from_gemini(d: dict) -> Usage | None:
     )
 
 
+# Where a span's counts sit. The dotted cache names are the current convention, the
+# underscored ones what came before it, and `ai.usage.*` the Vercel AI SDK's older spans.
+_OTEL_READ = ("gen_ai.usage.cache_read.input_tokens",)
+_OTEL_WRITE = ("gen_ai.usage.cache_write.input_tokens",
+               "gen_ai.usage.cache_creation.input_tokens")
 _OTEL_KEYS = {
-    "uncached_in": ("gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens"),
-    "cache_read": ("gen_ai.usage.cache_read_input_tokens",
-                   "gen_ai.usage.cached_input_tokens"),
-    "cache_write": ("gen_ai.usage.cache_creation_input_tokens",),
-    "out": ("gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens"),
-    "thinking": ("gen_ai.usage.reasoning_tokens",),
+    "uncached_in": ("gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens",
+                    "ai.usage.inputTokens", "ai.usage.promptTokens"),
+    "cache_read": (*_OTEL_READ, "gen_ai.usage.cache_read_input_tokens",
+                   "gen_ai.usage.cached_input_tokens",
+                   "ai.usage.inputTokenDetails.cacheReadTokens",
+                   "ai.usage.cachedInputTokens"),
+    "cache_write": (*_OTEL_WRITE, "gen_ai.usage.cache_creation_input_tokens",
+                    "ai.usage.inputTokenDetails.cacheWriteTokens"),
+    "out": ("gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens",
+            "ai.usage.outputTokens", "ai.usage.completionTokens"),
+    "thinking": ("gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.reasoning_tokens",
+                 "ai.usage.outputTokenDetails.reasoningTokens", "ai.usage.reasoningTokens"),
 }
+# Spans that add up the calls beneath them. Counting one bills those calls twice. Beside
+# these, the convention leaves `invoke_*` open for whatever a framework calls its entry point.
+_OTEL_SUMS = frozenset({"create_agent", "agent_step", "execute_tool"})
+_OPENINFERENCE_SUMS = frozenset({"AGENT", "CHAIN"})
+# The convention's provider names that the price lists spell another way.
+_OTEL_PROVIDERS = {"aws.bedrock": "amazon-bedrock", "gcp.vertex_ai": "google-vertex",
+                   "gcp.gemini": "google", "azure.ai.openai": "azure",
+                   "azure.ai.inference": "azure", "x_ai": "xai", "moonshot_ai": "moonshotai"}
+# The name a trace of nothing but sums is counted under. See `iter_turns`.
+SUMS_ONLY = "trace-totals-only"
+
+
+def _attributes(d: dict) -> dict:
+    """A span's attributes under flat dotted names, however the exporter wrote them.
+
+    Three ways are in use: a flat object, a nested one (Phoenix), and the list of
+    `{"key", "value": {"intValue": "12"}}` pairs that OpenTelemetry's JSON uses.
+    """
+    a = d.get("attributes")
+    if isinstance(a, list):
+        flat = {}
+        for kv in a:
+            if isinstance(kv, dict) and isinstance(kv.get("key"), str):
+                v = kv.get("value")
+                flat[kv["key"]] = next(iter(v.values()), None) if isinstance(v, dict) else v
+        return flat
+    if not isinstance(a, dict):
+        # Phoenix's table export puts the word in front of every column.
+        return {k.removeprefix("attributes."): v for k, v in d.items() if isinstance(k, str)}
+    flat = {k: v for k, v in a.items() if not isinstance(v, dict)}
+    # Only the branches a count or a name can be in. The rest is prompts.
+    for top in ("llm", "gen_ai", "session", "openinference"):
+        todo = [(top, a[top])] if isinstance(a.get(top), dict) else []
+        while todo:
+            at, branch = todo.pop()
+            for k, v in branch.items():
+                if isinstance(v, dict):
+                    todo.append((f"{at}.{k}", v))
+                else:
+                    flat.setdefault(f"{at}.{k}", v)
+    return flat
+
+
+def _span_id(d: dict) -> str:
+    context = d.get("context") if isinstance(d.get("context"), dict) else {}
+    return str(_first(d, "span_id", "spanId") or context.get("span_id")
+               or d.get("context.span_id") or "")
+
+
+def _trace_id(d: dict) -> str:
+    context = d.get("context") if isinstance(d.get("context"), dict) else {}
+    return str(_first(d, "trace_id", "traceId") or context.get("trace_id")
+               or d.get("context.trace_id") or "")
+
+
+def _is_sum(d: dict) -> bool:
+    """Is this span a total of other spans, rather than a call?"""
+    a = _attributes(d)
+    kind = _first(a, "openinference.span.kind") or d.get("span_kind")
+    does, sdk = str(a.get("gen_ai.operation.name") or ""), str(a.get("ai.operationId") or "")
+    return (does in _OTEL_SUMS or does.startswith("invoke_")
+            # The AI SDK: `ai.generateText` outside, `ai.generateText.doGenerate` inside.
+            or (sdk.startswith("ai.") and ".do" not in sdk)
+            or (isinstance(kind, str) and kind.upper() in _OPENINFERENCE_SUMS))
+
+
+def _sold(model: Any, provider: Any) -> str:
+    """A span's model, priced as the provider the span names."""
+    if isinstance(provider, str):
+        provider = _OTEL_PROVIDERS.get(provider.lower(), provider)
+    return _served({"model": model}, provider, "model")
+
+
+def _out_of_total(inp: int, read: int, write: int) -> int:
+    """Input with the cache taken out, where the convention puts the cache inside it.
+
+    Conventions are written with SHOULD. A total smaller than its own parts was
+    written by something that leaves them out, and is already the answer.
+    """
+    return inp - read - write if inp >= read + write else inp
 
 
 def _from_otel(d: dict) -> Usage | None:
-    """OpenTelemetry GenAI semantic conventions.
+    """OpenTelemetry GenAI semantic conventions, and the Vercel AI SDK's own names.
 
-    The convention does not say whether `gen_ai.usage.input_tokens` includes
-    the cached part, and instrumentations differ, because each one mirrors the
-    SDK underneath it. So the provider decides: for the vendors whose native
-    field overlaps, the cached count is subtracted; for the rest it is not.
-    Guessing uniformly in either direction would be wrong for half the corpus.
+    The current convention names the cached part `cache_read.input_tokens` and says
+    the input total includes it, and includes what was written to the cache. It used
+    to say neither. This reader knew only the older spelling
+    `cache_read_input_tokens`, so on a current trace it saw no cache at all and
+    priced every cached token as fresh input, up to ten times what it cost.
+
+    Under an older name nobody says which way it was counted, and
+    instrumentations differ, because each one mirrors the SDK underneath it. There
+    the provider decides: for the vendors whose native field overlaps, the cached
+    count is subtracted; for the rest it is not.
     """
-    a = d.get("attributes") if isinstance(d.get("attributes"), dict) else d
-    got = {}
-    for field, keys in _OTEL_KEYS.items():
-        got[field] = _int(_first(a, *keys))
-    model = _first(a, "gen_ai.response.model", "gen_ai.request.model") or ""
-    if _overlaps(model):
+    if _is_sum(d):
+        return None
+    a = _attributes(d)
+    got = {field: _int(_first(a, *keys)) for field, keys in _OTEL_KEYS.items()}
+    model = _first(a, "gen_ai.response.model", "gen_ai.request.model",
+                   "ai.response.model", "ai.model.id") or ""
+    fresh = a.get("ai.usage.inputTokenDetails.noCacheTokens")
+    if fresh is not None:
+        got["uncached_in"] = _int(fresh)
+    elif _first(a, *_OTEL_READ, *_OTEL_WRITE) is not None:
+        got["uncached_in"] = _out_of_total(got["uncached_in"], got["cache_read"],
+                                           got["cache_write"])
+    elif _overlaps(model):
         got["uncached_in"] = max(0, got["uncached_in"] - got["cache_read"])
     return Usage(
         **got,
-        model=model,
-        msg_id=_first(a, "gen_ai.response.id") or _first(d, "span_id", "spanId") or "",
+        model=_sold(model, _first(a, "gen_ai.provider.name", "gen_ai.system")),
+        msg_id=_first(a, "gen_ai.response.id", "ai.response.id") or _span_id(d),
         ts=_ts(d),
         session=_first(a, "gen_ai.conversation.id", "session.id"),
-        effort=str(_first(a, "gen_ai.request.reasoning_effort") or ""),
+        effort=str(_first(a, "gen_ai.request.reasoning.level",
+                          "gen_ai.request.reasoning_effort") or ""),
+    )
+
+
+def _from_openinference(d: dict) -> Usage | None:
+    """OpenInference spans: Arize Phoenix, and what its instrumentations send elsewhere.
+
+    `llm.token_count.prompt` is the whole prompt, cache reads and writes included. Its
+    Anthropic instrumentation adds them to a count that leaves them out. An
+    `AGENT` or `CHAIN` span with counts is a sum of the calls under it.
+    """
+    if _is_sum(d):
+        return None
+    a = _attributes(d)
+    read = _int(_first(a, "llm.token_count.prompt_details.cache_read",
+                       "llm.token_count.prompt_details.cache_input"))
+    write = _int(a.get("llm.token_count.prompt_details.cache_write"))
+    return Usage(
+        uncached_in=_out_of_total(_int(a.get("llm.token_count.prompt")), read, write),
+        cache_read=read, cache_write=write,
+        out=_int(a.get("llm.token_count.completion")),
+        thinking=_int(a.get("llm.token_count.completion_details.reasoning")),
+        model=_sold(a.get("llm.model_name"), a.get("llm.provider")),
+        msg_id=_span_id(d), ts=_ts(d), session=_first(a, "session.id"),
     )
 
 
@@ -488,12 +635,135 @@ def _from_generic(d: dict) -> Usage | None:
     )
 
 
+_LOCAL = re.compile(r"https?://(?:localhost|127\.|0\.0\.0\.0|\[::1\]|host\.docker\.internal"
+                    r"|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)")
+
+
+def _served(d: dict, provider: Any, *names: str) -> str:
+    """The model id with its provider in front, so it gets that provider's price."""
+    model = _first(d, *names)
+    if not isinstance(model, str) or not model:
+        return ""
+    prov = provider.lower() if isinstance(provider, str) else ""
+    base = d.get("api_base")
+    if isinstance(base, str) and _LOCAL.match(base):
+        return f"local/{model}"
+    if prov and self_hosted(f"{prov}/x"):
+        return f"{prov}/{model}"        # a bare name would borrow the hosted price
+    return (sold_by(prov, model) if prov else None) or model
+
+
+def _object(v: Any) -> dict:
+    """A mapping some exports write as a JSON string."""
+    if isinstance(v, str):
+        try:
+            v = json.loads(v)
+        except (ValueError, RecursionError):
+            return {}
+    return v if isinstance(v, dict) else {}
+
+
+def _from_litellm(d: dict) -> Usage | None:
+    """A row of LiteLLM's spend log, or one of its logging callbacks.
+
+    LiteLLM converts every provider to OpenAI's convention, Anthropic included:
+    `prompt_tokens` holds the cache reads and the writes. The columns alone do
+    not say how much of it was cached; `metadata.usage_object` does. An answer
+    LiteLLM served from its own cache reached no provider and cost nothing.
+    """
+    if str(d.get("cache_hit")).lower() == "true":
+        return None
+    u = _sub(_object(d.get("metadata")), "usage_object")
+    prompt = _int(d.get("prompt_tokens"))
+    detail = _sub(u, "prompt_tokens_details")
+    read = min(prompt, _int(_first(u, "cache_read_input_tokens")
+                            or detail.get("cached_tokens")))
+    write = min(prompt - read, _int(_first(u, "cache_creation_input_tokens")
+                                    or _first(detail, "cache_creation_tokens",
+                                              "cache_write_tokens")))
+    # Anthropic's own split, which LiteLLM renames. A 1h write costs 1.6x a 5m one.
+    hour = _anthropic_hour(u)
+    if hour is None:
+        hour = _anthropic_hour({"cache_creation": _sub(detail, "cache_creation_token_details")})
+    began = d.get("startTime")
+    return Usage(
+        uncached_in=prompt - read - write, cache_read=read, cache_write=write,
+        cache_write_1h=hour, out=_int(d.get("completion_tokens")),
+        thinking=_int(_sub(u, "completion_tokens_details").get("reasoning_tokens")),
+        model=_served(d, d.get("custom_llm_provider"), "model"),
+        msg_id=_first(d, "request_id", "id") or "",
+        ts=_ts({"created": began} if isinstance(began, (int, float)) else d),
+        session=_first(d, "session_id", "trace_id"),
+    )
+
+
+def _from_langfuse(d: dict) -> Usage | None:
+    """A Langfuse observation. Every usage key is its own bucket; none overlap.
+
+    So reasoning is added to the output, where OpenAI's own record already has
+    it inside. The keys are whatever the caller sent, hence the match by word.
+    """
+    got = dict.fromkeys(("in", "read", "write", "hour", "out", "think"), 0)
+    usage = _sub(d, "usageDetails") or _sub(d, "usage_details")
+    for key, v in usage.items():
+        k, n = str(key).lower(), _int(v)
+        if "cache" in k:
+            if "creat" in k or "write" in k:
+                got["write"] += n
+                got["hour"] += n if "1h" in k else 0
+            else:
+                got["read"] += n
+        elif k.startswith(("input", "prompt")):
+            got["in"] += n
+        elif k.startswith(("output", "completion")) or "reasoning" in k:
+            got["out"] += n
+            got["think"] += n if "reasoning" in k else 0
+    # OpenAI's own names mean Langfuse stored that record as it came: totals.
+    if "prompt_tokens" in usage:
+        got["in"] = max(0, got["in"] - got["read"] - got["write"])
+    if "completion_tokens" in usage:
+        got["out"] -= got["think"]
+    return Usage(
+        uncached_in=got["in"], cache_read=got["read"], cache_write=got["write"],
+        cache_write_1h=got["hour"] or None, out=got["out"], thinking=got["think"],
+        model=_first(d, "model", "providedModelName", "provided_model_name") or "",
+        msg_id=_first(d, "id") or "", ts=_ts(d),
+        session=_first(d, "sessionId", "session_id", "traceId", "trace_id"),
+    )
+
+
+def _from_helicone(d: dict) -> Usage | None:
+    """A Helicone request, with the cache out of the prompt and reasoning out of
+    the completion.
+
+    Except when nothing is left after taking them out: Helicone then falls back to
+    the provider's own total, which is exactly the part it took out.
+    """
+    prompt, out = _int(d.get("prompt_tokens")), _int(d.get("completion_tokens"))
+    read = _int(d.get("prompt_cache_read_tokens"))
+    write = _int(d.get("prompt_cache_write_tokens"))
+    think = _int(d.get("reasoning_tokens"))
+    return Usage(
+        uncached_in=0 if prompt == read + write else prompt,
+        cache_read=read, cache_write=write,
+        out=out if out == think else out + think, thinking=think,
+        model=_served(d, d.get("provider"), "response_model", "model", "request_model"),
+        msg_id=_first(d, "request_id") or "",
+        ts=_first(d, "request_created_at") or _ts(d),
+        session=_sub(d, "request_properties").get("Helicone-Session-Id"),
+    )
+
+
 _ADAPTERS = {
+    LITELLM: _from_litellm,
+    LANGFUSE: _from_langfuse,
+    HELICONE: _from_helicone,
     ANTHROPIC_API: _from_anthropic_api,
     OPENAI_CHAT: _from_openai_chat,
     OPENAI_RESPONSES: _from_openai_responses,
     GEMINI: _from_gemini,
     OTEL: _from_otel,
+    OPENINFERENCE: _from_openinference,
     GENERIC: _from_generic,
 }
 
@@ -509,15 +779,17 @@ def _ts(d: dict) -> str | None:
         v = d.get(k)
         if isinstance(v, str) and v:
             return v
-    for k in ("created", "created_at", "start_time_unix_nano"):
+    for k in ("created", "created_at", "start_time_unix_nano", "startTimeUnixNano"):
         v = d.get(k)
+        if isinstance(v, str) and v.isascii() and v.isdigit() and len(v) <= 20:
+            v = int(v)                  # JSON has no 64-bit integer, so OTLP quotes it
         if isinstance(v, (int, float)) and v > 0:
             from datetime import datetime, timezone
-            secs = float(v)
-            # OTel records nanoseconds; anything this large is not seconds.
-            if secs > 1e17:
-                secs /= 1e9
             try:
+                secs = float(v)
+                # OTel records nanoseconds; anything this large is not seconds.
+                if secs > 1e17:
+                    secs /= 1e9
                 return datetime.fromtimestamp(secs, tz=timezone.utc).isoformat()
             except (OverflowError, OSError, ValueError):
                 return None
@@ -607,6 +879,35 @@ def turn_from(d: dict, *, session: str, project: str = "",
 def iter_records(path: Path) -> Iterator[dict]:
     """Yield JSON objects from a `.json` or `.jsonl` file.
 
+    An envelope yields what is in it. See `_unwrap`.
+    """
+    for row in _objects(path):
+        yield from _unwrap(row)
+
+
+def _unwrap(row: dict) -> Iterator[dict]:
+    """The records inside an envelope, or the row itself when it is not one.
+
+    `{"data": [...]}` is an API response saved whole, as Langfuse and Helicone return
+    it. `{"resourceSpans": [...]}` is a batch from an OpenTelemetry collector's file
+    exporter: spans in scopes in resources, many calls to a line.
+    """
+    def dicts(v: Any) -> Iterator[dict]:
+        return (x for x in (v if isinstance(v, list) else ()) if isinstance(x, dict))
+
+    if isinstance(row.get("resourceSpans"), list):
+        for resource in dicts(row["resourceSpans"]):
+            for scope in dicts(resource.get("scopeSpans")):
+                yield from dicts(scope.get("spans"))
+    elif isinstance(row.get("data"), list) and sniff(row) is None:
+        yield from dicts(row["data"])
+    else:
+        yield row
+
+
+def _objects(path: Path) -> Iterator[dict]:
+    """Each object in the file, as written.
+
     Handles the three shapes these logs actually come in: one object per line,
     a top-level array, and a single object. A file that is none of them yields
     nothing rather than raising -- a malformed log should degrade one file, not
@@ -623,16 +924,17 @@ def iter_records(path: Path) -> Iterator[dict]:
                 if isinstance(row, dict):
                     yield row
             return
-        except (json.JSONDecodeError, ValueError):
+        except (ValueError, RecursionError):
             return
     saw = False
-    for line in text.splitlines():
+    # Not `splitlines`, which also cuts at a U+2028 inside a string and loses the record.
+    for line in text.split("\n"):
         line = line.strip()
         if not line:
             continue
         try:
             row = json.loads(line)
-        except (json.JSONDecodeError, ValueError):
+        except (ValueError, RecursionError):
             continue
         if isinstance(row, dict):
             saw = True
@@ -645,7 +947,7 @@ def iter_records(path: Path) -> Iterator[dict]:
     if not saw and stripped.startswith("{"):
         try:
             row = json.loads(text)
-        except (json.JSONDecodeError, ValueError):
+        except (ValueError, RecursionError):
             return
         if isinstance(row, dict):
             yield row
@@ -680,10 +982,15 @@ def iter_turns(path: Path, *, fmt: str | None = None,
     # calls is not the one being replaced. `trace.iter_file` learned the same
     # lesson; this is that fix, applied to the foreign-log reader.
     at: dict[str, int] = {}
+    called: set[str] = set()            # traces with a call in them
+    summed: dict[str, None] = {}        # traces with a total in them, in order
     for d in iter_records(path):
         t = turn_from(d, session=path.stem, project=project, fmt=fmt)
         if t is None:
+            if sniff(d) in (OTEL, OPENINFERENCE) and _is_sum(d):
+                summed[_trace_id(d)] = None
             continue
+        called.add(_trace_id(d))
         if not admit(t, skip_unknown=skip_unknown, unknown=unknown):
             continue
         if not t.msg_id:
@@ -699,6 +1006,13 @@ def iter_turns(path: Path, *, fmt: str | None = None,
             # original ordering survives.
             order[at[t.msg_id]] = t
             best[t.msg_id] = t
+    for trace in (x for x in summed if x not in called):
+        # The only count for this trace is a total over calls the file does not hold. Left
+        # out in silence it reads as no usage, so it is counted as a turn adder cannot price.
+        t = Usage(model=SUMS_ONLY, msg_id=f"{SUMS_ONLY}:{trace}").to_turn(
+            session=path.stem, project=project)
+        if admit(t, skip_unknown=skip_unknown, unknown=unknown):
+            yield t
     yield from order
 
 
@@ -754,11 +1068,12 @@ def _head_records(path: Path, n: int) -> Iterator[dict]:
                     continue
                 try:
                     row = json.loads(line)
-                except (json.JSONDecodeError, ValueError):
+                except (ValueError, RecursionError):
                     continue
                 if isinstance(row, dict):
-                    count += 1
-                    yield row
+                    for r in _unwrap(row):
+                        count += 1
+                        yield r
                 elif isinstance(row, list):
                     for r in row:
                         if isinstance(r, dict):

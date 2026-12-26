@@ -226,32 +226,27 @@ than picked:
 
 | floor | fires | gate | refusals | prevented | overhead | net | calls that parse a transcript |
 |---|---|---|---|---|---|---|---|
-| 2,000 | 15 | $0.25 | 278 | $166 | $3.17 | $182 | 1.4% |
-| 800 | 60 | $0.25 | 757 | $283 | $9.80 | $303 | 15.7% |
-| 800 | 60 | $0.10 | 2,242 | $490 | $25.40 | $487 | 8% |
-| **800** | **200** | **$0.10** | **2,421** | **$517** | **$27.45** | **$513** | **8%** |
-| 800 | 1,000 | $0.10 | 2,448 | $523 | $27.79 | $519 | 8% |
-| 300 | 200 | $0.10 | 4,590 | $677 | $51.54 | $651 | 39% |
+| 2,000 | 15 | $0.25 | 855 | $328 | $3.72 | $338 | 15% |
+| 800 | 60 | $0.25 | 892 | $341 | $3.94 | $352 | 46% |
+| 800 | 60 | $0.10 | 7,039 | $969 | $31.84 | $957 | 45% |
+| **800** | **200** | **$0.10** | **8,177** | **$1,121** | **$37.85** | **$1,107** | **45%** |
+| 800 | 1,000 | $0.10 | 8,177 | $1,121 | $37.85 | $1,107 | 45% |
+| 300 | 200 | $0.10 | 8,178 | $1,121 | $37.88 | $1,107 | 65% |
 
-These figures were replayed before the guard kept a separate memory per
-subagent. That replay pooled a subagent's reads with its parent's, so it
-booked refusals of reads the other context had never made. Re-run on this
-machine's current history (43,592 calls) at the shipped `full` thresholds,
-separating contexts moved prevented spend from $1,397 to $830 and the net from
-$1,418 to $791. Treat the table as an upper bound until it is re-measured.
+Replayed over 595,470 calls from sessions that cost $50,817. Until December 2026 the guard
+priced a call at its 90th-percentile size, about twice what calls came to, and as if
+it stayed in context until the session ended, when a compaction drops most of it
+long before. The shipped row said $7,919 that way.
 
-The $0.25 gate is not a threshold on this lever at all. It exists to stop the
-guard *interrupting* over small change, and a refusal is not an interruption,
-so under enforcement it comes down to $0.10 and finds $200 more. The 15-fire
-ceiling was sized for a guard that talks; one that redirects can afford 200,
-which is worth $26 and costs no latency. Past 200 the curve is flat.
+Still read it as an upper bound. It takes a refusal's whole saving as collected and
+does not charge the turn that issues the replacement call. `adder bench`, which
+does, puts delegating large reads at about $0 here.
 
-The floor is the only real trade in the table, and it trades latency for money
-instead of being a free choice: 300 finds $138 more and takes the share of
-tool calls that stop to parse a transcript from 8% to 39%. 800 ships because a
-hook people uninstall saves nothing, which is the same argument the guard
-applies to its own sentences, and because that ratio is a property of one
-workload.
+The $0.25 gate exists to stop the guard *interrupting* over small change, and a
+refusal is not an interruption, so under enforcement it comes down to $0.10. The
+15-fire ceiling was sized for a guard that talks; one that redirects can afford 200,
+and past 200 nothing more is found. A floor under 800 finds nothing more either, and
+looks up the transcript on 65% of calls instead of 45%.
 
 Which is the whole reason `adder auto on --full --tune` exists: it re-runs the
 sweep against your transcripts and writes the best point, preferring the

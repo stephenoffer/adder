@@ -12,7 +12,11 @@ Every fixture is synthetic and follows the shape of the real files.
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
+
+import pytest
 
 from adder.core import harness, ingest, native, settings
 from adder.core.filters import root_of
@@ -364,3 +368,208 @@ class TestLookupsStayCheap:
         assert native.has_sessions(root)           # remembered for the process
         native.forget_latest_model()
         assert not native.has_sessions(root)
+
+
+# --------------------------------------------------------------------------
+# Qwen Code, OpenCode's database, and cache writes
+# --------------------------------------------------------------------------
+
+def _tokens(inp=1_200, out=300, read=40_000, write=2_000):
+    return {"input": inp, "output": out, "reasoning": 50,
+            "cache": {"read": read, "write": write}}
+
+
+def _opencode_db(path: Path, *, v1=(), v2=(), v2_ids=()) -> Path:
+    """`v1`/`v2` are (message id, session id, data). `v2_ids` were imported."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE session (id TEXT, directory TEXT)")
+        db.execute("CREATE TABLE message (id TEXT, session_id TEXT, time_created INT, data TEXT)")
+        for i, (mid, sid, data) in enumerate(v1):
+            db.execute("INSERT INTO session VALUES (?, '/Users/jo/app')", (sid,))
+            db.execute("INSERT INTO message VALUES (?, ?, ?, ?)", (mid, sid, i, data))
+        if v2 or v2_ids:
+            db.execute("CREATE TABLE session_v2 (id TEXT, directory TEXT)")
+            db.execute("CREATE TABLE session_message "
+                       "(id TEXT, session_id TEXT, type TEXT, seq INT, data TEXT)")
+            for sid in v2_ids:
+                db.execute("INSERT INTO session_v2 VALUES (?, '/Users/jo/app')", (sid,))
+            for i, (mid, sid, data) in enumerate(v2):
+                db.execute("INSERT INTO session_message VALUES (?, ?, 'assistant', ?, ?)",
+                           (mid, sid, i, data))
+        db.commit()
+    return path
+
+
+V1 = json.dumps({"role": "assistant", "modelID": "qwen3-coder", "providerID": "openrouter",
+                 "tokens": _tokens()})
+V2 = json.dumps({"model": {"id": "qwen3-coder", "providerID": "openrouter"},
+                 "tokens": _tokens()})
+
+
+class TestOpenCodeDatabase:
+    def test_a_version_one_database_reads_like_the_files_did(self, tmp_path):
+        p = _opencode_db(tmp_path / "opencode.db", v1=[
+            ("m1", "s1", V1), ("m2", "s1", json.dumps({"role": "user"})), ("m3", "s1", "{bad")])
+        (t,) = list(iter_file(p))
+        assert (t.uncached_in, t.cache_read, t.cache_write, t.out) == (1_200, 40_000, 2_000, 300)
+        assert (t.session, t.project) == ("s1", "-Users-jo-app")
+
+    def test_an_imported_session_is_not_counted_twice(self, tmp_path):
+        """Version 2 copies the old rows and leaves them in place."""
+        p = _opencode_db(tmp_path / "opencode.db",
+                         v1=[("m1", "s1", V1), ("m9", "never-imported", V1)],
+                         v2=[("n1", "s1", V2)], v2_ids=["s1"])
+        got = load_sessions(p, use_cache=False)
+        assert {k: len(s.turns) for k, s in got.items()} == {"s1": 1, "never-imported": 1}
+
+    def test_reading_leaves_nothing_beside_the_database(self, tmp_path):
+        p = _opencode_db(tmp_path / "opencode.db", v1=[("m1", "s1", V1)])
+        with closing(sqlite3.connect(p)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+        before = p.read_bytes()
+        assert len(list(iter_file(p))) == 1
+        assert [f.name for f in tmp_path.iterdir()] == ["opencode.db"]
+        assert p.read_bytes() == before
+
+    def test_rows_still_in_the_write_ahead_log_are_seen(self, tmp_path):
+        p = _opencode_db(tmp_path / "opencode.db", v1=[("m1", "s1", V1)])
+        with closing(sqlite3.connect(p)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            assert len(load_sessions(p, use_cache=True)["s1"].turns) == 1
+            db.execute("INSERT INTO message VALUES ('m2', 's1', 9, ?)", (V1,))
+            db.commit()
+            assert len(load_sessions(p, use_cache=True)["s1"].turns) == 2
+
+    def test_a_lone_log_file_does_not_make_it_write_an_index(self, tmp_path):
+        """A copied backup can have `-wal` and no `-shm`; a plain open makes one."""
+        src = _opencode_db(tmp_path / "live" / "opencode.db", v1=[("m1", "s1", V1)])
+        copy = tmp_path / "copy"
+        copy.mkdir()
+        with closing(sqlite3.connect(src)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("INSERT INTO message VALUES ('m2', 's1', 9, ?)", (V1,))
+            db.commit()
+            for end in ("", "-wal"):
+                (copy / f"opencode.db{end}").write_bytes(Path(f"{src}{end}").read_bytes())
+        list(iter_file(copy / "opencode.db"))
+        assert sorted(f.name for f in copy.iterdir()) == ["opencode.db", "opencode.db-wal"]
+
+    def test_a_forked_session_does_not_bill_its_history_again(self, tmp_path):
+        call = {**json.loads(V1), "time": {"created": 1_766_000_000_000}}
+        later = {**call, "time": {"created": 1_766_000_060_000}}
+        p = _opencode_db(tmp_path / "opencode.db", v1=[
+            ("m1", "s1", json.dumps(call)), ("m7", "fork", json.dumps(call)),
+            ("m8", "fork", json.dumps(later))])
+        assert len(list(iter_file(p))) == 2
+
+    def test_the_newest_model_keeps_its_provider(self, tmp_path):
+        """Without it a model served by vLLM here is the hosted one, at its price."""
+        mine = {**json.loads(V1), "providerID": "vllm", "modelID": "openai/gpt-oss-120b"}
+        p = _opencode_db(tmp_path / "opencode.db", v1=[("m1", "s1", json.dumps(mine))])
+        assert native.latest_model(p) == ""
+
+    def test_it_is_found_and_named(self, isolated_home):
+        p = _opencode_db(isolated_home / ".local" / "share" / "opencode" / "opencode.db",
+                         v1=[("m1", "s1", V1)])
+        assert native.root_for("opencode") == p
+        assert native.discover()["opencode"] == p
+        assert native.agent_of_root(p) == "opencode"
+        assert native.latest_model(p) == "qwen3-coder"
+
+    def test_a_database_that_is_not_opencodes_is_no_turns(self, tmp_path):
+        p = tmp_path / "opencode.db"
+        with closing(sqlite3.connect(p)) as db:
+            db.execute("CREATE TABLE other (id TEXT)")
+            db.commit()
+        assert list(iter_file(p)) == []
+
+
+class TestQwenCode:
+    def test_counts_convert_like_the_gemini_api(self, tmp_path):
+        p = tmp_path / "-Users-jo-app" / "chats" / "q1.jsonl"
+        p.parent.mkdir(parents=True)
+        base = {"uuid": "u1", "parentUuid": None, "sessionId": "q1",
+                "timestamp": "2026-12-01T10:00:00Z"}
+        p.write_text("\n".join(json.dumps(r) for r in (
+            {**base, "type": "user", "message": {"role": "user"}},
+            {**base, "uuid": "u2", "type": "assistant", "model": "qwen3-coder",
+             "message": {"role": "model", "parts": []},
+             "usageMetadata": {"promptTokenCount": 30_000, "cachedContentTokenCount": 25_000,
+                               "candidatesTokenCount": 400, "thoughtsTokenCount": 600,
+                               "totalTokenCount": 31_000}})))
+        (t,) = list(iter_file(p))
+        assert (t.uncached_in, t.cache_read, t.out, t.thinking) == (5_000, 25_000, 1_000, 600)
+        assert (t.session, t.project) == ("q1", "-Users-jo-app")
+        assert native.detect(p) == "qwen-code"
+
+
+    @pytest.mark.parametrize("total", [{"totalTokenCount": 1_500}, {}])
+    def test_reasoning_already_inside_the_output_is_not_added_again(self, tmp_path, total):
+        """Every OpenAI-compatible endpoint reports it that way."""
+        p = tmp_path / "-a" / "chats" / "q.jsonl"
+        p.parent.mkdir(parents=True)
+        p.write_text(json.dumps({
+            "uuid": "u", "sessionId": "q", "type": "assistant", "model": "qwen3-coder",
+            "usageMetadata": {"promptTokenCount": 1_000, "candidatesTokenCount": 500,
+                              "thoughtsTokenCount": 400, **total}}))
+        (t,) = list(iter_file(p))
+        assert (t.out, t.thinking) == (500, 400)
+
+
+class TestCacheWrites:
+    def test_codex_writes_come_out_of_the_input_total(self, tmp_path):
+        p = _codex_file(tmp_path / "rollout-a.jsonl", [(50_000, 40_000, 300)])
+        p.write_text(p.read_text().replace(
+            '"cached_input_tokens": 40000', '"cached_input_tokens": 40000, '
+            '"cache_write_input_tokens": 8000'))
+        (t,) = list(iter_file(p))
+        assert (t.uncached_in, t.cache_read, t.cache_write) == (2_000, 40_000, 8_000)
+
+    def test_an_openrouter_response_keeps_its_writes(self):
+        u = ingest.usage_from({"model": "openai/gpt-5", "usage": {
+            "prompt_tokens": 50_000, "completion_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 40_000, "cache_write_tokens": 8_000}}})
+        assert (u.uncached_in, u.cache_read, u.cache_write) == (2_000, 40_000, 8_000)
+
+
+class TestAModelOnYourOwnMachine:
+    def test_it_does_not_borrow_the_hosted_price(self, tmp_path):
+        """`gpt-oss-120b` on localhost resolves, to what an API charges for it."""
+        p = _opencode_file(tmp_path / "ses_01" / "msg_01.json",
+                           modelID="gpt-oss-120b", providerID="ollama")
+        unknown: dict[str, int] = {}
+        assert list(iter_file(p, unknown=unknown)) == []
+        assert unknown == {"ollama/gpt-oss-120b": 1}
+
+
+@pytest.mark.parametrize("provider, want", [
+    ("openai", "gpt-oss-120b"), ("lmstudio", "lmstudio/gpt-oss-120b"),
+    ("oss", "ollama/gpt-oss-120b"), ("groq", "groq/gpt-oss-120b")])
+def test_a_codex_model_keeps_who_served_it(tmp_path, provider, want):
+    p = _codex_file(tmp_path / "rollout-1.jsonl", [(1_000, 0, 10)], model="gpt-oss-120b")
+    p.write_text(p.read_text().replace('"model_provider": "openai"',
+                                       f'"model_provider": "{provider}"'))
+    (u,) = [u for u, _, _ in native.Codex().usages(p)]
+    assert u.model == want
+
+
+def test_opencode_two_bills_reasoning_beside_the_output(tmp_path):
+    """Its `output` is the visible part. An imported session's rows are old ones."""
+    p = _opencode_db(tmp_path / "opencode.db", v1=[("m1", "old", V1)],
+                     v2=[("n1", "old", V2), ("n2", "new", V2)], v2_ids=["old", "new"])
+    assert {t.session: t.out for t in iter_file(p)} == {"old": 300, "new": 350}
+
+
+@pytest.mark.parametrize("total, out", [(43_500, 300), (43_550, 350), (None, 300)])
+def test_opencode_ones_total_says_where_the_reasoning_is(tmp_path, total, out):
+    p = _opencode_file(tmp_path / "ses_01" / "msg_01.json", tokens={**_tokens(), "total": total})
+    (t,) = list(iter_file(p))
+    assert (t.out, t.thinking) == (out, 50)
+
+
+def test_a_call_that_only_reasoned_is_still_billed(tmp_path):
+    only = {**json.loads(V2), "tokens": {"input": 0, "output": 0, "reasoning": 50,
+                             "cache": {"read": 0, "write": 0}}}
+    p = _opencode_db(tmp_path / "opencode.db", v2=[("n1", "new", json.dumps(only))], v2_ids=["new"])
+    assert [t.out for t in iter_file(p)] == [50]

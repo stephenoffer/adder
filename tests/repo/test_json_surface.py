@@ -29,6 +29,8 @@ EXTRA: dict[str, list[str]] = {
     "classify": ["read the config file"],
     "pick": ["summarise a file"],
     "models": ["list"],
+    # `hosts` reads a list the refresh command saved; the fixture saves one.
+    "hosts": ["v/m", "--context", "100000", "--remaining", "50"],
     "budget": ["--period", "all"],
     "outcomes": [],
     "ledger": [],
@@ -43,7 +45,7 @@ EXTRA: dict[str, list[str]] = {
 }
 
 # Commands that do not read a transcript root, so must not be handed one.
-NO_ROOT = {"policy", "classify", "pick", "models", "config", "outcomes", "ledger",
+NO_ROOT = {"hosts", "policy", "classify", "pick", "models", "config", "outcomes", "ledger",
            "live", "completion", "routereval", "calib", "cascade", "frontier",
            "handoff", "design", "deadline", "place", "verbosity", "blend",
            # `auto` reads settings files and the guard's own ledger, not a
@@ -85,6 +87,17 @@ def _records(n: int = 30) -> list[dict]:
             "message": {"content": [{"type": "tool_result", "tool_use_id": f"u{i}",
                                      "content": "x" * 2_000}]}})
     return out
+
+
+@pytest.fixture(autouse=True)
+def saved_hosts(isolated_home, monkeypatch, tmp_path):
+    """What `adder models refresh --hosts v/m` would have left for `hosts`."""
+    from adder.pricing import hosts
+    from adder.pricing.catalog import Entry
+
+    monkeypatch.setenv("ADDER_HOME", str(tmp_path / "adder-home"))
+    hosts.save("v/m", [hosts.Host("acme/fp8", Entry(
+        key="m", id="v/m", inp=1.0, out=2.0, context=1_000_000))], "2026-12-24")
 
 
 @pytest.fixture

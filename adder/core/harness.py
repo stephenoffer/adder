@@ -37,10 +37,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from adder.pricing.catalog import Entry
 
 # The harness that imposes no constraint, for callers that route natively or
 # are just asking the pricing question in the abstract.
@@ -169,6 +173,16 @@ OPENHANDS = Harness(name="openhands", notes="routes across vendors")
 OPENCODE = Harness(name="opencode",
                    notes="routes across vendors; any configured provider can be "
                          "the main session or a subagent")
+QWEN_CODE = Harness(name="qwen-code", exposes_cache_control=False,
+                    notes="routes to any OpenAI-compatible endpoint; the main "
+                          "session can be any model")
+COPILOT_CLI = Harness(name="copilot-cli", exposes_cache_control=False,
+                      notes="runs the models GitHub Copilot offers, from several vendors")
+CLINE = Harness(name="cline", notes="routes across vendors")
+GOOSE = Harness(name="goose", notes="routes across vendors")
+KILO_CODE = Harness(name="kilo-code", notes="an OpenCode fork; routes across vendors")
+PI = Harness(name="pi", supports_subagents=False,
+             notes="routes across vendors; subagents only through an extension")
 CUSTOM = Harness(name="custom", notes="a loop you wrote; nothing is assumed")
 
 ANY_HARNESS = Harness(
@@ -178,7 +192,8 @@ ANY_HARNESS = Harness(
 
 _BUILTIN: dict[str, Harness] = {
     h.name: h for h in (CLAUDE_CODE, CODEX, GEMINI_CLI, AIDER, OPENHANDS,
-                        OPENCODE, CUSTOM, ANY_HARNESS)
+                        OPENCODE, QWEN_CODE, COPILOT_CLI, CLINE, GOOSE, KILO_CODE, PI,
+                        CUSTOM, ANY_HARNESS)
 }
 
 # Spellings of "no harness". Every agent's own spellings (`claude`, `cc`,
@@ -239,7 +254,24 @@ def get(name: str | None) -> Harness:
     not silently pin anything, so the worst case is a gate that does not fire.
     """
     key = _alias((name or "").strip().lower())
-    return all_harnesses().get(key, ANY_HARNESS)
+    h = all_harnesses().get(key, ANY_HARNESS)
+    if h is CLAUDE_CODE and behind_openrouter():
+        return replace(h, main_session_org="", notes=(
+            "pointed at OpenRouter by ANTHROPIC_BASE_URL, so the main session can "
+            "be any model it sells"))
+    return h
+
+
+def behind_openrouter() -> bool:
+    """Is Claude Code on this machine talking to OpenRouter instead of Anthropic?
+
+    Only OpenRouter, not any other base URL. A company proxy in front of
+    Anthropic sets the same variable and sells nothing but Claude, and lifting
+    the pin there would offer placements that do not exist. Another multi-vendor
+    gateway can say so with `ADDER_HARNESSES`.
+    """
+    return re.match(r"https?://([\w-]+\.)*openrouter\.ai(?=[:/]|$)",
+                    os.environ.get("ANTHROPIC_BASE_URL", "").strip().lower()) is not None
 
 
 def names() -> list[str]:
@@ -307,11 +339,16 @@ def vendor_ladder(h: Harness, anchor: str | None = None) -> dict[str, str] | Non
     to something that costs more. A rung with no such model repeats the one
     above it rather than pointing at nothing.
 
-    None when the harness pins nothing, or pins Anthropic, whose shipped ladder
-    is the one the measurements were taken on.
+    A harness that pins nothing takes its vendor from the anchor: someone running
+    DeepSeek in OpenCode was handed a Claude ladder their key cannot call. When
+    the anchor is written as a gateway slug, `vendor/model`, every vendor is a
+    model id away and the rungs come from all of them.
+
+    None when the answer is Anthropic, whose shipped ladder is the one the
+    measurements were taken on, or when the anchor names nothing the catalog has.
     """
     org = h.main_session_org
-    if not org or org == "anthropic":
+    if org == "anthropic":
         return None
     if anchor is None:
         # Asked for here, not by the caller, so a Claude Code run -- which
@@ -324,25 +361,45 @@ def vendor_ladder(h: Harness, anchor: str | None = None) -> dict[str, str] | Non
 
 @lru_cache(maxsize=16)
 def _vendor_ladder(org: str, anchor: str) -> dict[str, str] | None:
-    from adder.pricing.catalog import load
+    from adder.pricing.catalog import load, self_hosted
 
     try:
         cat = load()
+        mine = cat.get(anchor) if anchor else None
+        slug = anchor.lower().removeprefix("openrouter/").split(":")[0]
+        gateway = mine is not None and "/" in mine.id and slug == mine.id.lower()
+        if not org:
+            if mine is None or not mine.priced or mine.org.lower() == "anthropic":
+                return None
+            if self_hosted(anchor):
+                # One machine serving one model: there is nothing to step down to.
+                return dict.fromkeys(("T0", "T1", "T2", "T3"), anchor)
+            org = "" if gateway else mine.org.lower()
         pool = [e for e in cat.find(needs_tools=True, priced_only=True, rated_only=True,
                                     min_context=100_000)
-                if (e.org or "").lower() == org and e.inp is not None]
+                if not org or (e.org or "").lower() == org]
     except Exception:
         # The catalog is an input to a suggestion, never a reason to fail.
         return None
-    if not pool:
-        return None
     pool.sort(key=lambda e: -(e.rating() or 0))
-    top = next((e for e in pool if e.id == anchor), None) or pool[0]
-    ladder = {"T3": top.id, "T2": top.id}
+    # The model already in use needs no rating to be the top rung.
+    if mine is not None and mine.priced and (not org or mine.org.lower() == org):
+        top = mine
+    elif pool:
+        top = pool[0]
+    else:
+        return None
+
+    def name(e: Entry) -> str:
+        # Codex takes `gpt-6.2-sol`; only a gateway takes `openai/gpt-6.2-sol`.
+        return e.id if gateway else e.id.split("/")[-1]
+
+    ladder = {"T3": name(top), "T2": name(top)}
     above = top
     for rung, ceiling in reversed(LADDER_BANDS):
-        pick = next((e for e in pool if e.inp <= ceiling and e.inp < above.inp), None)
+        pick = next((e for e in pool if (e.inp or 0.0) <= ceiling
+                     and (e.inp or 0.0) < (above.inp or 0.0)), None)
         if pick is not None:
             above = pick
-        ladder[rung] = above.id
+        ladder[rung] = name(above)
     return {k: ladder[k] for k in ("T0", "T1", "T2", "T3")}

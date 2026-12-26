@@ -44,6 +44,17 @@ def _write(tmp_path, records, name="s.jsonl"):
     return p
 
 
+def test_the_users_own_prompts_are_counted(tmp_path):
+    """The scan skipped unparsed any line with no tool result on it."""
+    _write(tmp_path, [
+        {"type": "user", "sessionId": "s", "message": {"content": "p" * 4000}},
+        {"type": "user", "sessionId": "s",
+         "message": {"content": [{"type": "text", "text": "q" * 4000}]}},
+        _assistant("m1", [_use("u1", "Bash")]), _result("u1", "x" * 400)])
+    rep = scan(tmp_path)
+    assert rep.user_tokens > 15 * rep.total_result_tokens
+
+
 class TestBlockDedup:
     def test_multi_tool_turns_are_split_across_records(self, tmp_path):
         """One message, three records, three distinct tool_use blocks."""

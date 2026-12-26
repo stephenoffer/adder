@@ -6,10 +6,12 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 from adder.evaluate.replay import trial
+from adder.evaluate.replay.trial_hard import HARD
 from adder.evaluate.replay.trial_tasks import LONG, TASKS
 
 
@@ -28,7 +30,7 @@ def _suite(root):
 class TestTheTasksAreFair:
     """A task whose own solution fails, or whose start already passes, scores noise."""
 
-    @pytest.mark.parametrize("task", TASKS + LONG, ids=lambda t: t.id)
+    @pytest.mark.parametrize("task", TASKS + LONG + HARD, ids=lambda t: t.id)
     def test_the_start_fails_and_the_solution_passes(self, task, tmp_path):
         start, solved = tmp_path / "start", tmp_path / "solved"
         for d in (start, solved):
@@ -38,7 +40,7 @@ class TestTheTasksAreFair:
         assert _suite(start) != 0
         assert _suite(solved) == 0
 
-    @pytest.mark.parametrize("task", TASKS + LONG, ids=lambda t: t.id)
+    @pytest.mark.parametrize("task", TASKS + LONG + HARD, ids=lambda t: t.id)
     def test_the_grader_uses_tests_the_agent_never_saw(self, task):
         assert not set(task.hidden) & set(task.files)
         assert all(p.startswith("tests_hidden/") for p in task.hidden)
@@ -60,6 +62,12 @@ class TestTheArms:
         assert trial.settings_for(trial.ARMS["baseline"], tmp_path) == {}
         hooks = trial.settings_for(trial.ARMS["adder-sonnet"], tmp_path)["hooks"]
         assert "PreToolUse" in hooks and "PostToolUse" in hooks
+
+    def test_every_haiku_arm_is_kept_under_its_long_prompt_price(self, tmp_path):
+        """Past 100K tokens Haiku 5.5 bills five times as much."""
+        for arm in trial.ALL_ARMS.values():
+            got = trial.settings_for(arm, tmp_path).get("autoCompactWindow")
+            assert got == (100_000 if "haiku" in arm.model else None), arm.name
 
     def test_every_session_is_capped_and_unpersisted(self, tmp_path):
         cmd = trial.command(trial.ARMS["adder-sonnet"], "x", tmp_path / "s.json", 2.0)
@@ -131,18 +139,70 @@ class TestTheCascade:
         task = next(t for t in TASKS if not t.multi)
         models = self._fake(monkeypatch, visible=False)
         r = trial.run_one(task, trial.ALL_ARMS["adder-cascade"], 0, workroot=tmp_path)
-        assert models == ["claude-haiku-4-5", "claude-sonnet-5"]
+        assert models == ["claude-haiku-5-5", "claude-sonnet-5-6"]
         assert r.sessions == 2 and r.cost == pytest.approx(0.2) and "escalated" in r.detail
+
+    def test_the_strong_model_does_not_inherit_the_cheap_ones_window(self, monkeypatch, tmp_path):
+        from types import SimpleNamespace
+
+        task = next(t for t in TASKS if not t.multi)
+        self._fake(monkeypatch, visible=False)
+        windows = []
+
+        def run(cmd, **kw):
+            with open(cmd[cmd.index("--settings") + 1], encoding="utf-8") as fh:
+                windows.append(json.load(fh).get("autoCompactWindow"))
+            return SimpleNamespace(stdout=json.dumps({"total_cost_usd": 0.1, "num_turns": 3}))
+
+        monkeypatch.setattr(trial.subprocess, "run", run)
+        trial.run_one(task, trial.ALL_ARMS["adder-cascade"], 0, workroot=tmp_path)
+        assert windows == [100_000, None]
 
     def test_a_passing_cheap_run_is_not_escalated(self, monkeypatch, tmp_path):
         task = next(t for t in TASKS if not t.multi)
         models = self._fake(monkeypatch, visible=True)
         trial.run_one(task, trial.ALL_ARMS["adder-cascade"], 0, workroot=tmp_path)
-        assert models == ["claude-haiku-4-5"]
+        assert models == ["claude-haiku-5-5"]
 
     def test_haiku_arms_set_no_effort(self, tmp_path):
         cmd = trial.command(trial.ALL_ARMS["adder-haiku"], "x", tmp_path / "s.json", 1.0)
         assert "--effort" not in cmd
+
+
+class TestASessionThatTimesOut:
+    def test_it_is_charged_at_its_cap(self, monkeypatch, tmp_path):
+        """Recorded as free, it let the trial spend past its budget."""
+        def run(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, 1)
+
+        monkeypatch.setattr(trial.subprocess, "run", run)
+        monkeypatch.setattr(trial, "grade", lambda work, task: (False, "1 failed"))
+        got = trial.run_one(TASKS[0], trial.ARMS["baseline"], 0, cap=1.5, workroot=tmp_path)
+        assert got.cost == 1.5 and "cost counted at its cap" in got.detail and not got.passed
+
+
+class TestTheCheckedArm:
+    def test_its_worker_and_its_check_are_really_in_place(self, monkeypatch, tmp_path):
+        """An arm missing either is Opus alone, or Haiku that nothing checks."""
+        from types import SimpleNamespace
+
+        from adder.decide.hooks import worker_check
+
+        seen = {}
+
+        def run(cmd, **kw):
+            seen["cmd"] = cmd
+            with open(cmd[cmd.index("--settings") + 1], encoding="utf-8") as fh:
+                line = json.load(fh)["hooks"]["SubagentStop"][0]["hooks"][0]["command"]
+            work = kw["cwd"]
+            assert (work / ".claude" / "agents" / "checked-worker.md").is_file()
+            seen["check"] = worker_check.command_for(str(work), Path(line.split()[-1]))
+            return SimpleNamespace(stdout=json.dumps({"total_cost_usd": 0.1, "num_turns": 3}))
+
+        monkeypatch.setattr(trial.subprocess, "run", run)
+        monkeypatch.setattr(trial, "grade", lambda work, task: (True, "ok"))
+        trial.run_one(TASKS[0], trial.ALL_ARMS["adder-checked"], 0, workroot=tmp_path)
+        assert "Agent" in seen["cmd"] and "pytest" in seen["check"][0]
 
 
 class TestASessionThatDidNotRunIsNotAFailure:

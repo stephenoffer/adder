@@ -31,6 +31,9 @@ from __future__ import annotations
 
 import importlib
 import sys
+from pathlib import Path
+
+from adder.decide.hooks import dialect
 
 # The hook names `auto` writes, and the modules behind them. Short, stable
 # names rather than module paths: this string ends up in a file people commit,
@@ -40,6 +43,7 @@ HOOKS: dict[str, str] = {
     'read-confirm': 'adder.decide.hooks.posttooluse_confirm',
     'compact-learn': 'adder.decide.hooks.precompact_learn',
     'cost-advisor': 'adder.decide.hooks.session_cost_advisor',
+    'worker-check': 'adder.decide.hooks.worker_check',
 }
 
 
@@ -52,6 +56,16 @@ def _parser():
         epilog='hooks: ' + ', '.join(f'{n} ({m})' for n, m in sorted(HOOKS.items())))
     ap.add_argument('name', nargs='?', choices=sorted(HOOKS), metavar='NAME',
                     help='which hook to run: ' + ', '.join(sorted(HOOKS)))
+    ap.add_argument('--agent', choices=dialect.AGENTS,
+                    help='answer a hook event from another agent, in its own format')
+    ap.add_argument('--print-config', choices=dialect.AGENTS, metavar='AGENT',
+                    help='print the hook block to paste into that agent\'s settings: '
+                         + ', '.join(dialect.AGENTS))
+    ap.add_argument('--check', metavar='COMMAND',
+                    help='with --print-config, print a worker that cannot finish while COMMAND '
+                         '(your tests) fails in this project: ' + ', '.join(dialect.CHECKERS))
+    ap.add_argument('--worker', metavar='MODEL',
+                    help="with --check, the model it runs on, by that agent's own name for it")
     return ap
 
 
@@ -83,6 +97,24 @@ def main(argv: list[str] | None = None) -> int:
         if e.code in (0, None):
             raise                                  # `--help`, like every command
         return _complain('bad arguments')
+    if a.print_config:
+        if a.check or a.worker:
+            if not (a.check and a.worker and a.print_config in dialect.CHECKERS):
+                print('adder hook: a checked worker needs --check COMMAND, --worker MODEL and '
+                      f'--print-config {" or ".join(dialect.CHECKERS)}', file=sys.stderr)
+                return 2
+            print(dialect.print_check(a.print_config, a.check, a.worker, str(Path.cwd().resolve())))
+            return 0
+        print(dialect.print_config(a.print_config))
+        return 0
+    if a.check or a.worker:
+        return _complain('--check and --worker go with --print-config')
+    if a.agent and a.name == 'worker-check':
+        from adder.decide.hooks import worker_check
+
+        return worker_check.main(str(dialect.check_file(a.agent)))
+    if a.agent:
+        return dialect.main(a.agent)
     if not a.name:
         ap.print_usage(sys.stderr)
         return _complain('name is required')

@@ -20,7 +20,10 @@ cause, because the causes have different fixes and different feasibility:
     post-compaction   the prefix genuinely changed. Not avoidable, and not a bug.
     growth            a large legitimate addition to context. Not a miss.
 
-Only the first two are recoverable, so only those are reported as a saving.
+Only the first two are recoverable, so only those are reported as a saving, and
+idle expiry only for what is left once every other write has paid the 1h price.
+`recoverable` left that price out: `doctor` offered $2,187 for a switch that this
+module's own recommendation, two lines further down, said would lose money.
 """
 
 from __future__ import annotations
@@ -58,6 +61,9 @@ class Miss:
     cause: str
     waste: float          # USD paid over what a cache read would have cost
     gap: float = 0.0
+    # The part of `waste` on tokens the context held a turn earlier. What the turn
+    # brought in itself would have been written whatever the cache did.
+    avoidable: float = 0.0
 
 
 @dataclass
@@ -80,10 +86,24 @@ class CacheReport:
     def waste(self) -> float:
         return sum(m.waste for m in self.misses)
 
+    # What writing at the 1h TTL would add to the 5m writes it does not avoid.
+    hour_premium: float = 0.0
+
+    @property
+    def expiry(self) -> float:
+        """Waste on 5m writes whose idle gap a 1h cache would have covered."""
+        return sum(m.avoidable for m in self.misses if m.cause == EXPIRY_FIXABLE)
+
+    @property
+    def hour_net(self) -> float:
+        """What moving the 5m writes to 1h would save. Negative when it costs."""
+        return self.expiry - self.hour_premium
+
     @property
     def recoverable(self) -> float:
-        """Waste from causes that a configuration change can actually remove."""
-        return sum(m.waste for m in self.misses if m.cause in RECOVERABLE)
+        """What a configuration change would save, net of what it would cost."""
+        switches = sum(m.avoidable for m in self.misses if m.cause == "model switch")
+        return switches + max(0.0, self.hour_net)
 
     def by_cause(self) -> dict[str, tuple[int, float]]:
         out: dict[str, tuple[int, float]] = {}
@@ -131,6 +151,12 @@ def _classify(prev, turn, gap: float) -> str:
     return "growth"
 
 
+def _to_hour(t, tokens: int, on: date | None) -> float:
+    """USD more to write `tokens` of this turn at the 1h TTL than at 5m."""
+    return tokens * (t.rates(on, ttl="1h").cache_write
+                     - t.rates(on, ttl="5m").cache_write) / M
+
+
 def analyse(sessions, on: date | None = None) -> CacheReport:
     """Measure cache spend and attribute every large rebuild to a cause."""
     rep = CacheReport()
@@ -153,11 +179,13 @@ def analyse(sessions, on: date | None = None) -> CacheReport:
                 buckets = (("5m", five, five * t.rates(on, ttl="5m").cache_write / M),
                            ("1h", hour, hour * t.rates(on, ttl="1h").cache_write / M))
             for ttl, n, cost in buckets:
+                if n and ttl == "5m":
+                    rep.hour_premium += _to_hour(t, n, on)
                 if n:
                     rep.ttl_tokens[ttl] = rep.ttl_tokens.get(ttl, 0) + n
                     rep.ttl_write_cost[ttl] = rep.ttl_write_cost.get(ttl, 0.0) + cost
 
-        # Main chain and sidechain walked separately, and each skipped past its
+        # Each context walked separately, and skipped past its
         # OWN first turn. Walking the combined list made the boundary between
         # the two look like a cache event it is not: a subagent opens a fresh
         # context on a cheaper model, so the turn after a main-chain turn is a
@@ -167,7 +195,7 @@ def analyse(sessions, on: date | None = None) -> CacheReport:
         # The report was charging the reader for having taken its own advice.
         # `Session.cache_misses` and `measured_read_mult` both split the chains
         # for the same reason.
-        for chain in (s.main_turns, [t for t in s.turns if t.sidechain]):
+        for chain in s.chains:
             prev = None
             for i, t in enumerate(chain):
                 written = t.rebuilt
@@ -181,9 +209,15 @@ def analyse(sessions, on: date | None = None) -> CacheReport:
                     # input, so the waste is real but smaller: input minus the
                     # read rate, not a 1.25x premium minus it.
                     r = t.rates(on)
-                    waste = written * max(0.0, r.cache_write - r.cache_read) / M
-                    rep.misses.append(
-                        Miss(s.id, t.model, written, t.ttl, cause, waste, gap))
+                    over = max(0.0, r.cache_write - r.cache_read) / M
+                    lost = min(written, max(0, prev.context - t.cache_read))
+                    if cause == EXPIRY_FIXABLE:
+                        if t.cache_write_1h is not None:
+                            lost = min(lost, t.write_split()[0])
+                        # Not written at all, at either price.
+                        rep.hour_premium -= _to_hour(t, lost, on)
+                    rep.misses.append(Miss(s.id, t.model, written, t.ttl, cause,
+                                           written * over, gap, lost * over))
                 prev = t
     rep.total_cost = rep.read_cost + rep.write_cost
     return rep
@@ -218,21 +252,10 @@ def ttl_recommendation(sessions, on: date | None = None) -> tuple[str, float, st
     total_written = already_1h + tokens_5m
     share_1h = already_1h / total_written if total_written else 0.0
 
-    # Only 5m-written rebuilds that a 1h cache would have covered are fixable.
-    fixable = sum(m.waste for m in rep.misses
-                  if m.cause == EXPIRY_FIXABLE and m.ttl == "5m")
+    fixable, extra_write, net = rep.expiry, rep.hour_premium, rep.hour_net
     beyond = sum(m.waste for m in rep.misses if m.cause == EXPIRY_UNFIXABLE)
-    # Cost of moving the remaining 5m writes to the 1h premium.
-    # The rate the 5m tokens actually paid, not the blend across both TTLs.
-    r_avg = (rep.ttl_write_cost.get("5m", 0.0) / tokens_5m) if tokens_5m else 0.0
-    ref = resolve(choosable[0])
-    inp = ref.rate(on).inp or 1.0
-    premium = (ref.cache_write_rate("1h", on) / inp) / max(
-        1e-12, ref.cache_write_rate("5m", on) / inp)
-    extra_write = tokens_5m * r_avg * (premium - 1.0)
-    net = fixable - extra_write
 
-    if share_1h > 0.9:
+    if share_1h > 0.9 and net <= 0:
         return "1h", 0.0, (
             f"{share_1h:.0%} of cache writes already use the 1h TTL. The remaining "
             f"{money(beyond)} of expiry waste comes from gaps longer than an hour, "
@@ -353,7 +376,9 @@ def report(sessions, on: date | None = None) -> str:
     lines.append(f"  {len(rep.misses):,} large rebuilds cost {money(rep.waste)} over what a cache read would have:")
     lines.append(f"  {'cause':<34}{'turns':>7}{'wasted':>11}{'':>3}recoverable")
     for cause, (n, w) in rep.by_cause().items():
-        rec = "yes" if cause in RECOVERABLE else "no"
+        rec = ("no" if cause not in RECOVERABLE
+               else "no, a 1h TTL costs more" if cause == EXPIRY_FIXABLE and rep.hour_net <= 0
+               else "yes")
         lines.append(f"  {cause:<34}{n:>7,}{money(w):>10}{'':>4}{rec}")
     lines.append("")
     lines.append(f"  Recoverable: {money(rep.recoverable)}")

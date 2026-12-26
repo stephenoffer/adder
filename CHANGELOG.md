@@ -11,6 +11,341 @@ without a stated reason is a regression, not a change.
 
 ## [Unreleased]
 
+- **Five more agents are read.** `adder trace copilot` (GitHub Copilot CLI), `cline`,
+  `goose`, `kilo` and `pi`. Each reader was compared with a session its released program
+  wrote against a stand-in model with known token counts. A call that Pi forks share is
+  counted once. [agents.md](docs/agents.md) lists what each agent does not record.
+- **Current OpenTelemetry traces were priced as if nothing was cached.** The convention
+  renamed the cached count to `gen_ai.usage.cache_read.input_tokens` and put it inside the
+  input total. adder knew the old name only, so a call with 800 of 1,002 input tokens
+  cached was priced as 1,002 fresh. It also counted the span for an agent run on top of the calls inside
+  it, which doubled the Vercel AI SDK's traces. Both are fixed. OpenInference (Arize
+  Phoenix) spans and an OpenTelemetry collector's own files are read too.
+- `adder mcp --print-config` covers nine more clients: Cline, Copilot CLI, Crush, Goose,
+  Kilo Code, OpenCode, Qwen Code, VS Code and Zed.
+
+- **Every report was read against a real history, and nine were wrong.** Over 9,234
+  sessions:
+  - `quality` called 59,574 records human prompts, and a person typed 2,018. Most were
+    scripts, prompts to subagents, hooks and notifications. It also missed the 211 typed
+    while the agent was working, which Claude Code keeps as attachments; 185 more do not
+    say who sent them, and are left out and counted in the report. The correction rate was
+    13.8% and is 0.54%, and turns per prompt leaves out sessions nobody typed in. A
+    transcript that holds two sessions counts as two, 23,045 here for 23,043. `verify`
+    and `doctor` use the same figures, so compare with a fresh baseline.
+  - `prefix` and `carry` priced a long session as if it never compacted, ending on 1.4M
+    tokens, and `prefix` did not carry the handoff. Restarting is 3.3x cheaper per turn on
+    the input side, not 10.9x. Where to restart does not change.
+  - `limits` read its window again for every turn and had not finished after 13 minutes.
+    It takes 12 seconds. `--hours` now also moves when a window closes.
+  - `regret` scored the median, which no decision uses, and did not say that a flat guess
+    beat it. The mean, which the guard and router use, has the least regret: $131 against
+    $163 for the flat guess and $405 for the median.
+  - `agents` showed a placeholder as what 516 of 7,224 runs returned. It shows a dash.
+  - `effort` priced going from `high` to `medium` as a measured cost, from 101 turns.
+  - `savings` called running every subagent on the cheap model MEASURED. It is MODELLED.
+    Its delegation row also moved work subagents had already done, and falls from $6,852
+    to $3,791. Its per-turn downgrade counted 97,255 subagent turns that the cheap-model
+    row counts too: 2.2% of spend, not 6.8%, so `validate` passes *model routing is a
+    minor lever* at the bar it had. And its combined figure let a cheaper model save on
+    re-reads the other levers had already removed: 63% of spend, not 67%.
+  - `doctor` said "every fitted number is your own" when the check of one had crashed.
+  - Reports crashed on a model with a price and no published window, such as Grok 4 or
+    DeepSeek V3, once a conversation's context fell.
+  - `validate` crashed on a tool call whose input was not an object, and `bench --json` on
+    a history that cost nothing, where `harvest --json` printed `Infinity`. `plan` crashed
+    where delegating never pays, and one model id ending in `@` stopped every report.
+  - `simulate` never let a compaction shrink the context: $176,127 of reads, on a bill of
+    $51,025. It gives $14,257, which is what the conversations' contexts come to at the
+    cache-read rate. The composition rule it tests is 0% to 2% low, not 88%.
+  - `spec` called 67% of tool calls validation, by finding `test` or `build` anywhere in a
+    command: it is 5%. It took commands that open alike for one, and tests run again after
+    an edit for waste: repeats cost $660, not $2,425. A steer is now a prompt typed while
+    the agent was working, set against nearby gaps with no prompt: without that, calls
+    made at random looked like a steer cutting them. The interval is over sessions, and
+    needs 30 of them.
+- **A compaction's summary is not a typed prompt,** which `--pause-cold` and `bench` took
+  it for. The parse cache is rebuilt once.
+- **`adder context` gave the opposite advice.** It set what subagents read, and sessions on
+  models with no price, against the main context's growth, so its sources came to 183% of
+  what they explained and it said "most growth is READ". Over 9,234 sessions they now come
+  to 81%, and 61% of that is the model's own output. What subagents read has its own line.
+  `adder tools` and `doctor` leave out the unpriced sessions too: `Read` carries $783 here,
+  not $1,406, and `Bash` $5,043, not $4,772.
+- **Savings are measured against today's Claude Code.** `bench`, `plan` and the 10x
+  claim in `validate` compared with the bill as recorded, which held contexts of up to
+  967K tokens from versions that did not compact near 400K. The same 539,837 turns,
+  replayed with that compaction, cost $42,506, not $50,817. Installing reads 1.02x
+  (was 1.07x) and restarting 1.18x (was 1.4x). `validate` now also fails *installing it
+  pays before you obey it*, at 1.02x against 1.05x.
+- **`adder auto on --compact-sooner`** compacts near 250K tokens instead of 367K, by
+  setting `autoCompactWindow` in your own `settings.json`. It is the part of the
+  restart lever that needs nobody: installed goes from 1.02x to 1.05x here, and with
+  `--sonnet-subagents` to 1.20x (15% redone) or 1.12x (30%). It is opt-in, leaves a
+  window you chose alone, and `auto off` removes it. `bench` prices it.
+- **`adder auto on --pause-cold`** holds the first prompt, once, when a large
+  conversation has been idle until its cache expired, and prices going on against
+  starting fresh. Rebuilding expired caches cost $3,896 of $51,700 in this history, and
+  nothing here mentioned it. Over 547,646 turns, installed goes from 1.02x to 1.05x if
+  each pause ends in a fresh session, and all three options come to 1.23x (15% redone)
+  or 1.14x (30%). Only a prompt a person typed can be held, so only those are counted. Opt-in, and `bench` prices it.
+- **`adder auto on --haiku-subagents`** is `--sonnet-subagents` on Haiku 5.5. Replayed over
+  540,447 turns it comes to 1.36x, 1.26x or 1.15x with 15%, 30% or 50% of the work redone,
+  and 1.44x, 1.33x or 1.21x with the other two options. Nothing checks that work, so the
+  redone share is a guess. Either option can now replace the other, and `auto off` still
+  restores what was there before.
+- **`adder auto on --check "COMMAND"`** hands code changes to an agent on Haiku that cannot
+  finish while your own tests fail, and goes back to your main model after three tries. In
+  six real sessions against Opus 5.5 alone, all six passing, it cost 4.9x less on
+  an eight-part task, 2.1x less on a three-part one and 1.5x more on many small fixes
+  (`docs/benchmark.md`). Off unless you ask. The command is kept in your own config.
+- **`adder auto on --check "COMMAND" --worker sonnet`** puts a project's checked worker on Sonnet.
+  On the three tasks below it passed 9 of 9 and cost 2.4x less than Opus 5.5 alone, against
+  2.8x for a whole session on Sonnet (`docs/benchmark.md`). `on` also brings an older check hook
+  up to date, which would otherwise have let the new worker finish unchecked.
+- **The checked worker runs on Codex and Qwen Code.** `adder hook --print-config codex --check
+  COMMAND --worker MODEL` (or `qwen`) prints a setup to paste, on any model that agent can use.
+  Checked in both with a stand-in for the model; no saving is claimed (`docs/agents.md`).
+- **Three harder trial tasks**, `rx`, `sqlmini` and `sheet`, graded by about a hundred hidden
+  tests each. Over 36 real runs `--check` cost 5.4x less than Opus 5.5 alone and passed 6 of 9
+  against 8, failing `sheet` every time; Sonnet 5.6 passed 9 of 9 for 2.8x less
+  (`docs/benchmark.md`). `adder trial` also charges a session that times out at its cap, where it
+  used to count it as free, and removes the hidden tests once it has graded with them.
+- **A second real-session trial**, on Opus 5.5, Sonnet 5.6 and Haiku 5.5: 57 runs, all
+  passing, at 2.6x less for Sonnet and 28x less for Haiku on tasks too small to show
+  where Haiku fails. `adder trial --arms adder-checked` measures the new option.
+- **`bench` says what is left after every option**: lower effort, a leaner opening, more
+  restarts and a cheaper main model, each priced alone on top of the rest. On this
+  history they come to 1.26x, 1.30x, 1.33x and 1.44x, and to 1.69x together.
+- **`doctor` and `trace` say how to price a self-hosted model.** `doctor` sent it to
+  `models refresh`, which never lists one; both now print the `models local` command.
+- **A forked conversation is no longer billed twice.** `/branch` copies the parent's
+  records under a new session id, and every report counted the copies again: 5,170
+  messages and $1,206 of $51,894 on this history. Forks of forks are followed back, and
+  where the original is gone one copy is kept. `quality`, `tools`, `context` and
+  `speculation` skip the copies too, and count a prompt once when a resumed file repeats it.
+- **A turn shared by subagent forks stays with the agent that wrote it**, not with
+  whichever copy counted more output. Totals do not change; per-agent figures can.
+- **Half an emoji in a tool result no longer stops `reread` and `doctor`.**
+- **`quality` recognises "no, ..." as a correction.** The pattern needed a letter straight
+  after the comma.
+- **`trace` shows the tokens behind turns that have no price**, in the text and as
+  `unknown_tokens` in the JSON. It gave only a count of them. On this history 123,529
+  such turns read 20B tokens from cache and wrote 206M.
+- **A tampered parse cache can no longer run code.** It was read with a plain
+  `pickle.load`, on every prompt; it now loads adder's own two types and nothing else.
+  One of the wrong shape crashed every report, and now only costs a re-parse.
+- **The guard prices what a call usually costs, for as long as it stays.** It priced
+  the 90th-percentile size (1,978 tokens for a shell call here, where they came to
+  1,013) and assumed every result was re-read until the session ended, through every
+  compaction. Replayed over 595,470 calls, `--full` prevents $1,121 rather than $7,919
+  and refuses 8,177 calls rather than 31,892. `adder live` and the prompt-time cost
+  notice use the same model.
+- **What compacting or restarting is worth is the difference between two contexts
+  walked turn by turn**, through the compactions Claude Code makes on its own. Tokens
+  freed times turns left went on crediting a reset after both contexts had been
+  compacted to the same size. For a 360K context with 830 turns left, compacting was
+  worth $4.38 by the old arithmetic and loses money by this one. The brief size
+  `adder handoff` allows is solved from it too: 75K there, not 257K.
+- **The compaction window you set is used**, whether by `/autocompact`, the environment
+  variable or `autoCompactWindow`, in the guard and in `adder live`.
+- **The guard remembers a read on a model with no price**, so it can refuse the second.
+- **`auto off` deletes only lines `auto on` wrote**, and `on` rewrites only those. A
+  hook of your own that shared a script's name, or wrapped ours, could be deleted by
+  `off`, or taken for an installed guard. `off` now names any line it leaves that
+  still runs adder.
+- **Effort is cut from the level each turn ran at.** `savings` counted turns at exactly
+  `high`, 2% of the output, and missed the 73% at `xhigh`; `plan` cut every turn as if
+  it had run at `high`. Both now take the smaller of the prior and the measured cut.
+  `plan`'s full configuration reaches 2.3x here, not 2.7x.
+- **`adder effort` compares levels on one model.** Pooled, it said `medium` writes 41%
+  less than `xhigh`. That was the gap between models: Opus 5.5 writes 7% less. It had
+  also counted 48,198 subagent turns as conversation.
+- **`bench` and `validate` print these multiples to two places.** 1.02x read as 1.0x,
+  and the 1.05x bar as 1.1x.
+- **`savings` says what its Haiku row assumes:** the same turns, done right.
+- **`adder trial` runs current models.** The baseline is Opus 5.5, and the other arms
+  Sonnet 5.6 and Haiku 5.5. The Haiku arms compact at 100K tokens, where its price goes
+  up fivefold. The September results in `docs/benchmark.md` are from the older models.
+- **`adder auto on --sonnet-subagents`** runs subagents that name no model on Sonnet,
+  by setting `CLAUDE_CODE_SUBAGENT_MODEL` in your own `settings.json`. It is opt-in,
+  shown before it is written, and `auto off` removes it. `auto on` also no longer
+  warns that this variable overrides the tier agents: since Claude Code v2.1.251 only
+  `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` does.
+  `bench` prices it from the recorded subagents that named no model, at 15% and 30%
+  of their work redone, and keeps it out of both headline multiples.
+- **adder says when it has fallen behind.** `doctor` names Claude models and prices
+  the last refresh has and this version does not, and token counts or billing modes
+  in recent Claude Code transcripts that it does not price. `models refresh` prints
+  the first of those too.
+- **Hooks no longer import from the project they run in.** `python -m` looks in the
+  working directory first, so a project's own `json.py` or `adder.py` was run on every
+  tool call in place of the real one. An empty entry in `PYTHONPATH` did the same. The
+  launcher, the installed hooks and the MCP server all leave both out now. Run
+  `adder auto on` again to rewrite installed hooks: it used to skip any it found. The
+  hook scripts from before v0.2 also find the package again.
+- **`adder doctor` reads the transcripts once.** Three checks each read them all; on a
+  week here (3 GB) that part took 53 CPU seconds and takes 20.
+- **A fork no longer takes its parent's turns.** Its file repeats them and was read
+  first, so they were reported as the subagent's, and a compaction among them was lost.
+- **Each subagent has its own cache.** A session's subagents were taken as one chain,
+  so every one after the first opened with a "lost" cache. On 9,231 sessions `cache`
+  finds 5,855 rebuilds, not 9,893, and $7,574 spent on them, not $8,518. `doctor`,
+  `sessions`, `anomalies`, `speed` and `debt` follow; the carry multiplier moves 1.4%.
+- **`adder agents` finds $878 of reads worth delegating here, not $2,865.** Two streams
+  can share a conversation, one at 719K tokens and one at 60K, and each step back to the
+  larger read as 658K tokens admitted when 317 were new. `context` and `anomalies` had
+  it too. The turn a read came on also counted subagents' turns, which moved the figure
+  by $2,000 with the order files were read in.
+- **`doctor` and `savings` no longer offer a cache setting that loses money.** They
+  counted $2,187 as recoverable, $2,176 of it by writing at the 1h TTL. That avoids
+  $2,156 and adds $3,124 to the other writes, and `cache` said so in the same report.
+  It is $10 now. New content in a turn that followed a pause is no longer counted as
+  lost, which could turn the advice round on a short history.
+- **`live` prices the next turn on the conversation's own output.** Small subagent
+  turns pulled the average down, and the horizon line quoted their count as well.
+- **`auto on` updates only hook lines it wrote.** One that runs your own script under
+  the same name, through a variable or `~`, or with `|| true` added stays as it is.
+  `auto off` no longer deletes a script of yours that shares one of our names, and
+  `auto on` no longer takes it for an installed guard.
+- **Subagents no longer lengthen a conversation** in `sched`, `savings` (splitting) and
+  `carry`'s "sessions here run N turns", or cheapen a turn in `live`'s projection.
+- **One line nested thousands deep no longer ends a report.** It is skipped.
+- **Compactions are read from Claude Code's own record.** They were guessed from a
+  context past 60% of the model's limit losing half of itself. Claude Code compacts a
+  1M window near 370K, so 185 were found on 9,231 sessions and `adder compact` now
+  finds 618. `sessions`, `carry` and everything priced from the carry model follow.
+- **`adder reread` counts only what the context still held.** It reported $8,998 on
+  9,231 sessions and now reports $30, and `doctor`, `savings` and `live` with it. New
+  lines of a file already seen, a subagent's own reads and reads after a compaction
+  all counted as repeats, as did edits confirmed in the same words, and a read after an
+  edit if a smaller read came between. Each was carried for every turn of the session,
+  subagents' included. `bench`'s duplicate row matched them to the wrong turns when a
+  session had subagents: $335, now $8.
+- **`adder validate` reads the transcripts twice less.** Two claims replayed the guard
+  separately and two more each parsed every command's result, about 110 CPU seconds a
+  time here. The enforcing claim also dropped per-tool floors and `guard_narrow` from
+  the settings it tested; it now keeps them.
+- **A model name with an ending adder does not know is unpriced.** It took the price
+  of the longest name it began with: `kimi-k3-us` was $0.19 a million input tokens
+  against the $4.50 LiteLLM lists. Of LiteLLM's names that only matched that way,
+  the wrong ones had 54 kinds of ending before and have one now, `-instruct`.
+- **A Claude name has to be one adder knows, dates and effort aside.** With Fable 5.2
+  in the table, `claude-fable-5-20260609` took its price: $0.20 a million cached
+  tokens for a model that charges $1.00. `claude-opus-5-6-mini` took Opus 5.6's.
+- **A failed refresh keeps the prices it had, and their date.** An answer with no
+  prices, or a dead OpenRouter beside a working Arena, was saved as a fresh catalog.
+- **An old refresh no longer overrides newer bundled prices.** The saved catalog won
+  whatever its age, so upgrading adder did not upgrade its prices.
+- **Prices for 23 providers sold direct**, among them Bedrock, Vertex, Azure,
+  Databricks, Groq, Together and Fireworks, 2,424 prices from models.dev and
+  LiteLLM's list, without the ones they disagree on. An id that names its provider now gets that provider's price, and
+  `adder hosts` ranks them beside OpenRouter's and prints a LiteLLM proxy config. Claude on Bedrock, Vertex or
+  Databricks was unpriced before. `adder models refresh` updates the list.
+- **Reads LiteLLM, Langfuse and Helicone logs**, each with its own rule for whether
+  cached and reasoning tokens sit inside the totals.
+- **A bare model name is priced at its maker's rate**, not a gateway's. `kimi-k3`
+  goes from $0.19 to $3 a million input tokens.
+- **`adder hosts MODEL`** ranks the providers of an open-weight model by what the
+  rest of the session costs on each, not by list price, and prints the OpenRouter
+  routing block. `adder models refresh --hosts MODEL` fetches the list.
+- **`adder models local`** turns an hourly machine cost into a price per token.
+  Self-hosted ids (`ollama/`, `vllm/`, `x:30b`) no longer take the hosted price;
+  neither they nor named builds (`-nvfp4`, `-awq`) count towards a total without one.
+- **`adder hook --print-config codex|gemini|qwen`** prints a guard for those
+  agents that refuses a re-read of a file the context already holds. Checked
+  against 8 real Codex sessions ($142), it would have refused nothing: Codex reads
+  in slices. Unmeasured on the other two.
+- **Qwen Code sessions, and OpenCode's SQLite database, are read.** OpenCode
+  stopped writing the files adder looked for in version 1.2.
+- **Arena ratings refresh again.** The leaderboard page answers 403, so ratings
+  come from its public dataset. Models are compared only on a shared board, and
+  `pick` scales output by Agent Arena's tokens per task.
+- **Prices that change.** Published long-prompt rates and cache-write premiums
+  now apply to every vendor: OpenAI bills cache writes at 1.25x input since GPT-6,
+  and adder had them at 1x. OpenRouter's `:batch` rows no longer enter rankings.
+  The bundled catalog is the 2026-12-24 snapshot (385 models from OpenRouter, 397 rated by Arena).
+- **GPT-4o was priced at twice its rate, and some models at half.** Dated snapshots
+  shared a catalog key and the last row won; 18 rows had taken their asynchronous
+  batch price. `gemini-2.5-flash` and `o3-mini` had no other price on record, so
+  their turns are now counted as unpriced.
+- **The ladder follows the model in use** on harnesses that pin no vendor, and on
+  Claude Code pointed at OpenRouter.
+
+- **The current Claude models are priced.** Opus 5.6, Sonnet 5.5 and 5.6,
+  Haiku 5.5, and Fable and Mythos 5.2 had no rate, so their turns were left out
+  of every total. One 7-day window went from $5,136.54 to $5,917.92. Haiku 5.5's
+  long-prompt rate (5x past 100K prompt tokens) and the 1.1x for US-only
+  inference are applied per turn.
+- **`--since` reaches every `doctor` check.** The tool, re-read, quality and
+  format checks scanned all history and set it against the window's total.
+  They also skip files last written before the window. On a 25 GB corpus those
+  checks took 146s, 191s and 157s for 30 days (tools, re-read, quality); all of
+  `doctor --since 7d` now takes about three minutes.
+- **Turns with no price are named wherever they are missing.** `doctor`, `live`
+  and `handoff` say which model it was, and every report that takes a window
+  prints a line on stderr. `live` no longer shows an older session's bill when
+  the current one is on an unlisted model.
+- **Two crashes on real transcripts.** Fast mode on a model with no fast rate
+  took down every report, and a call on an unpriced model took down `adder
+  guard` and `adder validate`. Both are now counted as unpriced.
+- **`compact` overstated its saving about fivefold.** It held the freed tokens
+  constant to the end of the session and counted the same turns again for each
+  later compaction. It now sums what each later turn was actually below the old
+  context: $75,664 became $13,820 over the same history. A context that comes
+  straight back within five turns is no longer called a compaction (15 of 198).
+- **`memory` and `doctor` charged every session for a long one's re-reads.**
+  Resident text is now priced over the turns that ran. 360 duplicated tokens
+  had been put at $265 for a week; it is $8.
+- **Unusual turns are no longer money at stake in `doctor`.** $1,191 headed the
+  list, most of it rebuilds of which `cache` finds $31 recoverable.
+- **`harvest` charged a rebuilt token twice,** once as input and once as a cache
+  write. Breakeven is 13.1 interruptions a session over 4,379 sessions.
+- **The restart headline is 1.4x, not 2.8x.** `plan` and `bench` kept one
+  simulated context for a session and its subagents, so a restart also reset the
+  subagents. On 541,885 turns that read as 1.7x; corrected it was 1.4x (1.3x at
+  the pessimistic corner) against the bill as recorded, and the replay of the turns as run matches the bill
+  instead of overshooting by $257. Hands off is 1.07x.
+- **`adder plan` prices the model your subagents run on** (`--subagent-model`).
+  They were 46% of $51,038 and no regime could touch them. Sonnet 5.6 takes
+  the hands-off figure from 1.02x to 1.17x with 15% redone, an assumption. Its target search skips settings
+  that cannot reach the target, with the same answer.
+- **`memory` averages the input rate over the contexts on record.** One median
+  context put a long Haiku history up to 3x out, and `--model` 5x low.
+- **`verify`, `validate`, `simulate` and `regret` name unpriced turns.**
+- **A rebuild or a sibling product no longer takes the parent's price.**
+  `o3-deep-research` was billed at $2/$8 as `o3` and LiteLLM lists $10/$40;
+  `GLM-5.3-FP8-dynamic` and `-exl2` took the hosted model's rate. Unlisted ones
+  are now unpriced and named in the notice.
+- **A bad download cannot replace good prices.** An empty models.dev answer was
+  saved as newer, and `kimi-k3` input went from $3.00 to $0.192. A zero cached
+  rate on a paid model is a blank (`glm-5.3` re-reads were free), a new price
+  drops the old cache rates, and negative prices are ignored.
+- **Codex turns keep who served them.** A model run in LM Studio took the hosted
+  price. Eight local rollouts, all from OpenAI, are unchanged at $142.33.
+- **OpenCode's reasoning is billed** where the record shows it is outside the
+  output: every version 2 turn, and version 1 with a total. LiteLLM's one-hour
+  cache writes are priced as such.
+- **`claude-opus-5.6` is Opus 5.6.** Dotted ids, as Copilot writes them, matched
+  Opus 5 and paid 2.5x for cache reads (Fable 5.2: 5x). An unknown dotted release
+  is unpriced. Ids ending in `-fast` bill the fast rate, twice what they did.
+- **`agents` reprices every turn of a subagent run.** It priced one pass over the
+  largest context, so a 300-turn run was offered a fraction of the saving
+  `savings` gave it. It now shows the saving per type on Sonnet and on Haiku and
+  where to set it. Forks are left out: they run on the parent's model. `doctor`
+  counts only the saving down to Sonnet.
+- **Subagent spend by type.** `adder agents` and `adder trace --by agent` read
+  the type Claude Code records beside each subagent transcript.
+- **Cache-read multiples are applied per model.** They range from 0.025x to
+  0.10x of input, and one pooled figure was used for all of them.
+- **Five of `adder validate`'s claims no longer hold,** measured on 9,234
+  sessions, with forks counted once. The carry is 1.0x the sum (bar 5x), restarts reach 1.18x
+  (bar 2x), the frontier regime 3.6x (bar 10x), installing 1.02x (bar 1.05x), and
+  activating the guard 1.02x (bar 1.08x). The bars are unchanged.
+- **Reports are faster.** `trace --since 7d` took 49s warm and takes 12s.
+  `doctor` and `guard --json` look for the guard's own sessions by file name
+  instead of reading all 34,194 files: 98s to 6.5s, with the same answer.
+
 - **`adder mcp` is read-only again.** A tool argument reached the child
   process bare, so `{"task": "--record"}` became the flag and wrote the ledger,
   and `{"root": "--help"}` returned usage. Options are now `--k=value` and the

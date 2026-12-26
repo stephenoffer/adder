@@ -307,10 +307,10 @@ def nothing_found(subject: str, root: str, *, window: str = "",
                           "a usage record this reader recognised, so there is nothing "
                           "to price. This is a format problem, not an empty history."),
                 "",
-                *wrap("Handled: Claude Code, Codex CLI, Gemini CLI and OpenCode "
-                      "transcripts, the Anthropic and OpenAI APIs (chat and "
-                      "responses), the Gemini API, OpenTelemetry "
-                      "`gen_ai.usage.*` spans, and any record with plain "
+                *wrap("Handled: Claude Code, Codex CLI, Gemini CLI, Qwen Code, OpenCode, "
+                      "Copilot CLI, Cline, Goose, Kilo Code and Pi sessions, the Anthropic and OpenAI APIs (chat and "
+                      "responses), the Gemini API, OpenTelemetry and "
+                      "OpenInference spans, and any record with plain "
                       "input/output token counts. A log with no token counts in "
                       "it cannot be priced by anything."),
                 ""]

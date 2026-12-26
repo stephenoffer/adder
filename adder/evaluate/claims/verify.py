@@ -22,9 +22,9 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-from adder.core.filters import day_of
+from adder.core.filters import day_of, load_named
 from adder.core.filters import root_of as _root_of
-from adder.core.trace import DEFAULT_ROOT, load_sessions
+from adder.core.trace import DEFAULT_ROOT
 
 
 def _day(ts: str | None) -> date | None:
@@ -60,7 +60,7 @@ class Window:
 
 def compare(cutover: date, root: Path | str = DEFAULT_ROOT) -> tuple[Window, Window]:
     before, after = Window("before"), Window("after")
-    for s in load_sessions(root).values():
+    for s in load_named(root).values():
         # Main chain only. Every number this report decomposes is about the
         # conversation's own context: `out_per_turn` x `turns/session` is the
         # cumulative-output model of how a prefix grows, and a subagent's turns

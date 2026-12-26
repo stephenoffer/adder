@@ -289,3 +289,10 @@ class TestSourceField:
             record(Outcome(tier="T1", model="m", project="p", escalated=False,
                            source=source), log)
         assert evidence("T1", None, log).n == 6
+
+
+def test_a_cheaper_successor_does_not_promote_its_predecessor():
+    """Haiku 4.5 ($1) is nearer Sonnet's $2 than Haiku 5.5's $0.10, so matching
+    on price alone filed every Haiku run on record as evidence about T1."""
+    assert tier_for_model("claude-haiku-4-5") == "T0"
+    assert tier_for_model("claude-sonnet-4-6") == "T1"

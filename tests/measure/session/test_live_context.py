@@ -53,6 +53,71 @@ class TestCompactionNet:
         assert report(ttl="1h").compaction_net() < report(ttl="5m").compaction_net()
 
 
+OPUS_56 = {"model": "claude-opus-5-6", "growth": 900.0, "floor": 20_000}
+
+
+class TestAgainstWalkingItTurnByTurn:
+    """Freed tokens x turns credited a reset long after both contexts had been
+    compacted to the same size: $4.38 for a compaction that lost $1.57."""
+
+    def _walk(self, start, turns):
+        total, ctx = 0.0, start
+        for _ in range(turns):
+            if ctx > 367_000:
+                ctx = 93_000
+                total += ctx * 5.0 / 1e6                # rebuilt at the write rate
+            total += ctx * 4.0 * 0.10 / 1e6             # $4/M, re-read at 0.10x
+            ctx += 900
+        return total
+
+    @pytest.mark.parametrize("context", [150_000, 300_000, 360_000, 367_100])
+    @pytest.mark.parametrize("turns", [100, 830])
+    def test_both_resets(self, report, context, turns):
+        r = report(context=context, expected_remaining=turns, **OPUS_56)
+        carry_on, after = self._walk(context, turns), min(context * 0.35, 93_000)
+        assert r.restart_net() == pytest.approx(
+            carry_on - self._walk(22_000, turns) - 0.13, abs=0.01)
+        assert r.compaction_net() == pytest.approx(
+            carry_on - self._walk(after, turns) - after * 5.0 / 1e6, abs=0.01)
+
+    @pytest.mark.parametrize("context,turns,breakeven", [
+        (150_000, 400, 99_000), (300_000, 830, 96_000), (360_000, 400, 85_000),
+        (360_000, 830, 75_000)])                   # worked out apart from this code
+    def test_the_brief_allowed_is_where_a_restart_stops_paying(
+            self, report, context, turns, breakeven):
+        """360K was allowed 257K, which lost $2.81."""
+        r = report(context=context, expected_remaining=turns, read_mult=0.05,
+                   opening_cost=22_000 * 5.0 / 1e6, **OPUS_56)
+        most = r.brief_limit()
+
+        def left(brief):
+            return r.restart_net(handoff_tokens=brief) - max(0, brief - 2_000) * 5.0 / 1e6
+        assert most == pytest.approx(breakeven, abs=1_500)
+        assert left(most) > 0 >= left(most + 1_000)
+        assert report(context=20_000, **OPUS_56).brief_limit() == 0
+
+    @pytest.mark.parametrize("worth,verdict", [
+        (1.6e-13, ("carry on", 0.0)), (0.004, ("carry on", 0.0)), (0.01, ("compact", 0.01))])
+    def test_under_half_a_cent_is_not_advice(self, report, monkeypatch, worth, verdict):
+        """Rounding noise came out as "compact, worth $0.00"."""
+        monkeypatch.setattr(live.LiveReport, "compaction_net", lambda self, **k: worth)
+        monkeypatch.setattr(live.LiveReport, "restart_net", lambda self, **k: -1.0)
+        assert report(**OPUS_56).context_verdict() == verdict
+
+    def test_a_compaction_stops_at_the_floor(self, report):
+        kw = {**OPUS_56, "floor": 110_000}
+        r = report(context=300_000, expected_remaining=3_000, opening_cost=0.6,
+                   read_mult=0.05, **kw)
+        assert r.context_verdict() == ("compact", pytest.approx(1.97, abs=0.05))
+
+    def test_one_turn_past_the_limit_is_not_a_bigger_window(self, report):
+        """It jumped from $6.87 to $46.95 between 366,900 and 367,100 tokens."""
+        near, over = (report(context=c, expected_remaining=830, **OPUS_56)
+                      for c in (366_900, 367_100))
+        assert over.restart_net() == pytest.approx(near.restart_net(), rel=0.05)
+        assert over.rereads == pytest.approx(near.rereads, rel=0.05)
+
+
 class TestRestartNet:
     def test_a_large_context_and_long_horizon_favours_restarting(self, report):
         assert report(context=500_000, expected_remaining=400).restart_net() > 0

@@ -19,9 +19,10 @@ import pytest
 from adder.core.trace import (
     GROUPINGS,
     Session,
+    Skipped,
     Turn,
+    compaction_turns,
     group_by,
-    is_compaction,
     iter_file,
     load_sessions,
     summarize_sessions,
@@ -123,6 +124,26 @@ class TestUnknownAndSynthetic:
     def test_synthetic_records_are_not_turns(self, tmp_path):
         p = _write(tmp_path, [_rec("m1"), _rec("m2", model="<synthetic>")])
         assert len(list(iter_file(p))) == 1
+
+    def test_an_unpriced_turn_is_counted_once_not_per_content_block(self, tmp_path):
+        p = _write(tmp_path, [_rec("m2", model="gpt-9-turbo")] * 3)
+        seen: dict[str, int] = {}
+        assert list(iter_file(p, unknown=seen)) == []
+        assert seen == {"gpt-9-turbo": 1}
+
+    def test_the_tally_covers_the_window_and_not_the_disk(self, tmp_path):
+        """`trace --since 7d` warned about every unpriced turn ever recorded."""
+        from datetime import date
+
+        from adder.core.filters import Window
+
+        old = {**_rec("m1", model="gpt-9-turbo"), "timestamp": "2026-01-05T12:00:00Z"}
+        new = {**_rec("m2", model="gpt-9-turbo"), "timestamp": "2026-06-05T12:00:00Z"}
+        _write(tmp_path, [old, new])
+        seen: dict[str, int] = {}
+        load_sessions(tmp_path, use_cache=False, unknown=seen,
+                      keep=Window(since=date(2026, 6, 1)).keeps_turn)
+        assert seen == {"gpt-9-turbo": 1}
 
     def test_unknown_tally_survives_the_parse_cache(self, tmp_path, monkeypatch):
         import adder.core.trace as trace
@@ -363,17 +384,126 @@ class TestCompactionsUseTheOneDetector:
         s = self._sess([self._turn(900_000), self._turn(5_000, side=True)])
         assert s.compactions() == 0
 
-    def test_it_is_the_same_function_carry_uses(self):
-        from adder.measure.window.carry import is_compaction as carry_version
+    def test_every_report_counts_the_same_ones(self):
+        """`sessions`, `compact` and `carry` each had a detector once, and
+        disagreed about how many compactions one session had."""
+        from adder.measure.window.carry import _context_dynamics
+        from adder.measure.window.compact import find_events
 
-        assert carry_version is is_compaction
+        s = self._sess([self._turn(c) for c in
+                        [950_000, 50_000] + [60_000] * 6 + [950_000, 190_000, 200_000]])
+        assert s.compactions() == len(find_events({"s": s})) == 2
+        _growth, survival, period, trigger = _context_dynamics([s])
+        assert (period, trigger) == (8, 950_000)
+        assert survival == pytest.approx((50 / 950 + 190 / 950) / 2)
 
-    def test_and_the_same_one_compact_uses(self):
-        from adder.measure.window.compact import is_compaction_pair
+    def test_a_recorded_compaction_counts_at_any_size(self, tmp_path):
+        """185 were found where Claude Code had recorded 739: it compacts a 1M
+        window at about 370K, and the shape was only looked for above 600K."""
+        def turn(mid, ctx, out=10, **kw):
+            r = {**_rec(mid), **kw}
+            usage = {"input_tokens": 0, "cache_read_input_tokens": ctx, "output_tokens": out}
+            return {**r, "message": {**r["message"], "usage": usage}}
 
-        turns = [self._turn(950_000), self._turn(50_000)]
-        assert is_compaction_pair(turns, 1)
-        assert not is_compaction_pair([self._turn(60_000), self._turn(30_000)], 1)
+        def cut(uid, **kw):
+            return {"type": "system", "subtype": "compact_boundary", "uuid": uid, **kw}
+
+        side = {"agentId": "a1", "isSidechain": True}
+        _write(tmp_path, [
+            turn("m1", 370_000), cut("b1"),
+            turn("m1", 370_000, 20),            # the end of m1, written late
+            turn("m2", 60_000), turn("m2", 60_000, 30),
+            cut("b2", **side), turn("m3", 80_000),      # a subagent's, not this one's
+            turn("m4", 370_000), cut("b1"), turn("m5", 200_000),    # b1 again, a copy
+            cut("b3"), turn("m6", 210_000),     # nothing was lost
+            cut("b4"), turn("m7", 90_000)], name="x.jsonl")
+        (s,) = load_sessions(tmp_path, use_cache=False).values()
+        assert [t.msg_id for t in s.turns if t.compacted] == ["m2", "m6", "m7"]
+        assert compaction_turns(s.turns) == [1, 6]
+        assert s.compactions() == 2
+
+    @pytest.mark.parametrize("between", [
+        {"model": "nope-1"}, {"model": "<synthetic>"}, {"side": True}])
+    def test_a_turn_that_is_not_kept_does_not_take_the_compaction_with_it(self, tmp_path,
+                                                                         between):
+        side = {"isSidechain": True} if between.pop("side", False) else {}
+        _write(tmp_path, [
+            _rec("m1", read=300_000),
+            {"type": "system", "subtype": "compact_boundary", "uuid": "b1", "sessionId": "s"},
+            {**_rec("m2", read=30_000, **between), **side},
+            _rec("m3", read=31_000)], name="x.jsonl")
+        for cached in (False, True):
+            (s,) = load_sessions(tmp_path, use_cache=cached).values()
+            assert s.compactions() == 1
+
+    def test_a_compaction_repeated_in_a_second_file_is_one(self, tmp_path):
+        """A resumed session's file can open with the record, before a new turn."""
+        cut = {"type": "system", "subtype": "compact_boundary", "uuid": "b1", "sessionId": "s"}
+        _write(tmp_path, [_rec("m1", read=300_000), cut, _rec("m2", read=60_000),
+                          _rec("m3", read=90_000)], name="a.jsonl")
+        _write(tmp_path, [cut, _rec("m4", read=70_000)], name="b.jsonl")
+        (s,) = load_sessions(tmp_path, use_cache=False).values()
+        assert s.n_turns == 4
+        assert s.compactions() == 1
+
+    def test_the_copy_that_counts_is_the_one_where_the_context_fell(self, tmp_path):
+        cut = {"type": "system", "subtype": "compact_boundary", "uuid": "b1", "sessionId": "s"}
+        _write(tmp_path, [cut, _rec("m4", read=40_000)], name="a.jsonl")
+        _write(tmp_path, [_rec("m1", read=300_000), cut, _rec("m2", read=30_000)],
+               name="b.jsonl")
+        (s,) = load_sessions(tmp_path, use_cache=False).values()
+        assert s.compactions() == 1
+
+    @pytest.mark.parametrize("fuller", [False, True])
+    def test_a_fork_does_not_take_its_parents_turns(self, tmp_path, fuller):
+        cut = {"type": "system", "subtype": "compact_boundary", "uuid": "b1", "sessionId": "s"}
+        turns = [_rec("m1", read=300_000), cut, _rec("m2", read=30_000)]
+        _write(tmp_path, [*turns, _rec("m3", read=31_000)], name="s.jsonl")
+        side = {"agentId": "f1", "isSidechain": True}
+        copies = [{**r, **side} for r in json.loads(json.dumps(turns))]
+        if fuller:
+            copies[2]["message"]["usage"]["output_tokens"] = 999
+        (tmp_path / "s" / "subagents").mkdir(parents=True)
+        _write(tmp_path / "s" / "subagents", [*copies, {**_rec("m9", read=9_000), **side}],
+               name="agent-f1.jsonl")
+        for cached in (False, True, True):
+            (s,) = load_sessions(tmp_path, use_cache=cached).values()
+            assert [t.msg_id for t in s.main_turns] == ["m1", "m2", "m3"]
+            assert [t.msg_id for t in s.turns if t.sidechain] == ["m9"]
+            assert s.compactions() == 1
+            assert (s.main_turns[1].out == 999) is fuller
+
+    def test_two_compactions_around_a_turn_with_no_price_are_one_drop(self, tmp_path):
+        cut = {"type": "system", "subtype": "compact_boundary", "sessionId": "s"}
+        _write(tmp_path, [
+            _rec("m1", read=300_000), {**cut, "uuid": "b1"}, _rec("m2", read=9, model="nope-1"),
+            {**cut, "uuid": "b2"}, _rec("m3", read=20_000), _rec("m4", read=21_000),
+            _rec("m5", read=15_000)], name="x.jsonl")
+        (s,) = load_sessions(tmp_path, use_cache=False).values()
+        assert [t.msg_id for t in s.turns if t.compacted] == ["m3"]
+
+    def test_a_parent_in_a_later_folder_keeps_its_turns(self, tmp_path):
+        turns = [_rec("m1", read=300_000), _rec("m2", read=301_000)]
+        for d in ("a/s/subagents", "b"):
+            (tmp_path / d).mkdir(parents=True)
+        _write(tmp_path / "a/s/subagents", [
+            {**r, "agentId": "f1", "isSidechain": True} for r in turns], name="agent-f1.jsonl")
+        _write(tmp_path / "b", turns, name="s.jsonl")
+        (s,) = load_sessions(tmp_path, use_cache=False).values()
+        assert [t.sidechain for t in s.turns] == [False, False]
+
+    @pytest.mark.parametrize("model", ["grok-4", "a-model-nobody-lists"])
+    def test_a_drop_on_a_model_with_no_known_window_is_not_one(self, model):
+        """Grok 4 has a price and no published window, and the drop raised instead."""
+        from adder.core.trace import is_compaction
+
+        assert is_compaction(700_000, 90_000, "claude-opus-5")
+        assert not is_compaction(700_000, 90_000, model)
+
+    def test_a_context_that_comes_straight_back_was_not_compacted(self):
+        """A side request between two turns of a 750K conversation."""
+        s = self._sess([self._turn(c) for c in (750_000, 50_000, 751_000, 752_000)])
+        assert s.compactions() == 0
 
 
 class TestTheIrreducibleFloorIsMainChain:
@@ -425,3 +555,140 @@ class TestTheIrreducibleFloorIsMainChain:
                         self._turn(90_000)])
         _, base, _ = decompose_read_cost({"s": s})
         assert base > 0
+
+
+# Which turns answer a person. `--pause-cold` is priced on these and no others. The
+# replay first took any reply after an idle hour as somebody coming back, and a build that
+# ran for an hour looks the same from the timestamps.
+def _user(content="fix the parser", **kw):
+    return {"type": "user", "entrypoint": "cli", "message": {"content": content}, **kw}
+
+
+def _answer(mid, out=5, **kw):
+    return {"type": "assistant", "sessionId": "S", "timestamp": "2026-12-01T10:00:00Z", **kw,
+            "message": {"id": mid, "model": "claude-opus-5-6", "content": [],
+                        "usage": {"input_tokens": 10, "output_tokens": out}}}
+
+
+def _typed(write_jsonl, *records):
+    return [t.typed for t in iter_file(write_jsonl(records) / "s.jsonl")]
+
+
+@pytest.mark.parametrize("prompt", [
+    _user(), _user([{"type": "text", "text": "look at this"}, {"type": "image"}]),
+    _user(origin={"kind": "human"}), _user(entrypoint="claude-vscode")])
+def test_a_typed_prompt_marks_the_first_reply_only(write_jsonl, prompt):
+    result = _user([{"type": "tool_result", "content": "ok"}])
+    assert _typed(write_jsonl, prompt, _answer("a"), _answer("a", out=9), result,
+                  _answer("b")) == [True, False]
+
+
+@pytest.mark.parametrize("other", [
+    _user([{"type": "tool_result", "content": "fix the parser"}]),
+    _user("<task-notification>done</task-notification>"), _user("/compact"),
+    _user(origin={"kind": "peer"}), _user(isMeta=True), _user(isSidechain=True),
+    _user("This session is being continued", isCompactSummary=True),
+    _user(entrypoint="sdk-cli"), _user(entrypoint=None), _user(None), _user([]), _user("  ")])
+def test_nothing_else_does(write_jsonl, other):
+    assert _typed(write_jsonl, other, _answer("a")) == [False]
+
+
+def test_a_subagents_reply_does_not_use_it_up(write_jsonl):
+    assert _typed(write_jsonl, _user(), _answer("a", isSidechain=True), _answer("b")) == [False, True]
+
+
+@pytest.mark.parametrize("later,typed", [
+    (_user("[Request interrupted by user]"), False), (_user("/review"), False),
+    (_user("<task-notification>done</task-notification>"), False),
+    (_user(isMeta=True, origin={"kind": "peer"}), False),
+    # None of these is a prompt, so the one before is still what gets answered.
+    (_user(isMeta=True), True), (_user(isSidechain=True), True),
+    (_user("This session is being continued", isCompactSummary=True), True),
+    (_user([{"type": "tool_result", "content": "ok"}]), True)])
+def test_a_later_prompt_replaces_one_never_answered(write_jsonl, later, typed):
+    assert _typed(write_jsonl, _user(), later, _answer("a")) == [typed]
+
+
+@pytest.mark.parametrize("outs", [(5, 900, 40), (900, 5, 40), (40, 5, 900)])
+@pytest.mark.parametrize("done", [0, 1, 2])
+def test_records_of_one_message_keep_the_fullest_count_in_any_order(write_jsonl, outs, done):
+    """Keeping the last one instead passed every other test here."""
+    records = [_answer("a", out=n) for n in outs]
+    for i, r in enumerate(records):
+        r["message"]["content"] = [{"type": "tool_use", "id": f"t{i}", "name": f"Tool{i}"}]
+    records[done]["message"]["stop_reason"] = "end_turn"
+    [t] = iter_file(write_jsonl(records) / "s.jsonl")
+    assert t.out == 900 and t.final and set(t.tools) == {"Tool0", "Tool1", "Tool2"}
+
+
+_SKIPPED = Skipped("glm-9", "s", "p", False, None)
+
+
+class _Payload:
+    def __init__(self, target):
+        self.target = target
+
+    def __reduce__(self):
+        import os
+
+        return os.mkdir, (str(self.target),)
+
+
+def test_a_tampered_cache_cannot_run_code(tmp_path, monkeypatch):
+    import pickle
+
+    from adder.core import trace
+
+    ran, cache = tmp_path / "ran", tmp_path / "cache"
+    cache.write_bytes(pickle.dumps({"v": trace.CACHE_VERSION, "files": _Payload(ran)}))
+    monkeypatch.setattr(trace, "CACHE_PATH", cache)
+    assert trace._cache_load() == {} and not ran.exists()
+    pickle.loads(cache.read_bytes())
+    assert ran.exists(), "the payload has to be one that works"
+
+
+def test_the_cache_gives_back_every_kind_it_stores(write_jsonl, tmp_path, monkeypatch):
+    """A type it refused would only show as a slow run: a failed load is silent."""
+    from adder.core import trace
+
+    monkeypatch.setattr(trace, "CACHE_PATH", tmp_path / "cache")
+    odd = _answer("b")
+    odd["message"]["model"] = "totally-made-up-9"
+    root = write_jsonl([_answer("a"), odd])
+    trace.load_sessions(root)
+    [entry] = trace._cache_load().values()
+    assert "Turn(" in repr(entry) and "Skipped(" in repr(entry)
+
+
+@pytest.mark.parametrize("spoil", [
+    lambda key, entry: [], lambda key, entry: "x", lambda key, entry: None,
+    lambda key, entry: {key: 5}, lambda key, entry: {key: entry[:2]},
+    lambda key, entry: {key: (entry[0], [5], {})},
+    lambda key, entry: {key: (entry[0], [], {5: 1})},
+    lambda key, entry: {key: (entry[0], None, {})},
+    lambda key, entry: {key: (*entry[:2], [])},
+    lambda key, entry: {key: (*entry[:2], {_SKIPPED: 1})}])
+def test_a_cache_of_the_wrong_shape_costs_a_reparse_and_nothing_else(
+        write_jsonl, tmp_path, monkeypatch, spoil):
+    from adder.core import trace
+
+    monkeypatch.setattr(trace, "CACHE_PATH", tmp_path / "cache")
+    root = write_jsonl([_answer("a")])
+    trace.load_sessions(root)
+    [(key, entry)] = trace._cache_load().items()
+    trace._cache_store(spoil(key, entry))
+    [s] = trace.load_sessions(root, unknown={}).values()
+    assert s.n_turns == 1
+
+
+def test_two_sessions_in_one_file_keep_their_own_compactions(tmp_path):
+    cut = {"type": "system", "subtype": "compact_boundary", "uuid": "b", "sessionId": "x"}
+    p = _write(tmp_path, [_rec("m1", session="x"), _rec("m2", session="y"), cut,
+                          _rec("m3", session="y"), _rec("m4", session="x")])
+    assert [t.msg_id for t in iter_file(p) if t.compacted] == ["m4"]
+
+
+def test_a_token_count_too_big_for_a_float_is_not_one():
+    from adder.core.trace import _count
+
+    assert _count(10 ** 400) == 0 and _count(7) == 7

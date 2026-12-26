@@ -33,21 +33,18 @@ from pathlib import Path
 
 from adder.core.filters import day_of as _day
 from adder.core.filters import root_of as _root_of
+from adder.core.scan import COPY, Copies, Reader, read_records
+from adder.core.trace import as_prompt, queued_by, typed_record
 from adder.pricing.prices import is_synthetic
 from adder.util.records import mapping
 
 # Phrases that mark the operator correcting or redirecting the agent.
 _CORRECTION = re.compile(
-    r"\b(no,|nope\b|that'?s (wrong|not right|incorrect)|not what i|"
+    r"\bno,|\b(nope\b|that'?s (wrong|not right|incorrect)|not what i|"
     r"you (broke|missed|forgot)|still (failing|broken|wrong)|"
     r"undo|revert|try again|doesn'?t work|didn'?t work)\b", re.I)
 
 _INTERRUPT = re.compile(r"\[Request interrupted", re.I)
-
-# Meta-messages Claude Code injects that are not human instructions.
-_SYNTHETIC = re.compile(
-    r"^\s*(<(command-name|command-message|local-command|system-reminder|"
-    r"user-prompt-submit-hook)|Caveat: The messages below)", re.I)
 
 
 @dataclass
@@ -56,7 +53,9 @@ class QualityStats:
     api_errors: int = 0
     tool_calls: int = 0
     tool_errors: int = 0
-    user_prompts: int = 0
+    user_prompts: int = 0       # typed by a person
+    unattended_turns: int = 0   # in sessions where nobody typed one
+    unsaid: int = 0             # messages sent mid-run that do not say who sent them
     corrections: int = 0
     interrupts: int = 0
     edits: int = 0
@@ -77,7 +76,9 @@ class QualityStats:
 
     @property
     def turns_per_prompt(self) -> float:
-        return self.turns / self.user_prompts if self.user_prompts else 0.0
+        """Turns each request took, in the sessions somebody was asking in."""
+        attended = self.turns - self.unattended_turns
+        return attended / self.user_prompts if self.user_prompts else 0.0
 
     @property
     def api_error_rate(self) -> float:
@@ -140,112 +141,137 @@ def scan(root: Path | str, *, since: date | None = None,
     way every other report does. `sessions`, when given, replaces the date
     bounds with a set of session ids to keep whole; `compare()` uses it.
     """
-    from adder.core.trace import transcripts
+    if window is not None:
+        since = until = sessions = None
+    return read_records(root, [reader(since=since, until=until, sessions=sessions)],
+                        window=window)[0]
 
-    paths = transcripts(root)
-    q = QualityStats()
-    # Deduplication is scan-wide, not per file, and it is by the id of the
-    # thing being counted. Two mechanisms replay records here: Claude Code
-    # writes one record per content block repeating the message envelope on
-    # each, and a resumed session writes a new `.jsonl` that restates earlier
-    # turns. `trace.load_sessions`, `tools.scan`, `reread.scan` and
-    # `shapes.iter_results` all dedup for this reason; this scan did not, so
-    # every rate it reports -- tool errors, corrections, turns per prompt --
-    # was computed over a population that counts a resumed session twice.
-    seen_msg: set[tuple[str, str]] = set()
-    seen_use: set[str] = set()
-    answered: set[str] = set()
-    seen_files: set[str] = set()
-    for path in paths:
-        try:
-            fh = path.open(encoding="utf-8", errors="replace")
-        except OSError:
+
+def reader(*, since: date | None = None, until: date | None = None,
+           sessions: set[str] | None = None) -> Reader:
+    """`scan`, for a caller that is reading the transcripts for something else too."""
+    count = _Count()
+    counted = True
+    # Every record until the file has counted as a session; after that only its
+    # turns and its prompts matter.
+    while (item := (yield not counted)) is not None:
+        path, d = item
+        if d is None:
+            counted = False
             continue
-        counted = False
-        with fh:
-            for line in fh:
-                try:
-                    d = json.loads(line)
-                except (json.JSONDecodeError, ValueError):
-                    continue
-                if window is not None:
-                    if not window.keeps_record(d, path.parent.name):
-                        continue
-                elif sessions is not None:
-                    if str(d.get("sessionId") or path.stem) not in sessions:
-                        continue
-                else:
-                    day = _day(d.get("timestamp"))
-                    if since and (day is None or day < since):
-                        continue
-                    if until and (day is None or day >= until):
-                        continue
-                typ = d.get("type")
-                session = str(d.get("sessionId") or path.stem)
-                if not counted:
-                    # By conversation, not by file: a resumed session is two
-                    # transcripts, and counting both made `sessions` disagree
-                    # with every other report on the same corpus.
-                    counted = True
-                    if session not in seen_files:
-                        seen_files.add(session)
-                        q.sessions += 1
-                msg = mapping(d, "message")
-                content = msg.get("content")
+        session = str(d.get("sessionId") or path.stem)
+        if d.get(COPY) or not _kept(d, session, since, until, sessions):
+            continue
+        counted = True
+        count.record(d, session)
+    return count.done()
 
-                if typ == "assistant":
-                    mid = str(msg.get("id") or "")
-                    if is_synthetic(str(msg.get("model") or "")):
-                        q.api_errors += 1
-                        continue
-                    blocks = content if isinstance(content, list) else []
-                    for b in blocks:
-                        if isinstance(b, dict) and b.get("type") == "tool_use":
-                            use_id = str(b.get("id") or "")
-                            if use_id:
-                                if use_id in seen_use:
-                                    continue
-                                seen_use.add(use_id)
-                            q.tool_calls += 1
-                            name = b.get("name")
-                            inp = b.get("input") or {}
-                            if name in ("Edit", "Write", "NotebookEdit") and isinstance(inp, dict):
-                                fp = inp.get("file_path") or inp.get("notebook_path")
-                                if fp:
-                                    q.edits += 1
-                                    q.edited_files[str(fp)] += 1
-                    key = (session, mid)
-                    if mid and key in seen_msg:
-                        continue
-                    if mid:
-                        seen_msg.add(key)
-                    q.turns += 1
 
-                elif typ == "user":
-                    blocks = content if isinstance(content, list) else []
-                    is_tool_reply = any(
-                        isinstance(b, dict) and b.get("type") == "tool_result"
-                        for b in blocks
-                    )
-                    for b in blocks:
-                        if not (isinstance(b, dict) and b.get("type") == "tool_result"):
-                            continue
-                        use_id = str(b.get("tool_use_id") or "")
-                        if use_id:
-                            if use_id in answered:
-                                continue
-                            answered.add(use_id)
-                        if b.get("is_error"):
-                            q.tool_errors += 1
-                    text = _flat_text(content)
-                    if _INTERRUPT.search(text):
-                        q.interrupts += 1
-                    # A real human instruction: not a tool reply, not injected meta.
-                    if not is_tool_reply and text.strip() and not _SYNTHETIC.match(text):
-                        q.user_prompts += 1
-                        if _CORRECTION.search(text):
-                            q.corrections += 1
-    return q
+def _kept(d: dict, session: str, since: date | None, until: date | None,
+          sessions: set[str] | None) -> bool:
+    if sessions is not None:
+        return session in sessions
+    day = _day(d.get("timestamp"))
+    return not ((since and (day is None or day < since))
+                or (until and (day is None or day >= until)))
+
+
+class _Count:
+    """The proxies, counted a record at a time.
+
+    Deduplication is scan-wide, not per file, and it is by the id of the thing being
+    counted. Two mechanisms replay records here: Claude Code writes one record per
+    content block repeating the message envelope on each, and a resumed session writes a
+    new `.jsonl` that restates earlier turns. `trace.load_sessions`, `tools.scan`,
+    `reread.scan` and `shapes.iter_results` all dedup for this reason; this scan did not,
+    so every rate it reports -- tool errors, corrections, turns per prompt -- was
+    computed over a population that counts a resumed session twice.
+    """
+
+    def __init__(self) -> None:
+        self.q = QualityStats()
+        self.seen_msg: set[tuple[str, str]] = set()
+        self.seen_use: set[str] = set()
+        self.answered: set[str] = set()
+        self.said: set[str] = set()             # prompts, which a resumed file repeats
+        # By conversation, not by file: a resumed session is two transcripts, and
+        # counting both made `sessions` disagree with every other report here.
+        self.turns_in: dict[str, int] = {}
+        self.unsaid: set[str] = set()           # sent mid-run, by nobody it names
+        self.asked: set[str] = set()            # sessions with a prompt somebody typed
+
+    def record(self, d: dict, session: str) -> None:
+        self.turns_in.setdefault(session, 0)
+        if queued_by(d) == "":
+            self.unsaid.add(str(d["attachment"].get("source_uuid") or d.get("uuid") or ""))
+        d = as_prompt(d)
+        msg = mapping(d, "message")
+        content = msg.get("content")
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        if d.get("type") == "assistant":
+            self.turn(msg, blocks, session)
+        elif d.get("type") == "user":
+            results = [b for b in blocks if b.get("type") == "tool_result"]
+            for b in results:
+                self.result(b)
+            self.prompt(d, _flat_text(content), session, is_tool_reply=bool(results))
+
+    def turn(self, msg: dict, blocks: list[dict], session: str) -> None:
+        if is_synthetic(str(msg.get("model") or "")):
+            self.q.api_errors += 1
+            return
+        for b in blocks:
+            if b.get("type") == "tool_use":
+                self.call(b)
+        mid = str(msg.get("id") or "")
+        if mid and (session, mid) in self.seen_msg:
+            return
+        self.seen_msg.add((session, mid))
+        self.q.turns += 1
+        self.turns_in[session] += 1
+
+    def call(self, b: dict) -> None:
+        use_id = str(b.get("id") or "")
+        if use_id and use_id in self.seen_use:
+            return
+        self.seen_use.add(use_id)
+        self.q.tool_calls += 1
+        inp = b.get("input")
+        if b.get("name") in ("Edit", "Write", "NotebookEdit") and isinstance(inp, dict):
+            fp = inp.get("file_path") or inp.get("notebook_path")
+            if fp:
+                self.q.edits += 1
+                self.q.edited_files[str(fp)] += 1
+
+    def result(self, b: dict) -> None:
+        use_id = str(b.get("tool_use_id") or "")
+        if use_id and use_id in self.answered:
+            return
+        self.answered.add(use_id)
+        self.q.tool_errors += bool(b.get("is_error"))
+
+    def prompt(self, d: dict, text: str, session: str, *, is_tool_reply: bool) -> None:
+        uid = "" if is_tool_reply else str(d.get("uuid") or "")
+        if uid and uid in self.said:
+            return
+        self.said.add(uid)
+        if not d.get("isSidechain") and _INTERRUPT.search(text):
+            self.q.interrupts += 1
+        # Counting every other `user` record as a person's took in scripts, prompts to
+        # subagents, Stop hooks and task notifications: 59,574 of them here for about
+        # 2,000 somebody typed, and a correction rate of 14% that was mostly skill text
+        # matching the pattern above.
+        if not is_tool_reply and typed_record(d, unlabelled=True):
+            self.asked.add(session)
+            self.q.user_prompts += 1
+            self.q.corrections += bool(_CORRECTION.search(text))
+
+    def done(self) -> QualityStats:
+        self.q.sessions = len(self.turns_in)
+        # Some are also there as a `user` record, which says who and has been counted.
+        self.q.unsaid = len(self.unsaid - self.said)
+        self.q.unattended_turns = sum(n for s, n in self.turns_in.items() if s not in self.asked)
+        return self.q
 
 
 def session_starts(root: Path | str) -> dict[str, date]:
@@ -257,7 +283,8 @@ def session_starts(root: Path | str) -> dict[str, date]:
     from adder.core.trace import transcripts
 
     starts: dict[str, date] = {}
-    for path in transcripts(root):
+    copies = Copies(transcripts(root))
+    for path in copies.paths:
         try:
             fh = path.open(encoding="utf-8", errors="replace")
         except OSError:
@@ -266,9 +293,9 @@ def session_starts(root: Path | str) -> dict[str, date]:
             for line in fh:
                 try:
                     d = json.loads(line)
-                except (json.JSONDecodeError, ValueError):
+                except (ValueError, RecursionError):
                     continue
-                if not isinstance(d, dict):
+                if not isinstance(d, dict) or copies.has(d, path):
                     continue
                 day = _day(d.get("timestamp"))
                 if day is None:
@@ -332,15 +359,21 @@ def report(root: Path | str, cutover: date | None = None, *, window=None) -> str
                          "result carries no model")
             lines.append("")
         lines.append(f"  {q.sessions:,} transcripts · {q.turns:,} turns · "
-                     f"{q.user_prompts:,} human prompts")
+                     f"{q.user_prompts:,} prompts typed by a person")
+        if q.unsaid:
+            lines.append(f"  Left out: {q.unsaid:,} message{'s' * (q.unsaid != 1)} sent mid-run "
+                         "with no record of who sent it.")
         lines.append("")
         lines.append(f"  tool error rate    {q.tool_error_rate:>8.2%}   "
                      f"({q.tool_errors:,} of {q.tool_calls:,} tool calls)")
+        if not q.user_prompts:
+            lines.append("  Nobody typed a prompt here, so the next three have nothing to measure.")
         lines.append(f"  correction rate    {q.correction_rate:>8.2%}   "
                      f"({q.corrections:,} prompts read as a correction)")
         lines.append(f"  interrupt rate     {q.interrupt_rate:>8.2%}   "
                      f"({q.interrupts:,} aborted turns)")
-        lines.append(f"  turns per prompt   {q.turns_per_prompt:>8.1f}")
+        lines.append(f"  turns per prompt   {q.turns_per_prompt:>8.1f}   "
+                     f"({q.unattended_turns:,} turns in scripted sessions left out)")
         lines.append(f"  rework ratio       {q.rework_ratio:>8.2f}   "
                      f"(edits per distinct file)")
         if q.api_errors:
@@ -417,7 +450,8 @@ def main(argv: list[str] | None = None) -> int:
             "api_errors": q.api_errors,
             "api_error_rate": q.api_error_rate,
             "tool_calls": q.tool_calls, "tool_errors": q.tool_errors,
-            "user_prompts": q.user_prompts, "corrections": q.corrections,
+            "user_prompts": q.user_prompts, "prompts_of_unknown_sender": q.unsaid,
+            "corrections": q.corrections,
             "interrupts": q.interrupts, "edits": q.edits,
             "distinct_files_edited": len(q.edited_files),
         }))

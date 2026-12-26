@@ -46,7 +46,7 @@ class TestTheTranscriptReader:
                                          "cache_read_input_tokens": b,
                                          "cache_creation_input_tokens": a,
                                          "output_tokens": b}}}
-            t = _turn_from_record(rec, "p", "proj", True, None)
+            t = _turn_from_record(rec, "p", "proj")
             if t is not None:
                 t.cost(), t.context, t.input_cost()
 
@@ -55,7 +55,7 @@ class TestTheTranscriptReader:
             rec = {"type": "assistant", "sessionId": "s",
                    "message": {"id": "m", "model": "claude-opus-5",
                                "usage": {"input_tokens": a, "output_tokens": b}}}
-            t = _turn_from_record(rec, "p", "proj", True, None)
+            t = _turn_from_record(rec, "p", "proj")
             if t is not None:
                 assert isinstance(t.uncached_in, int) and t.uncached_in >= 0
                 assert isinstance(t.out, int) and t.out >= 0

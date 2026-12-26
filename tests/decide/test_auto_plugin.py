@@ -161,6 +161,18 @@ class TestActivationBesideThePlugin:
         assert not auto.guard.installed_in(tmp_path)
         assert json.loads(settings.read_text())['enabledPlugins'] == {'adder@adder': True}
 
+    def test_a_plugin_in_one_project_leaves_the_others_their_hooks(self, home, tmp_path):
+        """They were removed user-wide, and a worker elsewhere went unchecked."""
+        here, other = tmp_path / 'here', tmp_path / 'other'
+        here.mkdir(), other.mkdir()
+        apply(plan(cwd=other, check='make test'))
+        _enable(here / '.claude' / 'settings.json')
+        p = plan(cwd=here)
+        assert p.plugin and not p.hook_changes
+        assert any('runs twice here' in w for w in p.warnings)
+        apply(p)
+        assert status(cwd=other).active and not status(cwd=other).hooks_missing
+
     def test_it_still_sets_the_level(self, tmp_path):
         p = plan(cwd=tmp_path, level='full', plugin=True)
         assert p.config_after['guard_enforce'] == 'full'
@@ -196,10 +208,10 @@ class TestThePluginHookTable:
 
     def test_it_covers_every_hook_with_the_same_matcher(self):
         got = plugin_hooks()['hooks']
-        for h in auto.HOOKS:
+        for h in (*auto.HOOKS, *auto.CHECK_HOOKS):
             (group,) = got[h['event']]
             assert group.get('matcher', '') == h['matcher']
-            assert group['hooks'][0]['timeout'] == auto.HOOK_TIMEOUT_S
+            assert group['hooks'][0]['timeout'] == h.get('timeout', auto.HOOK_TIMEOUT_S)
 
 
 class TestTemporaryInterpreters:

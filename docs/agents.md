@@ -2,7 +2,9 @@
 
 adder does two different jobs, and they have different reach. Reporting works
 on any agent that records token counts. Enforcement needs a hook that can
-refuse a tool call, and today that means Claude Code.
+refuse a tool call. Claude Code gets all of it; Codex, Gemini CLI and Qwen Code
+get the one refusal that needs no estimate, a re-read of a file already in the
+context.
 
 Saying so up front is the point of this page. The alternative is what the tool
 used to do: write three Claude Code hooks onto a Codex machine, print a success
@@ -12,7 +14,9 @@ message, and deliver none of the saving it had just promised.
 |---|---|
 | every report (`doctor`, `trace`, `sessions`, `savings`, `carry`, `context`, `cache`, `anomaly`, `compact`, `debt`) | any format below |
 | placement advice (`policy`, `pick`, `place`, `classify`) | any, once `harness` and `ladder` are set |
-| enforcement (`auto on`, the read guard, the routing clause) | Claude Code |
+| the rest of enforcement (`auto on`, the full read guard, the routing clause) | Claude Code |
+| refusing a re-read (`adder hook --print-config`) | Codex, Gemini CLI, Qwen Code |
+| a cheap worker your tests check (`--check`) | Claude Code; Codex and Qwen Code by pasting a setup |
 | asking from inside the agent | Claude Code through the skills; anything that speaks MCP through `adder mcp` |
 
 ## Asking adder from inside the agent
@@ -27,7 +31,15 @@ uv tool install adder-cli
 adder mcp --print-config codex     # ~/.codex/config.toml
 adder mcp --print-config gemini    # ~/.gemini/settings.json
 adder mcp --print-config cursor    # ~/.cursor/mcp.json
+adder mcp --print-config copilot   # prints `copilot mcp add ...`
 ```
+
+It knows thirteen clients. Six have a command that registers a server, and there it
+prints that command: `claude`, `cline`, `copilot`, `kilo`, `opencode` and `qwen`. VS Code
+gets a `code --add-mcp` line. The rest get a block to paste: `codex`, `crush`, `cursor`,
+`gemini`, `goose` and `zed`. Except for `claude`, those commands were run against each
+client's released version in December 2026, and each registered the server. The VS Code,
+Crush and Zed forms follow their documentation and have not been run.
 
 It prints the snippet and writes nothing. `auto on` is still the only command
 that edits a file you did not name, and a server able to reach it would be a
@@ -47,9 +59,77 @@ server started in the morning would still price the afternoon's sessions at
 the morning's model.
 
 
+## Refusing re-reads on Codex, Gemini CLI and Qwen Code
+
+```bash
+adder hook --print-config codex     # ~/.codex/hooks.json
+adder hook --print-config gemini    # ~/.gemini/settings.json
+adder hook --print-config qwen      # ~/.qwen/settings.json
+```
+
+It prints the block to paste, and writes nothing. Once it is in place, a read
+of a file the context already holds unchanged is refused, once per file. Asking
+again goes through.
+
+A file counts as held only if the result the model was given contained all of
+its text. A cut or partial result does not count, and compaction clears the
+memory. On Codex, adder also looks for the text in the session transcript before
+refusing, because a Codex script can read a file and show the model none of it.
+
+**Do not expect much from it on Codex.** Checked against one machine's Codex
+history (8 sessions, 3,144 turns, $142), it would have refused nothing. Codex
+reads files in slices: of 1,266 shell commands that only printed files, 12
+printed whole ones, and none of those was a repeat. Refusing repeated slices too
+would have saved about $0.34, so adder does not. Another 1,503 calls were
+scripts, whose commands were not analysed. On the same history `adder savings
+codex` puts shorter sessions at about $44, a modelled figure. Gemini CLI and Qwen
+Code have a whole-file read tool, where a repeat is likelier; that is unmeasured.
+
+`ADDER_GUARD_ENFORCE=shadow` records what would have been refused and refuses
+nothing. `off` stops it. Three limits:
+
+- The hook contracts come from each project's own documentation and source. The
+  tests send events in those formats; this guard has not been run in a live session
+  of any of the three.
+- Gemini CLI does not say which agent made a call, so a file the main session
+  read can be refused once to a subagent.
+- A model adder has no price for is never refused anything. For one you host,
+  `adder models local` supplies the price.
+
+## A checked worker on Codex and Qwen Code
+
+Your main model plans, a cheaper one makes the change, and it cannot finish while your
+tests fail ([what that was worth on Claude](benchmark.md#harder-tasks-where-haiku-starts-to-fail)).
+Run this in the project, with the command that tests it and a model your agent can use:
+
+```bash
+adder hook --print-config codex --check "pytest -q" --worker MODEL
+adder hook --print-config qwen --check "pytest -q" --worker MODEL
+```
+
+It prints the hooks, the worker, and the entry that turns the check on for this project,
+and writes nothing. In Qwen Code the worker can be any model you have set up there, open ones
+included. The hook is the one Claude Code runs: three failed tries, then the worker has to
+say it failed and your main model takes over. The entry is kept in `~/.codex/adder.json` or
+`~/.qwen/adder.json`, apart from Claude Code's, so `adder auto off` does not touch it.
+To end it, take out what you pasted.
+
+`adder` has to be on the PATH your agent sees. If it is not, the hook fails and the worker
+finishes unchecked. adder's 150-turn limit on the worker is Claude Code's, and is not in this setup.
+
+**What was tested.** Codex 0.180.0 and Qwen Code 0.31.1 were run against a stand-in for a
+model, on macOS. In both, the main model was told about the worker, a failing check sent the worker back
+and then let it go, and a passing one let it finish the first time. No real model was used, so
+whether yours chooses to hand work over, and what it saves, is unmeasured. A cheap model
+can pass your tests and still be wrong.
+
+Gemini CLI sends no event when a subagent finishes, so it cannot have this.
+
+OpenCode takes hooks only as JavaScript plugins, which adder does not ship.
+
 ## Agents it finds on its own
 
-Four agents keep their transcripts in a known place, and adder looks there
+Ten agents keep their transcripts in a known place, and adder looks there
 without being told. If you run one of them, `adder doctor` works the same way
 it does on Claude Code.
 
@@ -58,7 +138,13 @@ it does on Claude Code.
 | Claude Code | `claude` | `~/.claude/projects` |
 | Codex CLI | `codex` | `~/.codex/sessions` |
 | Gemini CLI | `gemini` | `~/.gemini/tmp` |
-| OpenCode | `opencode` | `~/.local/share/opencode/storage/message` |
+| OpenCode | `opencode` | `~/.local/share/opencode/opencode.db`, or `storage/message` beside it before version 1.2 |
+| Qwen Code | `qwen` | `~/.qwen/projects` |
+| GitHub Copilot CLI | `copilot` | `~/.copilot/session-state` |
+| Cline | `cline` | `~/.cline/data`, or the extension's `tasks` folder in VS Code, Cursor, Windsurf or VSCodium |
+| Goose | `goose` | `~/.local/share/goose/sessions/sessions.db` |
+| Kilo Code | `kilo` | `~/.local/share/kilo/kilo.db` |
+| Pi | `pi` | `~/.pi/agent/sessions` |
 
 With nothing configured, adder reads Claude Code's directory if it holds any
 sessions, and otherwise the first of the others that does. To pick one, give
@@ -77,10 +163,40 @@ double what it cost: on the five Codex sessions this was checked against, the
 naive sum came to 1.96x to 1.99x Codex's own running total. adder counts a call
 only when that running total moves, and its sum matches the total exactly.
 
-OpenCode records reasoning tokens next to output tokens and does not say
-whether the output count already includes them. adder bills the output count
-alone and keeps reasoning in a separate field. Where it is wrong, it
-under-counts.
+OpenCode's database is opened read-only. Version 2 copies older sessions into
+new tables and leaves the originals, so adder reads an original only when its
+session was never copied. The Qwen Code reader follows that project's source and is tested on synthetic
+files, not on real sessions.
+
+OpenCode records reasoning tokens next to output tokens. Version 2 leaves them out of
+the output, and later version 1 records hold a total that shows which way it was, so
+there adder adds them. An older record does not say. adder bills its output count alone,
+and where that is wrong it under-counts.
+
+OpenCode and the last five were checked by running each released program against a stand-in model that
+reports known token counts, and comparing. The input, the cached part and the model
+matched for every call each agent recorded. What they leave out, adder cannot see:
+
+- **Cline's command line** can save output without its reasoning tokens. A reply billed
+  at 51 tokens, 20 of them reasoning, was saved as 31, so Cline's cost reads low.
+- **Goose and OpenCode** make an extra call to name a session and do not record it.
+- **Copilot CLI** before it wrote a record per call kept only a total for each session.
+  A total cannot be priced as a turn. adder counts those sessions as unread and names
+  them `copilot-session-total`. Goose sessions older than its usage ledger are the same,
+  as `goose-earlier-total`, and so are the requests a Cline task has only a sum for, as
+  `cline-summed-requests`.
+- **Goose** does not record who served each call. Calls from before you changed a
+  session's provider are priced as the new one.
+- **Pi** saves some compactions as the sum of two calls. Their cost is right, and their
+  context can read up to twice too large.
+- **Copilot** bills in credits under a plan. The dollars here are what the same tokens
+  cost at list price, not your Copilot bill.
+
+Cline's extension files were checked against its source only. If you use Cline in both an
+editor and a terminal, adder reads the terminal's folder; pass the other path to read it.
+
+A forked Pi session starts with a copy of its parent's history. adder counts each call
+once, in the session that made it where its files are still there.
 
 ## Other logs it reads
 
@@ -95,8 +211,29 @@ the same reports.
 | `openai-chat` | `usage.prompt_tokens` | Chat Completions; Aider |
 | `openai-responses` | `usage.input_tokens` with no Anthropic cache field | the Responses API |
 | `gemini` | `usageMetadata` | the Gemini API |
-| `otel` | any `gen_ai.usage.*` attribute | an OpenTelemetry export |
-| `generic` | bare `input_tokens` / `output_tokens` | a LiteLLM proxy log, a loop you wrote |
+| `otel` | any `gen_ai.usage.*` or `ai.usage.*` attribute | an OpenTelemetry collector's file, or the Vercel AI SDK |
+| `openinference` | any `llm.token_count.*` attribute | Arize Phoenix, and OpenInference instrumentation |
+| `litellm` | `call_type` plus `prompt_tokens` | LiteLLM's spend log (`/spend/logs`) or a logging callback |
+| `langfuse` | `usageDetails` / `usage_details` | Langfuse observations, from the API or an export |
+| `helicone` | `prompt_cache_read_tokens` | Helicone's request API |
+| `generic` | bare `input_tokens` / `output_tokens` | a loop you wrote |
+
+The three tools count differently, and each reader follows that tool's own source
+or docs. LiteLLM puts cached tokens inside the prompt total for every provider,
+Claude included. Langfuse and Helicone take the cached part out of the input, and
+the reasoning out of the output. These readers were checked against published
+schemas and synthetic rows, not against anybody's live export.
+
+OpenTelemetry's convention now counts cached tokens inside the input and names them
+`gen_ai.usage.cache_read.input_tokens`. adder used to know only the older name, so it
+priced a cached prefix in a current trace as fresh input. It reads both. A span for a
+whole agent run repeats the counts of the calls under it, so adder counts the calls and
+leaves that span out. If a trace has only such a total in the file, it is reported
+unpriced as `trace-totals-only`. Spans from the Vercel AI SDK and from OpenInference's OpenAI
+instrumentation were checked against known counts.
+
+A LiteLLM row whose spend log has no `metadata.usage_object` does not say how
+much was cached, so all of it is priced as fresh input, which overstates it.
 
 Point a report at the file or directory and it reads whatever is there:
 
@@ -124,7 +261,7 @@ otherwise. `adder config harness` prints `derived from root` when that
 happened. Anywhere else, set it:
 
 ```bash
-export ADDER_HARNESS=codex            # or gemini-cli, opencode, aider, openhands, custom
+export ADDER_HARNESS=codex            # or gemini-cli, qwen-code, opencode, copilot-cli, cline, goose, kilo-code, pi, aider, openhands, custom
 ```
 
 or, to keep it, the `harness` key in `~/.claude/adder.json` for the machine or
@@ -140,14 +277,20 @@ main-session candidates and refuses OpenAI ones, which is exactly backwards.
 `adder doctor` flags the mismatch when the logs it just read disagree with the
 setting.
 
-| harness | main session | subagents | pre-tool-call hook |
+| harness | main session | subagents | `auto on` installs hooks |
 |---|---|---|---|
-| `claude-code` | Anthropic | yes | yes |
-| `codex` | OpenAI | yes | no |
-| `gemini-cli` | Google | yes | no |
+| `claude-code` | Anthropic, or any model when `ANTHROPIC_BASE_URL` is OpenRouter | yes | yes |
+| `codex` | OpenAI | yes | no, see above |
+| `gemini-cli` | Google | yes | no, see above |
+| `qwen-code` | any | yes | no, see above |
 | `aider` | any | no | no |
 | `openhands` | any | yes | no |
 | `opencode` | any | yes | no |
+| `copilot-cli` | any model Copilot offers | yes | no |
+| `cline` | any | yes | no |
+| `goose` | any | yes | no |
+| `kilo-code` | any | yes | no |
+| `pi` | any | no, unless an extension adds them | no |
 | `custom` | any | yes | no |
 
 ## The model and the ladder are read, not configured
@@ -171,9 +314,12 @@ vendor cannot dispatch to any rung of it. So on Codex or Gemini CLI, with no
 
 Each rung only ever gets cheaper going down, and a rung with nothing cheaper
 below it repeats the one above. The price bands are the ones `adder models
-ladder` reports against. On this machine's Codex sessions it chose
-`T0=gpt-5, T1=gpt-5.6-luna, T2=gpt-5.3-codex`. `adder doctor` prints the
-ladder in effect and says when adder chose it.
+ladder` reports against. `adder doctor` prints the ladder in effect and says
+when adder chose it.
+
+A harness that takes any vendor's model gets its ladder from the model in use:
+DeepSeek rungs for someone running DeepSeek. When that model is written as a
+gateway id, such as `deepseek/deepseek-v4-pro`, the rungs come from every vendor.
 
 Ratings come from public arenas, not from your workload, so a derived ladder
 is a starting point. Override any rung and the rest stay on the vendor:
@@ -205,8 +351,10 @@ and read as proof that enforcement is on.
 
 The measured 1.1x in [benchmark.md](benchmark.md) is activation: the guard
 refusing reads that admit nothing new, plus the routing clause. None of that is
-available without a pre-tool-call hook, so on another harness adder is a
-measurement tool that makes recommendations, and acting on them is yours.
+available without a pre-tool-call hook, so there adder is a measurement tool
+that makes recommendations, and acting on them is yours. The re-read
+refusals do not change that on Codex: on the history below they were worth
+nothing. On Gemini CLI and Qwen Code they are not measured.
 
 That is not nothing. `adder savings` on the same history attributes $5,840 of a
 $7,888 bill to context already paid for once, and the three largest levers in

@@ -22,6 +22,7 @@ def _sess(n=100, ctx=200_000, out=500):
     return s
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestFeasibilityGate:
     def test_switch_to_a_model_that_cannot_hold_the_context_is_refused(self):
         d = switch_is_profitable(OPUS, HAIKU, 544_000, 100_000)
@@ -66,6 +67,7 @@ class TestFeasibilityGate:
         assert any("feasibility" in w for w in p.warnings)
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestEscalationGate:
     def test_a_tier_that_always_fails_is_not_recommended(self):
         p = decide("what does prices.py do", context_tokens=400_000,
@@ -123,6 +125,7 @@ class TestNewLevers:
         assert e.confidence == "MEASURED" and e.saving >= 0
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestCrossVendorSubstitution:
     """Gate 5: another vendor's model standing in for a Claude subagent.
 
@@ -378,6 +381,7 @@ class TestCrossVendorSubstitution:
             assert "unverified" in s.reachable
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestRightSizing:
     """Gate 3 as a ladder search rather than a one-way escalation."""
 
@@ -627,6 +631,7 @@ class TestHaircut:
         assert _haircut(Broken()) == 1.0 and _haircut(None) == 1.0
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestBatching:
     """Overhead is charged per routing turn, not per recommendation. Asking once
     about five steps costs one turn."""
@@ -927,6 +932,7 @@ def _outcome_log(tmp_path, monkeypatch, rows):
     return path
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestAuditedGates:
     """Each of these was reproduced against the CLI before it was fixed."""
 
@@ -1005,6 +1011,7 @@ class TestAuditedGates:
         assert "None" not in head and HAIKU in head
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestBatchAmortizes:
     TASK = "find where the config is loaded"
 
@@ -1064,3 +1071,16 @@ class TestLadderClampNeverInventsEvidence:
                    project="proj")
         rates = {r.tier: r.p_fail for r in p.ladder}
         assert rates[Tier.T1] >= rates[Tier.T2]
+
+
+def test_an_unpriced_session_is_named_not_called_missing(write_jsonl, tmp_path, monkeypatch,
+                                                         capsys):
+    from adder.decide.route import policy
+
+    f = write_jsonl([{"type": "assistant", "sessionId": "s", "message": {
+        "id": "a", "model": "nope-1", "usage": {"input_tokens": 10}}}]) / "s.jsonl"
+    monkeypatch.setattr("adder.measure.session.live.current_session", lambda *a, **k: None)
+    monkeypatch.setattr("adder.measure.session.live.newest_file", lambda *a, **k: f)
+    policy.main(["rename a variable"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "nope-1" in out and "no session was found" not in out

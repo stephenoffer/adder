@@ -100,9 +100,8 @@ def samples(sessions: dict, *, max_gap_s: float = MAX_GAP_S) -> list[Sample]:
     `max_gap_s` are dropped because they measure the human, not the model.
     """
     out: list[Sample] = []
-    for s in sessions.values():
-        turns = [t for t in s.turns if t.when is not None]
-        for prev, cur in pairwise(turns):
+    for chain in (c for s in sessions.values() for c in s.chains):
+        for prev, cur in pairwise([t for t in chain if t.when is not None]):
             gap = (cur.when - prev.when).total_seconds()
             if not 0.0 < gap <= max_gap_s or cur.out <= 0:
                 continue

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -142,10 +143,9 @@ class Window:
         if self.sidechain is not None and bool(turn.sidechain) != self.sidechain:
             return False
         if self.dated:
-            when = turn.when
-            if when is None:
+            d = day_of(turn.ts)
+            if d is None:
                 return False
-            d = day_of(when)
             if self.since and d < self.since:
                 return False
             if self.until and d >= self.until:
@@ -228,7 +228,7 @@ class Window:
             kept = self.turns(s.turns)
             if len(kept) < max(1, self.min_turns):
                 continue
-            fresh = Session(s.id, s.project)
+            fresh = Session(s.id, s.project, opened=s.opened)
             fresh.turns = kept
             out[sid] = fresh
         return out
@@ -347,13 +347,35 @@ def load(a: argparse.Namespace, *, use_cache: bool | None = None) -> tuple[dict,
     were dropped.
     """
     from adder.core import settings
-    from adder.core.trace import load_sessions
 
     if use_cache is None:
         use_cache = bool(settings.get("cache"))
-    sessions = load_sessions(root_of(a), use_cache=use_cache)
     w = Window.from_args(a)
+    sessions = load_named(root_of(a), use_cache=use_cache, window=w)
     return (w.apply(sessions) if w.active else sessions), w
+
+
+def load_named(root, *, use_cache: bool | None = None, window: Window | None = None) -> dict:
+    """`load_sessions`, saying on stderr which turns it could not price.
+
+    What a report should load through. Half of them called `load_sessions`
+    itself and were silent about turns missing from the total they divide by.
+    `window` narrows what is named, not what is returned.
+    """
+    from adder.core.trace import load_sessions
+    from adder.pricing.prices import is_synthetic
+
+    unknown: dict[str, int] = {}
+    sessions = load_sessions(root, use_cache=use_cache, unknown=unknown,
+                             keep=window.keeps_turn if window else None)
+    gone = {m: n for m, n in unknown.items() if not is_synthetic(m)}
+    if gone:
+        # stderr, so `--json` stays a document. Every report that loads here
+        # divides by a total these turns are missing from.
+        print(f"adder: {sum(gone.values()):,} turns have no price and are in none of "
+              f"these figures ({', '.join(sorted(gone, key=lambda m: -gone[m])[:3])})",
+              file=sys.stderr)
+    return sessions
 
 
 def nothing_found(a: argparse.Namespace, w: Window, subject: str = "sessions") -> str:

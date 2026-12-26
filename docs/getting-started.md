@@ -35,8 +35,8 @@ never calls a model and never opens a network connection, with one exception:
 Enforcement is the only step that changes the bill without you, and it is a
 modest one. Everything else on this page is a report, and a report saves
 nothing until somebody acts on it. Replaying the author's recorded turns,
-activation alone — installed, working the same way — priced an $8,593 bill at
-$7,690, about 1.1x. Restarting when the tool says to takes it to $3,364, 2.6x,
+activation alone — installed, working the same way — priced a $42,506 bill at
+$41,649, about 1.02x. Restarting when the tool says to takes it to $35,883, 1.18x,
 and that one is yours. ([benchmark.md](benchmark.md))
 
 You can also run it from a checkout with no install step at all:
@@ -46,16 +46,18 @@ git clone https://github.com/stephenoffer/adder && cd adder
 ./scripts/adder auto on --full
 ```
 
-A full run over one machine's entire history takes under a second and needs
-nothing but Python 3.10+. There are no dependencies at all, deliberately, so it
+How long a report takes depends on how much history there is. `adder doctor` reads
+every transcript, and took 10 to 12 minutes over 26 GB on a busy laptop.
+`adder doctor --since 7d` skips files untouched since then. adder needs nothing but
+Python 3.10+. There are no dependencies at all, deliberately, so it
 works on a machine with no reachable package index.
 
-Not running Claude Code? Codex CLI, Gemini CLI and OpenCode sessions are found
-where those agents keep them, so `adder doctor` needs nothing configured, and
+Not running Claude Code? Sessions from nine other agents, Codex CLI, Copilot CLI
+and OpenCode among them, are found where those agents keep them, so `adder doctor` needs nothing configured, and
 naming one (`adder trace codex`) picks it. Aider, an OpenTelemetry export, or
 any log carrying token counts works too — pass the file as the first argument.
 To reach adder from inside one of those agents, `adder mcp --print-config
-codex` (or `gemini`, `cursor`) prints what to add to its MCP configuration.
+codex` (or any of twelve others) prints what to add to its MCP configuration.
 `auto on` is the part that needs a hook able to refuse a tool call, and on
 those agents it declines rather than installing something inert.
 [agents.md](agents.md) is that split in full.

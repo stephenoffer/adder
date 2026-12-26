@@ -54,6 +54,10 @@ def write(root, pairs, sid="s", cwd=None):
 
 BIG = "x" * 8_000          # ~2,000 tokens
 OTHER = "y" * 8_000
+# A file, and what a slice and a grep of it really return.
+FILE = "\n".join(f"line {i} of the file, long enough to tell" for i in range(200))
+SLICE = "\n".join(FILE.split("\n")[:50])
+GREP = "\n".join(f"{i}:{line}" for i, line in enumerate(FILE.split("\n"), 1) if "1" in line[:8])
 
 
 class TestIdentity:
@@ -288,9 +292,9 @@ class TestTheSameFileReadAnotherWay:
 
     def test_three_ways_of_reading_one_file_are_one_file(self, root):
         write(root, [
-            ("Bash", {"command": "cat /a.py"}, BIG),
-            ("Bash", {"command": "sed -n '1,50p' /a.py"}, OTHER),
-            ("Bash", {"command": "grep -n x /a.py"}, OTHER + "z"),
+            ("Bash", {"command": "cat /a.py"}, FILE),
+            ("Bash", {"command": "sed -n '1,50p' /a.py"}, SLICE),
+            ("Bash", {"command": "grep -n x /a.py"}, GREP),
         ])
         rep = reread.scan(root)
         # Nothing repeats as an *identity* -- three distinct commands, three
@@ -380,8 +384,8 @@ class TestCountedOnce:
 
     def test_a_re_read_the_identity_view_misses_is_still_counted(self, root, make_sessions):
         write(root, [
-            ("Bash", {"command": "cat /a.py"}, BIG),
-            ("Bash", {"command": "sed -n '1,50p' /a.py"}, OTHER),
+            ("Bash", {"command": "cat /a.py"}, FILE),
+            ("Bash", {"command": "sed -n '1,50p' /a.py"}, SLICE),
         ])
         rep = reread.scan(root)
         carry, shape = reread._carry(make_sessions()), reread._session_shape(make_sessions())
@@ -433,8 +437,8 @@ class TestSayingItCannotSee:
 
     def test_a_file_re_read_is_named_even_with_no_repeated_identity(self, root, make_sessions):
         write(root, [
-            ("Bash", {"command": "cat /pyproject.toml"}, BIG),
-            ("Bash", {"command": "sed -n '1,50p' /pyproject.toml"}, OTHER),
+            ("Bash", {"command": "cat /pyproject.toml"}, FILE),
+            ("Bash", {"command": "sed -n '1,50p' /pyproject.toml"}, SLICE),
         ])
         text = reread.report(reread.scan(root), make_sessions(), min_tokens=1)
         assert "Read again" in text
@@ -442,8 +446,8 @@ class TestSayingItCannotSee:
 
     def test_json_carries_the_file_view_and_the_flag(self, root, capsys):
         write(root, [
-            ("Bash", {"command": "cat /a.py"}, BIG),
-            ("Bash", {"command": "sed -n '1,50p' /a.py"}, OTHER),
+            ("Bash", {"command": "cat /a.py"}, FILE),
+            ("Bash", {"command": "sed -n '1,50p' /a.py"}, SLICE),
         ])
         assert reread.main([str(root), "--json", "--min-tokens", "1"]) == 0
         doc = json.loads(capsys.readouterr().out)
@@ -463,25 +467,297 @@ class TestHandingTheSetToAReplay:
     def test_a_turn_carries_the_tokens_of_the_result_that_landed_in_it(self, root):
         write(root, [("Bash", {"command": "cat /a.py"}, BIG)] * 3)
         by_turn = reread.avoidable_by_turn(reread.scan(root), min_tokens=1)
-        # Turn 0 issued the first call, so the first *avoidable* copy is the
-        # one answering turn 1. An off-by-one here carries a token for one turn
+        # Message 0 issued the first call, so the first *avoidable* copy is the
+        # one answering message 1. An off-by-one here carries a token for one turn
         # more or less than it was carried for.
-        assert set(by_turn) == {("s", 2), ("s", 3)}
+        assert set(by_turn) == {("s", "m-s-1"), ("s", "m-s-2")}
         assert all(v > 0 for v in by_turn.values())
 
     def test_it_is_the_same_set_recoverable_prices(self, root, make_sessions):
         write(root, [
-            ("Bash", {"command": "cat /a.py"}, BIG),
-            ("Bash", {"command": "sed -n '1,50p' /a.py"}, OTHER),
+            ("Bash", {"command": "cat /a.py"}, FILE),
+            ("Bash", {"command": "sed -n '1,50p' /a.py"}, SLICE),
             ("Bash", {"command": "cat /b.py"}, BIG),
         ])
         rep = reread.scan(root)
         carry = reread._carry(make_sessions())
         shape = reread._session_shape(make_sessions())
         _, n = reread.recoverable(rep, shape, carry, min_tokens=1)
+        assert n == 1
         assert n == len(reread.avoidable_admissions(rep, min_tokens=1))
         assert n == sum(1 for _ in reread.avoidable_by_turn(rep, min_tokens=1))
 
     def test_nothing_avoidable_is_an_empty_map(self, root):
         write(root, [("Bash", {"command": f"cat /{i}.py"}, BIG) for i in range(3)])
         assert reread.avoidable_by_turn(reread.scan(root), min_tokens=1) == {}
+
+
+class TestHeldInThisContext:
+    """$8,998 was reported where a count by line finds hundreds."""
+
+    @staticmethod
+    def _lines(a, b):
+        return "\n".join(FILE.split("\n")[a:b])
+
+    def test_the_next_slice_of_a_file_is_not_a_repeat(self, root):
+        write(root, [("Read", {"file_path": "/a.py", "offset": i}, self._lines(i, i + 50))
+                     for i in (0, 50, 100, 150)])
+        rep = reread.scan(root)
+        assert len(rep.paths[("s", "/a.py")].repeats) == 3
+        assert not reread.avoidable_admissions(rep, min_tokens=1)
+
+    def test_only_the_overlap_of_two_slices_counts(self, root):
+        write(root, [("Read", {"file_path": "/a.py"}, self._lines(0, 100)),
+                     ("Read", {"file_path": "/a.py", "offset": 50}, self._lines(50, 150))])
+        rep = reread.scan(root)
+        (a,) = reread.avoidable_admissions(rep, min_tokens=1)
+        whole = rep.paths[("s", "/a.py")].admissions[1].tokens
+        assert a.tokens == pytest.approx(whole / 2, rel=0.05)
+        # A refusal would have cost the new half, so the guard's row has none of it.
+        assert reread.avoidable_by_turn(rep, min_tokens=1) == {}
+
+    def test_line_numbers_do_not_hide_a_repeat(self, root):
+        numbered = "\n".join(f"{i}\t{x}" for i, x in enumerate(FILE.split("\n"), 1))
+        write(root, [("Read", {"file_path": "/a.py"}, numbered),
+                     ("Bash", {"command": "cat /a.py"}, FILE)])
+        p = reread.scan(root).paths[("s", "/a.py")]
+        assert p.unchanged_tokens == p.admissions[1].tokens
+
+    def test_a_few_common_lines_are_not_a_slice(self, root):
+        common = "import os, sys, json\nfrom pathlib import Path"
+        write(root, [("Read", {"file_path": "/a.py"}, common + "\n" + self._lines(0, 50)),
+                     ("Read", {"file_path": "/a.py"}, common + "\n" + self._lines(50, 100))])
+        assert reread.scan(root).paths[("s", "/a.py")].unchanged == []
+
+    def test_a_subagent_does_not_hold_what_its_parent_read(self, root):
+        write(root, [("Read", {"file_path": "/a.py"}, FILE)])
+        sub = [{**r, "agentId": "a1", "isSidechain": True}
+               for r in records([("Read", {"file_path": "/a.py"}, FILE)] * 2, sid="sub")]
+        for r in sub:
+            r["sessionId"] = "s"
+        d = root / "proj" / "s" / "subagents"
+        d.mkdir(parents=True)
+        (d / "agent-a1.jsonl").write_text("\n".join(json.dumps(r) for r in sub))
+        rep = reread.scan(root)
+        # Its own second read is a repeat. Its first is not.
+        assert reread.avoidable_by_turn(rep, min_tokens=1).keys() == {("s:a1", "m-sub-1")}
+
+    def test_a_compaction_drops_what_was_held(self, root):
+        recs = records([("Read", {"file_path": "/a.py"}, FILE)] * 3)
+        recs.insert(2, {"type": "system", "subtype": "compact_boundary", "sessionId": "s"})
+        (root / "proj" / "s.jsonl").write_text("\n".join(json.dumps(r) for r in recs))
+        rep = reread.scan(root)
+        assert [a.turn for a in reread.avoidable_admissions(rep, min_tokens=1)] == [3]
+        assert rep.paths[("s", "/a.py")].unchanged_tokens < rep.total_tokens / 2
+
+    def test_a_copy_is_carried_only_for_its_own_contexts_turns(self, root, make_turn):
+        from dataclasses import replace
+
+        from adder.core.trace import Session
+
+        main = [make_turn(session="s") for _ in range(10)]
+        side = [replace(make_turn(session="s", sidechain=True), agent_id="a1")
+                for _ in range(500)]
+        shape = reread._session_shape({"s": Session("s", "proj", main + side)})
+        assert (shape["s"][1], shape["s:a1"][1]) == (10, 500)
+
+    @staticmethod
+    def _put(root, name, recs, **extra):
+        p = root / "proj" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(json.dumps({**r, "sessionId": "s", **extra}) for r in recs))
+
+    READ = ("Read", {"file_path": "/a.py"}, FILE)
+
+    def test_two_unnamed_subagents_are_two_contexts(self, root):
+        side = {"isSidechain": True}
+        one, two = records([self.READ], sid="x"), records([self.READ] * 2, sid="y")
+        main = records([("Bash", {"command": "true"}, "ok")], sid="z")
+        self._put(root, "s.jsonl", [{**r, **side} for r in one] + main
+                  + [{**r, **side} for r in two])
+        found = reread.avoidable_admissions(reread.scan(root), min_tokens=1)
+        assert [a.call for a in found] == ["m-y-1"]
+
+    def test_a_copied_compaction_record_is_one_compaction(self, root):
+        cut = {"type": "system", "subtype": "compact_boundary", "uuid": "b1"}
+        recs = records([self.READ] * 2)
+        self._put(root, "s.jsonl", [cut, *recs[:2], cut, *recs[2:]])
+        assert len(reread.avoidable_admissions(reread.scan(root), min_tokens=1)) == 1
+
+    def test_a_number_that_is_content_is_kept(self, root):
+        log = "\n".join(f"2026-12-{i % 28 + 1:02d} something happened" for i in range(60))
+        numbered = "\n".join(f"{i}→{x}" for i, x in enumerate(log.split("\n"), 1))
+        write(root, [("Bash", {"command": "cat /a.log"}, log),
+                     ("Read", {"file_path": "/a.log"}, numbered)])
+        p = reread.scan(root).paths[("s", "/a.log")]
+        assert p.unchanged_tokens == p.admissions[1].tokens
+
+    EDIT = ("Edit", {"file_path": "/a.py"}, "ok")
+
+    def _avoidable(self, root):
+        return [a.call for a in reread.avoidable_admissions(reread.scan(root), min_tokens=1)]
+
+    @pytest.mark.parametrize("between", [
+        ("Bash", {"command": "grep -n foo /a.py"}, FILE.split("\n")[7]),
+        ("Read", {"file_path": "/a.py", "offset": 90}, "\n".join(FILE.split("\n")[90:120])),
+    ])
+    def test_an_edit_excuses_the_re_read_after_a_small_read(self, root, between):
+        """It excused only the next read, whatever that was."""
+        write(root, [self.READ, self.EDIT, between, self.READ])
+        p = reread.scan(root).paths[("s", "/a.py")]
+        assert p.unchanged_tokens <= p.admissions[1].tokens + 1
+        assert reread.avoidable_by_turn(reread.scan(root), min_tokens=1) == {}
+
+    @pytest.mark.parametrize("call", [
+        ("Bash", {"command": "cd / && cat a.py"}), ("Bash", {"command": "cat /a.py /b.py"}),
+        ("Grep", {"pattern": "line", "path": "/a.py"})])
+    def test_an_edit_excuses_a_call_whose_file_is_not_known(self, root, call):
+        write(root, [(*call, FILE), self.EDIT, (*call, FILE)])
+        assert self._avoidable(root) == []
+        write(root, [(*call, FILE), (*call, FILE)])
+        assert self._avoidable(root) == ["m-s-1"]
+
+    @pytest.mark.parametrize("call", [READ, ("Grep", {"pattern": "line"}, FILE)])
+    def test_a_copied_answer_is_still_held(self, root, call):
+        """A fork's file repeats its parent's call. Either can then ask again."""
+        recs = records([call] * 2)
+        again = records([call], sid="f")
+        self._put(root, "s.jsonl", recs)
+        self._put(root, "s/subagents/agent-f1.jsonl", [*recs[:2], *again],
+                  agentId="f1", isSidechain=True)
+        assert sorted(self._avoidable(root)) == ["m-f-0", "m-s-1"]
+
+    @pytest.mark.parametrize(("call", "then"), [
+        (READ, ("Bash", {"command": "sed -n '1,50p' /a.py"}, SLICE)),
+        (("Grep", {"pattern": "line"}, FILE), ("Grep", {"pattern": "line"}, FILE))])
+    def test_one_call_can_repeat_what_another_sessions_file_brought(self, root, call, then):
+        """A resumed session with an id of its own holds what its file repeats."""
+        write(root, [call])
+        (root / "proj" / "t.jsonl").write_text("\n".join(
+            json.dumps({**r, "sessionId": "t"})
+            for r in [*records([call]), *records([then], sid="t")]))
+        assert self._avoidable(root) == ["m-t-0"]
+
+    def test_a_forks_own_turns_are_what_its_repeat_is_carried_for(self, root):
+        """Its copies of the parent's turns put the read past the fork's end."""
+        old = records([("Bash", {"command": "true"}, "ok")] * 30)
+        self._put(root, "s.jsonl", old)
+        self._put(root, "s/subagents/agent-f1.jsonl",
+                  [*old, *records([self.READ] * 2, sid="f")], agentId="f1", isSidechain=True)
+        (a,) = reread.avoidable_admissions(reread.scan(root), min_tokens=1)
+        assert (a.call, a.turn) == ("m-f-1", 2)
+
+    def test_an_edit_copied_into_another_session_counts_there(self, root):
+        recs = records([self.READ, self.EDIT])
+        write(root, [self.READ, self.EDIT])
+        more = records([self.READ] * 2, sid="t")
+        (root / "proj" / "t.jsonl").write_text("\n".join(
+            json.dumps({**r, "sessionId": "t"}).replace("T10:", "T11:" if r in more else "T10:")
+            for r in [*recs, *more]))
+        assert self._avoidable(root) == ["m-t-1"]
+
+    def test_a_read_after_the_excused_one_is_still_a_repeat(self, root):
+        write(root, [self.READ, self.EDIT, self.READ, self.READ])
+        assert self._avoidable(root) == ["m-s-3"]
+
+    def test_an_edit_excuses_a_read_that_came_back_the_same(self, root):
+        # `Repeat` compares whole results and knew nothing of edits.
+        write(root, [self.READ, self.EDIT, self.READ])
+        assert self._avoidable(root) == []
+
+    def test_an_edit_that_failed_excuses_nothing(self, root):
+        recs = records([self.READ, self.EDIT, self.READ])
+        recs[3]["message"]["content"][0]["is_error"] = True
+        self._put(root, "s.jsonl", recs)
+        assert self._avoidable(root) == ["m-s-2"]
+
+    def test_an_edit_counts_from_when_it_happened(self, root):
+        """A read and an edit in one message: the read's answer is from before."""
+        recs = records([self.READ, self.EDIT, self.READ])
+        ask, answer = recs[0], recs[1]
+        ask["message"]["content"] += recs[2]["message"]["content"]
+        answer["message"]["content"] += recs[3]["message"]["content"]
+        self._put(root, "s.jsonl", [ask, answer, *recs[4:]])
+        assert self._avoidable(root) == []
+
+    def test_two_confirmed_edits_are_not_repeats_in_any_total(self, root):
+        write(root, [("Edit", {"file_path": "/a.py"}, FILE)] * 3)
+        rep = reread.scan(root)
+        assert rep.redundant_tokens == 0
+        assert not any(r.superseded_tokens for r in rep.repeats.values())
+
+    def test_a_line_of_digits_does_not_end_the_report(self, root):
+        write(root, [("Read", {"file_path": "/a.py"}, "9" * 5000 + ":\n" + FILE)] * 2)
+        assert self._avoidable(root) == ["m-s-1"]
+
+    def test_a_record_that_is_a_list_is_skipped(self, root):
+        write(root, [self.READ] * 2)
+        with (root / "proj" / "s.jsonl").open("a") as fh:
+            fh.write('\n["assistant", "tool_result"]\n')
+        assert self._avoidable(root) == ["m-s-1"]
+
+    def test_unnamed_subagents_side_by_side_are_two_contexts(self, root):
+        runs = []
+        for sid in ("x", "y"):
+            recs = records([self.READ], sid=sid)
+            for i, r in enumerate(recs):
+                r |= {"isSidechain": True, "uuid": f"{sid}{i}",
+                      "parentUuid": f"{sid}{i - 1}" if i else None}
+            runs.append(recs)
+        one, two = runs
+        self._put(root, "s.jsonl", [one[0], two[0], one[1], two[1]])
+        assert self._avoidable(root) == []
+
+    def test_a_fork_does_not_take_its_parents_history(self, root):
+        """Its file repeats the parent's records, and is read first."""
+        cut = {"type": "system", "subtype": "compact_boundary", "uuid": "b1"}
+        recs = records([self.READ] * 3)
+        self._put(root, "s.jsonl", [*recs[:4], cut, *recs[4:]])
+        self._put(root, "s/subagents/agent-f1.jsonl", [*recs[:2], cut],
+                  agentId="f1", isSidechain=True)
+        rep = reread.scan(root)
+        assert self._avoidable(root) == ["m-s-1"]
+        assert rep.admissions == 3
+
+    def test_thousands_of_edits_to_one_file_are_sorted_once(self):
+        edits = reread.Edits()
+        for i in range(20_000):
+            edits.add(2 * i, "")
+        calls = []
+        edits._seqs = type("L", (list,), {"sort": lambda s: calls.append(1)})(edits._seqs)
+        assert all(edits.between((2 * i - 1, ""), (2 * i + 1, "")) for i in range(20_000))
+        assert not edits.between((2, ""), (3, ""))
+        assert len(calls) == 1
+
+    def test_an_edit_by_a_subagent_excuses_the_parents_next_read(self, root):
+        write(root, [self.READ, self.READ])
+        edit = records([("Edit", {"file_path": "/a.py"}, "ok")], sid="e")
+        edit[0]["timestamp"] = "2026-08-01T10:00:45Z"
+        self._put(root, "s/subagents/agent-a1.jsonl", edit, agentId="a1", isSidechain=True)
+        assert reread.scan(root).paths[("s", "/a.py")].unchanged == []
+
+    def test_an_answer_copied_ahead_of_its_call_still_counts(self, root):
+        write(root, [self.READ, self.READ])
+        copy = records([self.READ, self.READ])[3:]
+        self._put(root, "s/subagents/agent-a1.jsonl", copy, agentId="a1", isSidechain=True)
+        assert len(reread.avoidable_admissions(reread.scan(root), min_tokens=1)) == 1
+
+    def test_a_recurring_read_is_carried_where_it_was_read(self, root):
+        for sid in "stu":
+            recs = records([self.READ], sid=sid)
+            self._put(root, f"{sid}/subagents/agent-a1.jsonl", recs,
+                      agentId="a1", isSidechain=True)
+            p = root / "proj" / sid / "subagents" / "agent-a1.jsonl"
+            p.write_text(p.read_text().replace('"sessionId": "s"', f'"sessionId": "{sid}"'))
+        rc = reread.scan(root).recurring["Read:/a.py"]
+        main = dict.fromkeys("stu", ("claude-opus-5", 400))
+
+        def cost(turns):
+            own = dict.fromkeys(("s:a1", "t:a1", "u:a1"), ("claude-opus-5", turns))
+            return reread.price_recurring(rc, {**main, **own}, reread._carry({}))
+
+        assert 0 < cost(2) < cost(400) / 5
+
+    def test_edits_confirmed_in_the_same_words_are_not_repeats(self, root):
+        write(root, [("Edit", {"file_path": "/a.py"}, BIG)] * 3)
+        assert not reread.avoidable_admissions(reread.scan(root), min_tokens=1)

@@ -47,6 +47,18 @@ def test_the_tools_share_counts_assistant_output(tmp_path, isolated_home):
     assert "100%" not in headline
 
 
+def test_doctor_scans_tools_for_the_sessions_it_priced(tmp_path, isolated_home, monkeypatch):
+    """Unpriced sessions' results raised every share, and `run` has its own scan."""
+    from adder.evaluate.doctor import run
+    from adder.measure.window import tools
+
+    root = _history(tmp_path)
+    sessions, asked, real = load_sessions(root), [], tools.reader
+    monkeypatch.setattr(tools, "reader", lambda s=None: asked.append(s) or real(s))
+    run(root, sessions)
+    assert sessions and asked == [sessions]
+
+
 class TestTheStakeIsARange:
     def test_overlapping_findings_are_not_summed_into_one_figure(self):
         fixes = [Check("tools", False, "a", action="x", dollars=300.0),

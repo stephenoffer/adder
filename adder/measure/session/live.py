@@ -14,6 +14,7 @@ import os
 import re
 from dataclasses import dataclass
 from datetime import date
+from itertools import pairwise
 from pathlib import Path
 
 from adder.core import settings as _settings
@@ -23,13 +24,12 @@ from adder.measure.session.horizon import load as load_horizon
 from adder.measure.spend.debt import debt_multiple
 from adder.pricing.cost import (
     Rates,
-    admitted_token_cost,
     marginal_turn_cost,
     placement_cost,
 )
-from adder.pricing.prices import MODELS, intro_expiry
+from adder.pricing.prices import MODELS, intro_expiry, is_synthetic
 from adder.pricing.prices import UnknownModelError as PricesUnknownModelError
-from adder.pricing.registry import context_limit, context_window, limit_str, rate, resolve
+from adder.pricing.registry import context_limit, context_window, limit_str, resolve
 
 
 def _warm_mult(model: str) -> float:
@@ -107,6 +107,14 @@ def current_transcript(cwd: Path | str | None = None,
     return found[0] if found else None
 
 
+def _own(turns: list) -> list:
+    """What this conversation was billed for: a fork's file opens with its parent's turns.
+
+    All of them until it has a turn of its own, for the context it is about to carry.
+    """
+    return [t for t in turns if not t.forked] or turns
+
+
 def _current(cwd, root, transcript) -> tuple[Path, list] | None:
     """The transcript and its turns, parsed once.
 
@@ -134,10 +142,38 @@ def _current(cwd, root, transcript) -> tuple[Path, list] | None:
             continue
     files = [f for _, f in sorted(stamped, key=lambda kv: kv[0], reverse=True)]
     for newest in files[:3]:          # skip empty/unpriced files, don't merge them
-        turns = list(iter_file(newest))
-        if turns:
+        seen: dict[str, int] = {}
+        turns = list(iter_file(newest, unknown=seen))
+        # A file whose turns have no price is still the session being asked
+        # about. Moving on to an older one reported that one's bill as this one's.
+        if turns or any(not is_synthetic(m) for m in seen):
             return newest, turns
     return None
+
+
+def newest_file(cwd: Path | str | None = None, root: Path | str = DEFAULT_ROOT) -> Path | None:
+    """The transcript being written for `cwd`, whether or not it can be priced."""
+    d = find_project_dir(cwd, root)
+    stamped = []
+    for f in d.glob("*.jsonl") if d else ():
+        try:
+            stamped.append((f.stat().st_mtime, f))
+        except OSError:
+            continue
+    return max(stamped)[1] if stamped else None
+
+
+def unpriced(path: Path) -> str:
+    """The models in `path` that have no price, for a session with no turns.
+
+    "No transcript found" was printed for a transcript that was there: Opus 5.6
+    was not in the table, so its turns were skipped and the reader was told to
+    wait for a file they were already filling.
+    """
+    seen: dict[str, int] = {}
+    if any(True for _ in iter_file(path, unknown=seen)):
+        return ""
+    return ", ".join(sorted(m for m in seen if not is_synthetic(m)))
 
 
 def current_session(cwd: Path | str | None = None, root: Path | str = DEFAULT_ROOT, *,
@@ -153,7 +189,10 @@ def current_session(cwd: Path | str | None = None, root: Path | str = DEFAULT_RO
         return None
     newest, turns = found
     s = Session(newest.stem, newest.parent.name)
-    s.turns = turns
+    s.turns = _own(turns)
+    opened = next((t for t in turns if not t.sidechain), None)
+    if opened and s.main_turns[:1] != [opened]:
+        s.opened = opened
     return s if s.turns else None
 
 
@@ -193,6 +232,37 @@ class LiveReport:
     # CLAUDE.md. Neither a restart nor a compaction gets below it, because the
     # next turn re-reads it either way.
     floor: int = 0
+    growth: float = 0.0         # tokens a conversation turn adds, on average
+    window: int = 0             # the auto-compact window the user set, if any
+
+    def _carry(self):
+        from adder.measure.window.carry import Carry
+        return Carry.today(self.model, read_mult=self.read_mult, growth=self.growth,
+                           window=self.window, context_tokens=self.context)
+
+    @property
+    def rereads(self) -> float:
+        """How many of those turns re-read a token added now.
+
+        Fewer than `carry_turns`, because Claude Code compacts on its own.
+        """
+        return self._carry().expected_reads(int(self.carry_turns),
+                                            context_tokens=self.context)
+
+    def _saved_by(self, after: float, on: date | None) -> float:
+        """USD of re-reading avoided by going on from `after` tokens, not from here."""
+        carry = self._carry()
+        here, there = (carry.path_cost(start, int(self.carry_turns), self.model,
+                                       growth=self.growth, floor=self.floor,
+                                       ttl=self.ttl, on=on)
+                       for start in (self.context, after))
+        return here - there
+
+    def admit_cost(self, tokens: int, on: date | None = None) -> float:
+        """What adding `tokens` now costs, through the compactions still to come."""
+        return self._carry().token_cost(
+            tokens, self.model, int(self.carry_turns), context_tokens=self.context,
+            ttl=self.ttl, on=on)
 
     @property
     def carry_turns(self) -> float:
@@ -221,7 +291,7 @@ class LiveReport:
     @property
     def debt_multiple(self) -> float:
         """What a token written now really costs, vs its sticker price."""
-        return debt_multiple(self.carry_turns, self.model)
+        return debt_multiple(self.rereads, self.model)
 
     def compaction_net(self, *, kept: float = 0.35,
                        on: date | None = None) -> float:
@@ -232,15 +302,17 @@ class LiveReport:
         fact, evaluated against this session's own context and horizon --
         which is the only moment the decision is still available.
         """
-        rr = Rates.for_model(self.model, ttl=self.ttl, on=on)
+        from adder.measure.window.carry import COMPACT_KEPT
+
         # A summary cannot be smaller than the prompt it sits under. Keeping
         # `kept` of a context barely above its floor priced 65% of it as freed
         # when almost nothing could be.
-        after = min(self.context, max(self.floor, self.context * kept))
-        freed = self.context - after
-        saving = freed * rr.inp * self.read_mult * self.carry_turns / M
-        rebuild = after * rr.cache_write / M
-        return saving - rebuild
+        # And it does not grow with the context: compactions here left 75K to 106K
+        # whether they started from 200K or 900K.
+        after = min(self.context, max(self.floor, min(self.context * kept, COMPACT_KEPT)))
+        rebuild = after * Rates.for_model(self.model, ttl=self.ttl, on=on,
+                                          prompt=int(after)).cache_write / M
+        return self._saved_by(after, on) - rebuild
 
     def restart_net(self, *, handoff_tokens: int = 2_000,
                     on: date | None = None) -> float:
@@ -250,14 +322,33 @@ class LiveReport:
         share of it, and pays only for a warm floor plus the handoff -- which
         this session already measured on its first turn.
         """
-        r = rate(self.model, on).inp
         # The fresh session re-reads its own floor every turn as well as the
         # handoff. Counting only the handoff called a 12.5K context with a 10K
         # floor worth $13 to restart, when 500 tokens were all it could free.
         keep = min(self.context, self.floor + handoff_tokens)
-        freed = max(0, self.context - keep)
-        saving = freed * r * self.read_mult * self.carry_turns / M
-        return saving - self.opening_cost
+        return self._saved_by(keep, on) - self.opening_cost
+
+    def brief_limit(self, on: date | None = None) -> int:
+        """The largest brief a restart can carry and still be worth making.
+
+        Solved from `restart_net`. Priced apart from it, a 360K session was allowed a
+        brief of 257K tokens where a restart stops paying at about 75K.
+        """
+        # `opening_cost` already holds the usual handoff. The rest is written on top.
+        write = Rates.for_model(self.model, ttl=self.ttl, on=on).cache_write / M
+        lo, hi = 0, max(0, self.context - self.floor)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self.restart_net(handoff_tokens=mid, on=on) > max(0, mid - 2_000) * write:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    def rebuild_cost(self, on: date | None = None) -> float:
+        """What an expired cache adds to the next turn: all of it is written again."""
+        r = Rates.for_model(self.model, ttl=self.ttl, on=on, prompt=self.context)
+        return max(0.0, self.context * (r.cache_write - r.cache_read) / M)
 
     def context_verdict(self, *, kept: float = 0.35,
                         handoff_tokens: int = 2_000) -> tuple[str, float]:
@@ -265,13 +356,13 @@ class LiveReport:
 
         Ties go to carrying on. Both alternatives destroy information that is
         not priced anywhere in this repo, so a coin-flip margin is not a reason
-        to throw a context away.
+        to throw a context away. Under half a cent prints as $0.00 and is a tie.
         """
         comp = self.compaction_net(kept=kept)
         rest = self.restart_net(handoff_tokens=handoff_tokens)
         best, value = max((("compact", comp), ("restart", rest)),
                           key=lambda kv: kv[1])
-        return (best, value) if value > 0 else ("carry on", 0.0)
+        return (best, value) if value >= 0.005 else ("carry on", 0.0)
 
     def read_cost(self, tokens: int,
                   on: date | None = None) -> tuple[float, float, str]:
@@ -281,6 +372,8 @@ class LiveReport:
             summary_tokens=max(200, tokens // 10),
             remaining_turns=self.carry_turns,
             main_model=self.model,
+            context_tokens=self.context,
+            carry=self._carry(),
             on=on,
         )
         return inline, sub, ("delegate" if d else "inline")
@@ -337,15 +430,21 @@ def analyse(sess: Session, *, horizon: Horizon | None = None) -> LiveReport:
         projected_remaining=remaining,
         expected_remaining=expected,
         horizon_basis=h.basis(n_main),
-        projected_total=spent + per_turn * expected,
+        # `expected` is conversation turns, so what one of those costs, subagents
+        # and all.
+        projected_total=spent + spent / max(1, n_main) * expected,
         model=last.model,
-        out_per_turn=sess.out_tokens // max(1, n),
+        # The conversation's own: it prices the next turn on the conversation's model.
+        out_per_turn=sum(t.out for t in sess.main_turns) // max(1, n_main),
         median_gap=sess.median_gap(),
         ttl=last.ttl,
         read_mult=mult,
         opening_cost=Opening.from_session(sess).cost(
             last.model, ttl=last.ttl, handoff_tokens=2_000),
         floor=sess.base_context,
+        growth=sum(b.admitted_since(a) for a, b in pairwise(sess.main_turns))
+        / max(1, n_main - 1),
+        window=_settings.auto_compact_window(last.model),
     )
 
 
@@ -363,24 +462,19 @@ def duplicate_reads(path: Path | None) -> tuple[int, int]:
     """
     if path is None:
         return (0, 0)
-    from adder.measure.window.reread import scan
+    from adder.measure.window.reread import avoidable_admissions, scan
 
-    rep = scan(path)
-    seen: set[int] = set()
-    tokens = 0
-    groups = [r.redundant for r in rep.with_repeats(min_tokens=1)]
-    groups += [p.unchanged for p in rep.with_path_repeats(min_tokens=1)]
-    for admissions in groups:
-        for a in admissions:
-            if a.seq not in seen:
-                seen.add(a.seq)
-                tokens += a.tokens
-    return (len(seen), tokens)
+    found = avoidable_admissions(scan(path), min_tokens=1)
+    return (len(found), sum(a.tokens for a in found))
 
 
 def render(sess: Session | None, *, sizes: list[int] | None = None,
            on: date | None = None, transcript: Path | None = None) -> str:
     """The session, priced. `on` pins "today" so the expiry notice is testable."""
+    if sess is None and transcript is not None and (missing := unpriced(transcript)):
+        return (f"  This session runs on {missing}, which has no price in this "
+                "build, so there is\n  nothing to report in dollars.\n\n"
+                "  Run `adder models refresh`, or add it to .adder/catalog.json.")
     if sess is None:
         # A transcript appears once Claude Code has written a turn in this
         # directory, so the honest reading of this state is "not yet", not
@@ -403,7 +497,7 @@ def render(sess: Session | None, *, sizes: list[int] | None = None,
     ]
     if r.projected_remaining:
         out.append(
-            f"  Sessions that reach turn {r.turns:,} typically run ~{r.projected_remaining:,} "
+            f"  Sessions that reach turn {len(sess.main_turns):,} typically run ~{r.projected_remaining:,} "
             f"more turns (mean {r.expected_remaining:,.0f}) → ~${r.projected_total:,.2f} "
             f"total at the mean"
         )
@@ -489,7 +583,7 @@ def render(sess: Session | None, *, sizes: list[int] | None = None,
     # `today`, not the wall clock. `render` takes `on` precisely so the report
     # is testable across a rate change, and these two lines were the ones that
     # ignored it.
-    cost10k = admitted_token_cost(10_000, r.model, r.carry_turns, on=today)
+    cost10k = r.admit_cost(10_000, today)
     out.append("")
     out.append(
         f"  Every 10K tokens added to this context now costs ~${cost10k:,.2f} "
@@ -515,11 +609,13 @@ def main(argv: list[str] | None = None) -> int:
                     help="price reading N tokens into this context (repeatable)")
     a = ap.parse_args(argv)
 
-    transcript = current_transcript(a.cwd)
+    transcript = current_transcript(a.cwd) or newest_file(a.cwd)
     sess = current_session(a.cwd)
     if a.json:
         if sess is None:
-            print(json.dumps({"error": "no transcript for this directory",
+            missing = unpriced(transcript) if transcript else ""
+            print(json.dumps({"error": f"no price for {missing}" if missing
+                              else "no transcript for this directory",
                               "cwd": a.cwd or os.getcwd()}))
             return 1
         r = analyse(sess)

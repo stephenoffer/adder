@@ -90,6 +90,27 @@ class TestReconstruction:
         assert len(blocks({"s": s}, hours=5.0)) == 1
 
 
+    def test_a_window_closes_after_the_hours_asked_for(self, make_turn):
+        """`--hours 3` still closed five hours in, so what was open was wrong too."""
+        rep = build({"s": sess([make_turn(minutes=0)])}, hours=3, now=START + timedelta(hours=4))
+        assert rep.blocks[0].end - rep.blocks[0].start == timedelta(hours=3)
+        assert rep.active is None
+
+    def test_a_window_under_an_hour_holds_the_turn_that_opened_it(self, make_turn):
+        """On the hour, a half-hour window opened at 10:40 had closed at 10:30."""
+        s = sess([make_turn(minutes=40 + i) for i in range(10)])
+        [block] = blocks({"s": s}, hours=0.5)
+        assert block.start <= s.turns[0].when and s.turns[-1].when < block.end
+
+    def test_placing_a_turn_does_not_read_its_window_again(self, make_session, monkeypatch):
+        """It did, for every turn: over thirteen minutes on 541,000 of them."""
+        def read_again(self):
+            raise AssertionError("read the whole window to place one turn")
+
+        monkeypatch.setattr(Block, "last", property(read_again))
+        assert len(blocks({"s": make_session(20, minutes_apart=2)})) == 1
+
+
 class TestBlockArithmetic:
     def test_read_and_new_are_different_numbers(self, make_turn):
         # One turn re-reading 100k of cache and writing 400 out.

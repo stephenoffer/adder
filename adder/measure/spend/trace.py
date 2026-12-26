@@ -17,12 +17,14 @@ import json
 from adder.core.filters import root_of as _root_of
 from adder.core.trace import (
     GROUPINGS,
+    Summary,
     group_by,
     load_sessions,
     project_name,
     summarize_sessions,
 )
 from adder.measure.argtypes import nonneg_int
+from adder.pricing.registry import how_to_price
 
 
 def _pct(a, p: float) -> int:
@@ -36,6 +38,20 @@ def _pct(a, p: float) -> int:
     from adder.util.stats import quantile
 
     return round(quantile(a, p))
+
+
+def _unpriced_lines(s: Summary) -> list[str]:
+    """The models with no price, what they moved, and what would price them."""
+    from adder.util.render import tokens
+
+    worst = sorted(s.unknown_models.items(), key=lambda kv: -kv[1])
+    rows = []
+    for m, n in worst[:5]:
+        v = s.unknown_tokens[m]
+        rows.append(f"      {n:>7,}  {m}: {tokens(v['cache_read'])} tokens read from cache, "
+                    f"{tokens(v['uncached_in'] + v['cache_write'])} sent new, "
+                    f"{tokens(v['out'])} written")
+    return rows + [f"    {line}." for line in how_to_price([m for m, _ in worst])]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -68,11 +84,13 @@ def main(argv: list[str] | None = None) -> int:
 
     use_cache = bool(settings.get("cache")) and not a.no_cache
     unknown: dict[str, int] = {}
-    sessions = load_sessions(a.root, use_cache=use_cache, unknown=unknown)
+    volume: dict[str, dict[str, int]] = {}
     window = Window.from_args(a)
+    sessions = load_sessions(a.root, use_cache=use_cache, unknown=unknown,
+                             keep=window.keeps_turn, volume=volume)
     if window.active:
         sessions = window.apply(sessions)
-    s = summarize_sessions(sessions, unknown=unknown)
+    s = summarize_sessions(sessions, unknown=unknown, volume=volume)
 
     if not s.n_turns:
         # The unknown-model tally is carried into the empty case too, because
@@ -85,19 +103,22 @@ def main(argv: list[str] | None = None) -> int:
                               "filter": window.describe(),
                               "unknown_models": s.unknown_models,
                               "unknown_turns": s.unknown_turns,
+                              "unknown_tokens": s.unknown_tokens,
                               "synthetic_turns": s.synthetic_turns}))
         else:
             from adder.core.trace import unread_count
 
-            n_files, example = unread_count(a.root)
-            print(nothing_found("priced turns", a.root, window=window.describe(),
-                                unread=n_files, example=example))
-            if s.unknown_models:
-                names = ", ".join(sorted(s.unknown_models)[:5])
+            # Turns with no price were read perfectly well, and `nothing_found`
+            # called a history of them a format problem.
+            if not s.unknown_models:
+                n_files, example = unread_count(a.root)
+                print(nothing_found("priced turns", a.root, window=window.describe(),
+                                    unread=n_files, example=example))
+            else:
+                print(f"No priced turns under {a.root} ({window.describe()}).")
                 print(f"  ⚠ {s.unknown_turns:,} turns used a model with no price "
-                      f"in this build: {names}")
-                print("    Run `adder models refresh`, or add it to "
-                      ".adder/catalog.json.")
+                      f"in this build:")
+                print("\n".join(_unpriced_lines(s)))
             if s.synthetic_turns:
                 print(f"  {s.synthetic_turns:,} client-side placeholder turns "
                       "were skipped; nothing was billed for them.")
@@ -130,6 +151,7 @@ def main(argv: list[str] | None = None) -> int:
             "concentration": round(gini(costs), 3),
             "filter": window.describe(),
             "unknown_models": s.unknown_models,
+            "unknown_tokens": s.unknown_tokens,
             "synthetic_turns": s.synthetic_turns,
             "partial_turns": s.partial_turns,
         }
@@ -222,8 +244,7 @@ def main(argv: list[str] | None = None) -> int:
         print()
         print(f"  ⚠ {s.unknown_turns:,} turns used a model with no price in "
               f"prices.py and are NOT in the totals above:")
-        for m, n in sorted(s.unknown_models.items(), key=lambda kv: -kv[1])[:5]:
-            print(f"      {n:>7,}  {m}")
+        print("\n".join(_unpriced_lines(s)))
         print("    Every figure in this report is therefore a lower bound.")
 
     if s.partial_turns:

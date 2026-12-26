@@ -22,21 +22,29 @@ transcripts without a measurable pause.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pickle
 import statistics
 from collections import defaultdict
-from collections.abc import Iterator
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from itertools import pairwise
 from pathlib import Path
+from typing import NamedTuple
 
 from adder.core.filters import day_of
-from adder.pricing.cost import Rates, turn_cost
-from adder.pricing.prices import is_synthetic
-from adder.pricing.registry import context_limit, is_priced, rate
+from adder.pricing.cost import Rates
+from adder.pricing.prices import US_RESIDENCY_MULT, UnsupportedSpeedError, is_synthetic
+from adder.pricing.registry import (
+    FAST_MODE_ON,
+    UnknownModelError,
+    context_limit,
+    is_priced,
+    resolve,
+)
 from adder.util.homepath import HomeDefault
 from adder.util.when import parse_iso
 
@@ -66,7 +74,7 @@ def cache_path() -> Path:
         return configured_path("trace_cache", _CACHE.live(CACHE_PATH))
     except Exception:
         return _CACHE.live(CACHE_PATH)
-CACHE_VERSION = 12  # 12: turns carry `cache_write_1h`; 11: `final`; bumped when Codex, Gemini CLI and OpenCode transcripts became readable
+CACHE_VERSION = 28  # 28: Copilot, Cline, Goose, Kilo Code and Pi are read, and traces in the current OpenTelemetry spelling; 27: a compaction summary is not a typed prompt; 26: so do skipped turns; 25: turns name the conversation they were forked from; 24: skipped turns keep their token counts; 23: an unanswered prompt is replaced by a later one; 22: turns say when a person typed what they answer; 21: two compactions around a skipped turn are one; 20: turns name the compaction before them; 19: a compaction before a turn that is not kept is kept; 18: turns say when their subagent took the default model; 17: turns say when a compaction preceded them; 16: Codex turns name their provider, OpenCode output holds its reasoning; 15: `Skipped` to the quarter hour, fast mode with no rate is skipped; 14: turns carry `agent_type`; 13: skipped turns are `Skipped` groups, turns carry `geo`; 12: turns carry `cache_write_1h`; 11: `final`; bumped when Codex, Gemini CLI and OpenCode transcripts became readable
 
 
 # Directories people keep repositories in. `project_name` drops one of these
@@ -146,15 +154,58 @@ COMPACT_MAX_SURVIVAL = 0.50              # a compaction loses at least half
 
 
 def is_compaction(prev_ctx: int, ctx: int, model: str) -> bool:
-    """A context drop that is an auto-compaction rather than a wobble."""
+    """A context drop that is an auto-compaction rather than a wobble.
+
+    False where the model's window is not known. Some models have a price and no
+    published window, Grok 4 for one, and one drop in context there raised a
+    `TypeError` through every report that counts compactions.
+    """
     if prev_ctx <= 0 or ctx >= prev_ctx:
         return False
     try:
         limit = context_limit(model)
-    except Exception:
+    except UnknownModelError:
         return False
-    return (prev_ctx >= COMPACT_TRIGGER_FRACTION * limit
+    return (limit is not None and prev_ctx >= COMPACT_TRIGGER_FRACTION * limit
             and ctx / prev_ctx <= COMPACT_MAX_SURVIVAL)
+
+
+# A context back at this share of its old size within this many turns was never
+# compacted: refilling 700K tokens takes hundreds of turns. It is a short side
+# request recorded in the main chain between two turns of the long one. 15 of
+# 198 drops here, 10 in one session, and each was priced as a compaction whose
+# rebuild bought nothing.
+REBOUND_SHARE = 0.9
+REBOUND_TURNS = 5
+
+
+def compaction_turns(turns: list[Turn]) -> list[int]:
+    """Indices in one chain of turns whose context a compaction had just cut.
+
+    The one definition of "this session compacted". Claude Code's own record of
+    it, where the chain has one. The rest is for transcripts that do not:
+    `is_compaction` sees two turns and cannot tell a compaction from a detour;
+    this sees what followed.
+
+    The shape alone was used for every transcript, and looks for a context past
+    60% of the model's limit. On a 1M window Claude Code compacts half of them
+    below 370K, so 185 were found where 739 are on record.
+    """
+    if any(t.compacted for t in turns):
+        # Once each. A resumed session's file can repeat the record, and there it
+        # comes before a different turn.
+        seen: set[str] = set()
+        out = []
+        for i, t in enumerate(turns):
+            if (i and t.compacted and t.compacted not in seen
+                    and t.context < turns[i - 1].context):
+                seen.add(t.compacted)
+                out.append(i)
+        return out
+    return [i for i in range(1, len(turns))
+            if is_compaction(turns[i - 1].context, turns[i].context, turns[i].model)
+            and not any(t.context >= REBOUND_SHARE * turns[i - 1].context
+                        for t in turns[i + 1:i + 1 + REBOUND_TURNS])]
 
 
 @dataclass
@@ -179,6 +230,14 @@ class Turn:
     # subagent run from the next: they share the parent's session id, so
     # grouping them any other way merges them.
     agent_id: str = ""
+    # What kind of subagent it was ("Explore", "general-purpose"), from the
+    # `agent-*.meta.json` Claude Code writes beside the transcript. Empty on the
+    # main chain and where there is no such file.
+    agent_type: str = ""
+    # Whether that file shows the subagent running on whatever model is the
+    # default: none was named for it, and it is not a kind that ignores the
+    # default. These are the runs `CLAUDE_CODE_SUBAGENT_MODEL` can move.
+    agent_default: bool = False
     # Whether any record of this message carried a `stop_reason`. Claude Code
     # writes one when the stream completes, and from mid-September 2026 it
     # stopped writing that record for most subagent messages: 95% of them on
@@ -193,6 +252,17 @@ class Turn:
     # whichever bucket was larger: 22% off on 100K at 5m plus 90K at 1h, in a
     # direction that flipped with which bucket won.
     cache_write_1h: int | None = None
+    # "us" when the request was pinned to US inference, which bills at 1.1x.
+    geo: str = ""
+    # The compaction Claude Code recorded in this context since its last turn: the
+    # record's id, or this turn's where it has none. "" for no compaction.
+    compacted: str = ""
+    # The first reply to something a person typed, in a session a person was at. Not
+    # a tool result, a task reporting back, a command, or a `claude -p` job.
+    typed: bool = False
+    # The conversation this turn was copied from. `/branch` writes the parent's
+    # records again under a new session id, and nothing was billed for them.
+    forked: str = ""
 
     @property
     def context(self) -> int:
@@ -203,6 +273,18 @@ class Turn:
     def total_tokens(self) -> int:
         """Everything billed this turn, both directions."""
         return self.context + self.out
+
+    def admitted_since(self, prev: Turn) -> int:
+        """Tokens this turn brought in that its context did not have at `prev`.
+
+        Growth, but no more than was sent as new. Two streams can share a chain,
+        one at 719K tokens and one at 60K, and every step back to the larger was
+        read as 658K tokens admitted at once when 317 were and the rest came from
+        the cache. A turn that says nothing was new has not said, and is taken at
+        its growth.
+        """
+        grew = max(0, self.context - prev.context)
+        return min(grew, (self.cache_write + self.uncached_in) or grew)
 
     @property
     def rebuilt(self) -> int:
@@ -268,46 +350,45 @@ class Turn:
         date and the speed still come from the turn: those are facts about what
         ran, not parameters of the question.
         """
-        return Rates.for_model(self.model, ttl=ttl or self.ttl,
-                               on=self.pricing_date(on), speed=self.speed)
+        r = Rates.for_model(self.model, ttl=ttl or self.ttl,
+                            on=self.pricing_date(on), speed=self.speed,
+                            prompt=self.context)
+        # Only on the vendor's own price: a regional cloud id already carries it.
+        if self.geo == "us" and resolve(self.model).first_party:
+            return r.scaled(US_RESIDENCY_MULT)
+        return r
 
     def write_split(self) -> tuple[int, int]:
         """(5m tokens, 1h tokens) of this turn's cache write, when recorded."""
         hour = min(self.cache_write, max(0, self.cache_write_1h or 0))
         return self.cache_write - hour, hour
 
-    def cache_write_cost(self, on: date | None = None) -> float:
+    # The three below take the turn's `rates(on)` when the caller already has
+    # them. A lookup per figure was eight a turn, and `savings` over 400K turns
+    # spent 40% of its time looking up rates it had just looked up.
+
+    def cache_write_cost(self, on: date | None = None, *, at: Rates | None = None) -> float:
         """The cache write, each TTL bucket at its own rate."""
+        if not self.cache_write:
+            return 0.0
+        at = at or self.rates(on)
         if self.cache_write_1h is None:
-            return self.cache_write * self.rates(on).cache_write / 1_000_000
-        five, hour = self.write_split()
-        return (five * self.rates(on, ttl="5m").cache_write
-                + hour * self.rates(on, ttl="1h").cache_write) / 1_000_000
+            return self.cache_write * at.cache_write / 1_000_000
+        return sum(n * (at if ttl == self.ttl else self.rates(on, ttl=ttl)).cache_write
+                   for n, ttl in zip(self.write_split(), ("5m", "1h"), strict=True)
+                   if n) / 1_000_000
 
     def cost(self, on: date | None = None) -> float:
-        if self.cache_write_1h is None:
-            return turn_cost(
-                self.model,
-                uncached_in=self.uncached_in,
-                cache_read=self.cache_read,
-                cache_write=self.cache_write,
-                out=self.out,
-                ttl=self.ttl,
-                speed=self.speed,
-                on=self.pricing_date(on),
-            )
-        return turn_cost(
-            self.model,
-            uncached_in=self.uncached_in,
-            cache_read=self.cache_read,
-            cache_write=0,
-            out=self.out,
-            ttl=self.ttl,
-            speed=self.speed,
-            on=self.pricing_date(on),
-        ) + self.cache_write_cost(on)
+        """The two halves below, and nothing else.
 
-    def input_cost(self, on: date | None = None) -> float:
+        It used to be a third expression of the same arithmetic. One premium
+        added to one of the three -- a long prompt, a residency rate -- was
+        enough to make a total disagree with its own breakdown.
+        """
+        at = self.rates(on)
+        return self.input_cost(on, at=at) + self.output_cost(on, at=at)
+
+    def input_cost(self, on: date | None = None, *, at: Rates | None = None) -> float:
         """Everything this turn paid on the input side, at its provider's rates.
 
         The three input terms are priced separately because on most providers
@@ -316,20 +397,24 @@ class Turn:
         report that applied Anthropic's 1.25x premium to an OpenAI transcript
         invented 25% of spend that was never charged.
         """
-        r = self.rates(on)
+        r = at or self.rates(on)
         return (
             self.uncached_in * r.inp
             + self.cache_read * r.cache_read
-        ) / 1_000_000 + self.cache_write_cost(on)
+        ) / 1_000_000 + self.cache_write_cost(on, at=r)
 
-    def output_cost(self, on: date | None = None) -> float:
-        return self.out * rate(self.model, self.pricing_date(on),
-                               speed=self.speed).out / 1_000_000
+    def rewrite_waste(self, on: date | None = None) -> float:
+        """USD paid above a cache read, had this turn's write been a hit."""
+        at = self.rates(on)
+        return (self.cache_write_cost(on, at=at)
+                - self.cache_write * at.cache_read / 1_000_000)
+
+    def output_cost(self, on: date | None = None, *, at: Rates | None = None) -> float:
+        return self.out * (at or self.rates(on)).out / 1_000_000
 
     def thinking_cost(self, on: date | None = None) -> float:
         """Output spend on reasoning tokens. The part `effort` controls."""
-        return self.thinking * rate(self.model, self.pricing_date(on),
-                                    speed=self.speed).out / 1_000_000
+        return self.thinking * self.rates(on).out / 1_000_000
 
     @property
     def when(self) -> datetime | None:
@@ -367,6 +452,10 @@ class Session:
     id: str
     project: str
     turns: list[Turn] = field(default_factory=list)
+    # How a forked conversation really opened: its parent's first turn, which is billed
+    # to the parent. Its own first turn carries the history it was forked with, and that
+    # was taken for a system prompt nobody could shrink.
+    opened: Turn | None = None
 
     @property
     def cost(self) -> float:
@@ -399,6 +488,24 @@ class Session:
         return main or list(self.turns)
 
     @property
+    def chains(self) -> list[list[Turn]]:
+        """The turns of each context window: the conversation, then each subagent.
+
+        A session's subagents were taken together as one chain. Each opens a
+        window of its own and writes all of it, so every one after the first
+        read as a cache lost and rebuilt. Those with no `agent_id` are one run
+        until the conversation speaks again.
+        """
+        main: list[Turn] = []
+        side: dict[str, list[Turn]] = {}
+        for t in self.turns:
+            if t.sidechain:
+                side.setdefault(t.agent_id or f"(unnamed {len(main)})", []).append(t)
+            else:
+                main.append(t)
+        return [c for c in (main, *side.values()) if c]
+
+    @property
     def peak_context(self) -> int:
         return max((t.context for t in self.turns), default=0)
 
@@ -423,7 +530,8 @@ class Session:
         A session that is nothing but sidechain turns falls back to those, since
         there is no main chain to describe.
         """
-        return min((t.context for t in self.main_turns), default=0)
+        was = [self.opened.context] if self.opened else []
+        return min(was + [t.context for t in self.main_turns], default=0)
 
     @property
     def models(self) -> set[str]:
@@ -465,7 +573,10 @@ class Session:
         return dict(out)
 
     def gaps(self) -> list[float]:
-        """Seconds between consecutive turns, in time order. Drives the TTL decision.
+        """Seconds between consecutive turns of each context, in time order.
+
+        Drives the TTL decision. A cache belongs to one context: a subagent at
+        work does not keep its parent's warm.
 
         Sorted, not filtered. A session's turns are not guaranteed monotonic on
         disk -- a resumed conversation is assembled from two transcript files
@@ -476,8 +587,8 @@ class Session:
         of 300s. That lands on the wrong side of the 300s 5m TTL boundary, which
         is the single thing this number is used to decide.
         """
-        times = sorted(_ordered(t.when) for t in self.turns if t.when)
-        return [(b - a).total_seconds() for a, b in pairwise(times)]
+        return [(b - a).total_seconds() for chain in self.chains
+                for a, b in pairwise(sorted(_ordered(t.when) for t in chain if t.when))]
 
     def median_gap(self) -> float:
         g = self.gaps()
@@ -497,7 +608,7 @@ class Session:
         never existed.
         """
         out: list[Turn] = []
-        for chain in (self.main_turns, [t for t in self.turns if t.sidechain]):
+        for chain in self.chains:
             for t in chain[1:]:
                 if t.rebuilt > t.cache_read and t.rebuilt > 10_000:
                     out.append(t)
@@ -517,8 +628,7 @@ class Session:
         Walked on the main chain only, for the same reason: a subagent's context
         is not this session's context, and the drop into one is not a loss.
         """
-        return sum(1 for a, b in pairwise(self.main_turns)
-                   if is_compaction(a.context, b.context, b.model))
+        return len(compaction_turns(self.main_turns))
 
 
 def _count(v) -> int:
@@ -536,7 +646,7 @@ def _count(v) -> int:
         return 0
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     if f != f or f in (float("inf"), float("-inf")):
         return 0
@@ -594,9 +704,57 @@ def _tools(msg: dict) -> tuple[str, ...]:
     )
 
 
-def _turn_from_record(d: dict, path_stem: str, project: str,
-                      skip_unknown: bool,
-                      unknown: dict[str, int] | None = None) -> Turn | None:
+# What an unpriced turn moved. It has no dollars to report, and a count of turns
+# alone said nothing about how much work a report was missing.
+VOLUME = ("uncached_in", "cache_read", "cache_write", "out")
+
+
+class Skipped(NamedTuple):
+    """Turns left out of the totals, grouped as finely as a window can ask.
+
+    Named like a `Turn` where the two overlap, so `Window.keeps_turn` filters
+    both. Without that, `trace --since 7d` reported every unpriced turn on
+    disk as missing from seven days of spend.
+    """
+
+    model: str
+    session: str
+    project: str
+    sidechain: bool
+    # To the quarter hour. Every UTC offset is a multiple of that, so the local
+    # day survives; to the hour, Indian time lost the first half hour of one.
+    ts: str | None
+    forked: str = ""
+
+    @property
+    def when(self) -> datetime | None:
+        return _parse_ts(self.ts)
+
+    @classmethod
+    def of(cls, t: Turn) -> Skipped:
+        when = t.when
+        return cls(_unpriced_as(t) or t.model, t.session, t.project, t.sidechain,
+                   when.replace(minute=when.minute // 15 * 15, second=0,
+                                microsecond=0).isoformat() if when else None, t.forked)
+
+
+def _unpriced_as(t: Turn) -> str:
+    """What to call this turn in the tally of turns with no price; "" if it has one."""
+    # `is_priced`, not `is_known`: the catalog knows ~70 models it has no price
+    # for, and a turn kept on one raised from `cost()` and took the whole
+    # `adder trace` down with it.
+    if is_synthetic(t.model) or not is_priced(t.model):
+        return t.model
+    if t.speed == "fast":
+        try:
+            t.rates()
+        except UnsupportedSpeedError:
+            return f"{FAST_MODE_ON}{t.model}"
+    return ""
+
+
+def _turn_from_record(d: dict, path_stem: str, project: str) -> Turn | None:
+    """The turn a record describes, whether or not its model has a price."""
     if d.get("type") != "assistant":
         return None
     msg = d.get("message")
@@ -613,24 +771,6 @@ def _turn_from_record(d: dict, path_stem: str, project: str,
         return None
     if not isinstance(model, str) or not model:
         return None
-    if is_synthetic(model):
-        # A client-side placeholder, not a billable turn. Counted, never priced.
-        if unknown is not None:
-            unknown[str(model)] = unknown.get(str(model), 0) + 1
-        return None
-    # `is_priced`, not `is_known`: the catalog knows ~70 models it has no
-    # price for, and a turn kept on one raised from `cost()` and took the
-    # whole `adder trace` down with it.
-    if not is_priced(model):
-        # Counted, not just dropped. A model missing from `prices.py` -- a launch
-        # that shipped after this table was last edited -- makes every total
-        # here quietly too small, and a quietly-too-small total is the failure
-        # mode this project exists to avoid. `adder trace` prints the tally and
-        # `--strict` refuses to report at all.
-        if unknown is not None:
-            unknown[str(model)] = unknown.get(str(model), 0) + 1
-        if skip_unknown:
-            return None
     details = usage.get("output_tokens_details")
     if not isinstance(details, dict):
         details = {}
@@ -648,6 +788,7 @@ def _turn_from_record(d: dict, path_stem: str, project: str,
         ttl=_dominant_ttl(usage),
         cache_write_1h=_hour_bucket(usage),
         speed=_speed(msg, usage),
+        geo="us" if usage.get("inference_geo") == "us" else "",
         msg_id=str(msg.get("id") or d.get("requestId") or d.get("uuid") or ""),
         tools=_tools(msg),
         # Top-level on the record, not inside `message`. It is the only
@@ -656,12 +797,216 @@ def _turn_from_record(d: dict, path_stem: str, project: str,
         effort=str(d.get("effort") or ""),
         agent_id=str(d.get("agentId") or ""),
         final=bool(msg.get("stop_reason")),
+        forked=forked_from(d),
     )
 
 
 def iter_file(path: Path, *, skip_unknown: bool = True,
               unknown: dict[str, int] | None = None) -> Iterator[Turn]:
     """Yield priced assistant turns from one transcript, deduplicated.
+
+    A model with no price is counted into `unknown`, not just dropped. A launch
+    newer than `prices.py` makes every total here quietly too small, which is
+    the failure this project exists to avoid; `adder trace` prints the tally
+    and `--strict` refuses to pass. The client's `<synthetic>` placeholders are
+    counted the same way and are never turns.
+
+    Counted after deduplication. Counting records reported one unpriced turn
+    once per content block, the 1.78x mistake below made a second time.
+    """
+    for t in _all_turns(path):
+        name = _unpriced_as(t)
+        if not name:
+            yield t
+            continue
+        if unknown is not None:
+            unknown[name] = unknown.get(name, 0) + 1
+        if not is_synthetic(t.model) and not skip_unknown:
+            yield t
+
+
+def forked_from(d: object) -> str:
+    """The conversation this record was copied out of by a fork, or ""."""
+    link = d.get("forkedFrom") if isinstance(d, dict) else None
+    return str(link.get("sessionId") or "") if isinstance(link, dict) else ""
+
+
+def _context_of(agent, sidechain) -> str:
+    """Which context in one file a record belongs to; "" is the conversation."""
+    return str(agent or "") or ("?" if sidechain else "")
+
+
+# What Claude Code calls itself where a person is there to answer. `claude -p` and
+# the SDKs are `sdk-cli` and `sdk-py`.
+INTERACTIVE = ("cli", "claude-vscode")
+
+
+def is_typed(prompt: object) -> bool:
+    """Does this read as a person's prompt, not a command or a message Claude Code sends?"""
+    s = prompt.lstrip() if isinstance(prompt, str) else ""
+    return bool(s) and s[0] not in "/<[" and not s.startswith("Another Claude session")
+
+
+def queued_by(d: dict) -> str | None:
+    """Who sent this message while the agent was working: "" if it does not say.
+
+    None if it is not such a message.
+    """
+    a = d.get("attachment")
+    if (d.get("type") != "attachment" or not isinstance(a, dict)
+            or a.get("type") != "queued_command" or a.get("commandMode") != "prompt"):
+        return None
+    origin = a.get("origin")
+    return str(origin.get("kind") or "") if isinstance(origin, dict) else ""
+
+
+def as_prompt(d: dict) -> dict:
+    """A message typed while the agent was working, as the `user` record it would have been.
+
+    Claude Code keeps those as attachments, and nothing here read one: 211 on one
+    history. Only those marked as a person's. The same record carries other sessions'
+    messages and task notifications, thousands of them, and some that do not say.
+    """
+    if queued_by(d) != "human":
+        return d
+    a = d["attachment"]
+    return {**d, "type": "user", "origin": a["origin"],
+            "uuid": a.get("source_uuid") or d.get("uuid"),
+            "message": {"role": "user", "content": a.get("prompt")}}
+
+
+def typed_record(d: object, *, unlabelled: bool = False) -> bool | None:
+    """Is this `user` record a prompt somebody typed? None if it is no prompt at all.
+
+    A compaction's summary is a `user` record too, and reads like one: 660 of the
+    2,409 prompts this found on one history were summaries. `unlabelled` is the answer
+    where the record does not say what started the session, as older ones do not.
+    """
+    if (not isinstance(d, dict) or d.get("type") != "user" or d.get("isSidechain")
+            or d.get("isCompactSummary") or (d.get("isMeta") and not d.get("origin"))):
+        return None
+    started = d.get("entrypoint") or (INTERACTIVE[0] if unlabelled else None)
+    if d.get("isMeta") or started not in INTERACTIVE:
+        return False
+    origin, msg = d.get("origin"), d.get("message")
+    if isinstance(origin, dict) and origin.get("kind") != "human":
+        return False
+    said = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(said, list):
+        said = next((b.get("text") for b in said
+                     if isinstance(b, dict) and b.get("type") == "text"), None)
+    return is_typed(said)
+
+
+def _same_message(prev: Turn, t: Turn) -> Turn:
+    """Two records of one message as one turn: the fuller count, every tool call."""
+    # The later record completed the stream if it counts more output. Keep the full
+    # accounting, but merge the tool calls seen across every block record.
+    keep = t if t.out > prev.out else prev
+    keep.tools = tuple(dict.fromkeys(prev.tools + t.tools))
+    keep.final = t.final or prev.final
+    keep.compacted, keep.typed = prev.compacted, prev.typed
+    return keep
+
+
+def _carry_compactions(turns: list[Turn], path: Path) -> Iterator[Turn]:
+    """One file's turns in order, with what only the whole file can say about each."""
+    kind, default = _agent_kind(path)
+    cut: dict[tuple[str, str], str] = {}
+    for t in turns:
+        # A turn with no price is dropped by every caller, and would take the
+        # compaction before it along.
+        where = t.session, _context_of(t.agent_id, t.sidechain)
+        before = cut.pop(where, "")
+        t.compacted = t.compacted or before
+        if t.compacted and _unpriced_as(t):
+            cut[where] = t.compacted
+        if t.sidechain:
+            t.agent_type, t.agent_default = kind, default
+        yield t
+
+
+class _Grouped:
+    """One transcript's records, grouped into turns as they are read."""
+
+    def __init__(self, path: Path, project: str) -> None:
+        self.path, self.project = path, project
+        self.best: dict[str, Turn] = {}
+        # Position of each message's FIRST record, in the same counter space the
+        # anonymous records use. An earlier version kept a separate `order` list and
+        # looked positions up with `order.index()`, which was both quadratic and
+        # wrong: the index into `order` is not comparable with the global counter,
+        # so a record with no message id sorted next to an unrelated turn.
+        self.pos: dict[str, int] = {}
+        self.anonymous: list[tuple[int, Turn]] = []
+        self.idx = 0
+        self.cut: dict[tuple[str, str], str] = {}  # contexts compacted since their last turn
+        self.boundaries: set[str] = set()   # a resumed session's file can repeat them
+        self.typed = False                  # a person's prompt, not yet replied to
+
+    def prompt(self, line: str) -> None:
+        with contextlib.suppress(ValueError, RecursionError):
+            said = typed_record(json.loads(line))
+            # A later prompt replaces an unanswered one: interrupted, and
+            # then woken hours on by a task, nobody had come back.
+            self.typed = self.typed if said is None else said
+
+    def record(self, line: str) -> None:
+        try:
+            d = json.loads(line)
+        except (ValueError, RecursionError):
+            return
+        if isinstance(d, dict) and d.get("subtype") == "compact_boundary":
+            self.boundary(d)
+            return
+        try:
+            t = _turn_from_record(d, self.path.stem, self.project)
+        except Exception:
+            # A record this reader cannot make sense of costs one turn, not
+            # the rest of the file. There is no handler above this: the
+            # generator is consumed inside `load_sessions`, so an exception
+            # here ends the read of every later turn in the transcript and
+            # reports the shortfall as a smaller bill. The named coercions
+            # in `_turn_from_record` cover the shapes seen so far; this
+            # covers the ones nobody has seen yet.
+            return
+        if t is not None:
+            self.turn(t)
+
+    def boundary(self, d: dict) -> None:
+        uid = str(d.get("uuid") or "")
+        if not uid or uid not in self.boundaries:
+            self.boundaries.add(uid)
+            # With its session: one file can hold two, taking turns.
+            self.cut[str(d.get("sessionId") or ""),
+                     _context_of(d.get("agentId"), d.get("isSidechain"))] = uid
+
+    def turn(self, t: Turn) -> None:
+        prev = self.best.get(t.msg_id) if t.msg_id else None
+        where = t.session, _context_of(t.agent_id, t.sidechain)
+        where = where if where in self.cut else ("", where[1])
+        if where in self.cut and t.context and prev is None:
+            t.compacted = self.cut.pop(where) or t.msg_id or f"{self.path.name}:{self.idx}"
+        if self.typed and not t.sidechain and prev is None:
+            t.typed, self.typed = True, False
+        if prev is not None:
+            self.best[t.msg_id] = _same_message(prev, t)
+            return
+        if t.msg_id:
+            self.best[t.msg_id] = t
+            self.pos[t.msg_id] = self.idx
+        else:
+            self.anonymous.append((self.idx, t))
+        self.idx += 1
+
+    def merged(self) -> list[Turn]:
+        """The turns, in the order their first records came."""
+        rows = [(self.pos[m], t) for m, t in self.best.items()] + self.anonymous
+        return [t for _, t in sorted(rows, key=lambda kv: kv[0])]
+
+
+def _all_turns(path: Path) -> Iterator[Turn]:
+    """Every assistant turn in one transcript, priced or not, deduplicated.
 
     Claude Code writes **one JSONL record per content block**, and every record
     repeats the whole message's `usage`. A turn with a thinking block and two
@@ -674,6 +1019,12 @@ def iter_file(path: Path, *, skip_unknown: bool = True,
     only the final record completes -- keeping the first instead of the max
     undercounts output by 2.6% here.
     """
+    if path.suffix == ".db":
+        # An agent's database. Never line-delimited, and it can be gigabytes.
+        from adder.core.ingest import iter_turns as _iter_foreign
+
+        yield from _iter_foreign(path, skip_unknown=False)
+        return
     project = project_slug(path)
     try:
         # Explicit UTF-8. Claude Code writes transcripts as UTF-8 regardless of
@@ -683,58 +1034,16 @@ def iter_file(path: Path, *, skip_unknown: bool = True,
         fh = path.open(encoding="utf-8", errors="replace")
     except OSError:
         return
-    best: dict[str, Turn] = {}
-    # Position of each message's FIRST record, in the same counter space the
-    # anonymous records use. An earlier version kept a separate `order` list and
-    # looked positions up with `order.index()`, which was both quadratic and
-    # wrong: the index into `order` is not comparable with the global counter,
-    # so a record with no message id sorted next to an unrelated turn.
-    pos: dict[str, int] = {}
-    anonymous: list[tuple[int, Turn]] = []
-    idx = 0
+    found = _Grouped(path, project)
     with fh:
         for line in fh:
             # Cheap prefilter: most lines are not assistant records.
-            if '"assistant"' not in line:
-                continue
-            try:
-                d = json.loads(line)
-            except (json.JSONDecodeError, ValueError):
-                continue
-            try:
-                t = _turn_from_record(d, path.stem, project, skip_unknown, unknown)
-            except Exception:
-                # A record this reader cannot make sense of costs one turn, not
-                # the rest of the file. There is no handler above this: the
-                # generator is consumed inside `load_sessions`, so an exception
-                # here ends the read of every later turn in the transcript and
-                # reports the shortfall as a smaller bill. The named coercions
-                # in `_turn_from_record` cover the shapes seen so far; this
-                # covers the ones nobody has seen yet.
-                continue
-            if t is None:
-                continue
-            if not t.msg_id:
-                anonymous.append((idx, t))
-                idx += 1
-                continue
-            prev = best.get(t.msg_id)
-            if prev is None:
-                best[t.msg_id] = t
-                pos[t.msg_id] = idx
-                idx += 1
-            elif t.out > prev.out:
-                # Later record completed the stream; keep the full accounting
-                # but merge the tool calls seen across every block record.
-                t.tools = tuple(dict.fromkeys(prev.tools + t.tools))
-                t.final = t.final or prev.final
-                best[t.msg_id] = t
-            else:
-                prev.tools = tuple(dict.fromkeys(prev.tools + t.tools))
-                prev.final = prev.final or t.final
-
-    merged = [(pos[m], t) for m, t in best.items()]
-    merged.extend(anonymous)
+            if '"assistant"' in line or '"compact_boundary"' in line:
+                found.record(line)
+            # Most of the rest are tool results, which can be megabytes.
+            elif '"user"' in line and '"tool_result"' not in line:
+                found.prompt(line)
+    merged = found.merged()
     if not merged:
         # Nothing here looked like a Claude Code assistant record. Before
         # reporting an empty file, try the foreign-format adapters: an OpenAI
@@ -747,10 +1056,28 @@ def iter_file(path: Path, *, skip_unknown: bool = True,
         # -- always wins on a file that is genuinely Claude Code.
         from adder.core.ingest import iter_turns as _iter_foreign
 
-        yield from _iter_foreign(path, skip_unknown=skip_unknown, unknown=unknown)
+        yield from _iter_foreign(path, skip_unknown=False)
         return
-    for _, t in sorted(merged, key=lambda kv: kv[0]):
-        yield t
+    yield from _carry_compactions(merged, path)
+
+
+# Forks run on their parent's model, and the default does not reach these two.
+_IGNORES_DEFAULT_MODEL = frozenset({"fork", "Explore", "Plan"})
+
+
+def _agent_kind(path: Path) -> tuple[str, bool]:
+    """A subagent transcript's type, or "", and whether it took the default model."""
+    if not path.name.startswith("agent-"):
+        return "", False
+    try:
+        meta = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "", False
+    kind = meta.get("agentType") if isinstance(meta, dict) else None
+    if not isinstance(kind, str):
+        return "", False
+    return kind, not (meta.get("model") or meta.get("isFork")
+                      or kind in _IGNORES_DEFAULT_MODEL)
 
 
 def unread_count(root: Path | str = DEFAULT_ROOT) -> tuple[int, str]:
@@ -777,12 +1104,34 @@ def iter_turns(root: Path | str = DEFAULT_ROOT, *,
         yield from iter_file(path, skip_unknown=skip_unknown, unknown=unknown)
 
 
-def transcripts(root: Path | str = DEFAULT_ROOT) -> list[Path]:
+def transcripts(root: Path | str = DEFAULT_ROOT, *, window=None) -> list[Path]:
     """Every transcript under `root`, or `root` itself if it is one file.
 
     One definition, because four call sites had written this three ways and one
     of them forgot that a caller may point at a single `.jsonl`.
+
+    `window` drops files that cannot hold a turn it keeps. A transcript is
+    appended to, so one last written before the window opened ends before it
+    too. A day of slack covers a clock that was off. The scans that read whole
+    records spent minutes a run on this: `tools --since 7d` parsed 25 GB.
     """
+    found = _transcripts(root)
+    since = getattr(window, "since", None)
+    if since is None:
+        return found
+    floor = datetime(since.year, since.month, since.day).timestamp() - 86_400
+
+    def recent(p: Path) -> bool:
+        # Only append-only logs: a database is written through its `-wal`.
+        try:
+            return p.suffix != ".jsonl" or p.stat().st_mtime >= floor
+        except OSError:
+            return True
+
+    return [p for p in found if recent(p)]
+
+
+def _transcripts(root: Path | str) -> list[Path]:
     root = Path(root).expanduser()
     if root == _ROOT.at_import:
         root = default_root()           # the default argument, as of now
@@ -802,7 +1151,11 @@ def transcripts(root: Path | str = DEFAULT_ROOT) -> list[Path]:
         # transcript and reading it as one would invent turns.
         if not _ROOT.is_default(root):
             found += list(root.rglob("*.json"))
-        return sorted(found)
+            for name in ("opencode*.db", "kilo*.db", "sessions.db"):
+                found += list(root.glob(name))
+        # Conversations before subagents. A fork's file repeats what its parent had
+        # done, and read first it took those turns for its own.
+        return sorted(found, key=lambda p: ("subagents" in p.parts, p.with_suffix("").parts))
     except OSError:
         return []
 
@@ -812,12 +1165,32 @@ def transcripts(root: Path | str = DEFAULT_ROOT) -> list[Path]:
 # 169 transcripts each time is the difference between 20ms and 3s.
 # --------------------------------------------------------------------------
 
+class _CacheUnpickler(pickle.Unpickler):
+    """Loads the two types the cache holds and nothing else.
+
+    A plain `pickle.load` runs whatever the file names, and the prompt hook opens
+    this one on every submit: anything able to write it could run code as you.
+    """
+
+    def find_class(self, module: str, name: str) -> type:
+        for kind in (Turn, Skipped):
+            if (module, name) == (kind.__module__, kind.__qualname__):
+                return kind
+        raise pickle.UnpicklingError(f"{module}.{name} does not belong in the parse cache")
+
+
 def _cache_load() -> dict:
     try:
         with cache_path().open("rb") as fh:
-            blob = pickle.load(fh)
+            blob = _CacheUnpickler(fh).load()
         if blob.get("v") == CACHE_VERSION:
-            return blob.get("files", {})
+            # An entry of another shape is dropped here, where it only costs a
+            # re-parse. Handed on, it raised out of every report.
+            return {k: v for k, v in blob["files"].items()
+                    if type(v) is tuple and [type(x) for x in v] == [tuple, list, dict]
+                    and all(type(t) is Turn for t in v[1])
+                    and all(type(s) is Skipped and type(n) is tuple and len(n) == 1 + len(VOLUME)
+                            for s, n in v[2].items())}
     except Exception:
         # Deliberately broad. The cache is an optimisation and never an input to
         # a number, so no failure to read it may fail the tool. The case that
@@ -850,7 +1223,7 @@ def _cache_store(files: dict) -> None:
         pass
 
 
-def _prices_unchanged(turns: list[Turn], seen_unknown: dict[str, int]) -> bool:
+def _prices_unchanged(turns: list[Turn], skipped: dict[Skipped, tuple[int, ...]]) -> bool:
     """Are the admission decisions a cached file carries still the right ones?
 
     A file is cached after its unpriced turns were dropped, keyed on its mtime
@@ -861,13 +1234,91 @@ def _prices_unchanged(turns: list[Turn], seen_unknown: dict[str, int]) -> bool:
     is worse, a cached turn on a model that has lost its price raising out of
     `cost()`. `is_priced` is memoised, so this is a handful of lookups a file.
     """
-    return (not any(is_priced(m) for m in seen_unknown)
+    return (not any(is_priced(m) for m in {k.model for k in skipped})
             and all(is_priced(m) for m in {t.model for t in turns}))
+
+
+def _stamp(path: Path) -> tuple[int, int]:
+    """What a cached parse of this file is keyed on."""
+    st = path.stat()
+    stamp = (st.st_mtime_ns, st.st_size)
+    if path.suffix == ".db" and (wal := Path(f"{path}-wal")).exists():
+        # Recent rows live in the write-ahead log and leave the database
+        # file's own time and size alone until a checkpoint.
+        w = wal.stat()
+        stamp = (max(stamp[0], w.st_mtime_ns), stamp[1] + w.st_size)
+    return stamp
+
+
+def _priced(path: Path) -> tuple[list[Turn], dict[Skipped, tuple[int, ...]]]:
+    """One file's priced turns, and a count and token volume of the others."""
+    turns: list[Turn] = []
+    skipped: dict[Skipped, tuple[int, ...]] = {}
+    for t in _all_turns(path):
+        if not _unpriced_as(t):
+            turns.append(t)
+            continue
+        k = Skipped.of(t)
+        skipped[k] = tuple(map(sum, zip(
+            skipped.get(k, (0,) * (1 + len(VOLUME))),
+            (1, *(getattr(t, f) for f in VOLUME)), strict=True)))
+    return turns, skipped
+
+
+def _admit(t: Turn, sessions: dict[str, Session],
+           seen: dict[tuple[str, str], tuple[Session, int]]) -> None:
+    """Add a turn to its session, or merge it with the copy already there.
+
+    `seen` is where each message's kept copy sits, so a later file holding a more
+    complete record of it can replace it. Forked subagents replay a shared
+    prefix into sibling files, and the first file in sort order held the
+    streaming partial for 104 of 137 such messages here: keeping the first
+    broke the same max-`output_tokens` rule `iter_file` applies in-file.
+    """
+    # A Pi call's id holds its time and is the same in every fork that copied it,
+    # including when the fork in between is gone and nothing says whose call it was.
+    mark = (("" if t.msg_id.startswith("pi:") else t.session, t.msg_id)
+            if t.msg_id else None)
+    if mark is not None and mark in seen:
+        owner, at = seen[mark]
+        kept = owner.turns[at]
+        # A subagent's fork copies finished messages, so the record that
+        # stopped mid-stream is the one the turn was written to.
+        first = (t if kept.sidechain and (not t.sidechain or kept.final > t.final)
+                 else kept)
+        owner.turns[at] = _with_counts(first, t if first is kept else kept)
+        return
+    s = sessions.get(t.session)
+    if s is None:
+        s = sessions[t.session] = Session(t.session, t.project)
+    s.turns.append(t)
+    if mark is not None:
+        seen[mark] = (s, len(s.turns) - 1)
+
+
+def _tally_unpriced(unpriced: list[tuple[Skipped, tuple[int, ...]]], read: set[str],
+                    unknown: dict[str, int], keep: Callable[[Skipped], bool] | None,
+                    volume: dict[str, dict[str, int]] | None) -> None:
+    """Add the turns left out for want of a price to `unknown`, by model.
+
+    `read` is the conversations with a priced turn on disk; the unpriced ones join it.
+    """
+    read = read | {k.session for k, _ in unpriced}
+    for k, (n, *tokens) in unpriced:
+        # A group has no message ids, so a fork's copies go by its parent being here.
+        if k.forked in read or (keep is not None and not keep(k)):
+            continue
+        unknown[k.model] = unknown.get(k.model, 0) + n
+        if volume is not None:
+            was = volume.get(k.model, dict.fromkeys(VOLUME, 0))
+            volume[k.model] = {f: was[f] + x for f, x in zip(VOLUME, tokens, strict=True)}
 
 
 def load_sessions(root: Path | str = DEFAULT_ROOT, *,
                   use_cache: bool | None = None,
-                  unknown: dict[str, int] | None = None) -> dict[str, Session]:
+                  unknown: dict[str, int] | None = None,
+                  keep: Callable[[Skipped], bool] | None = None,
+                  volume: dict[str, dict[str, int]] | None = None) -> dict[str, Session]:
     """Group every priced turn into sessions, deduplicated across files.
 
     The cache memoizes per-file parses by (mtime, size), so only files that
@@ -898,6 +1349,10 @@ def load_sessions(root: Path | str = DEFAULT_ROOT, *,
 
     A message id is only compared within its own session id, because ids are
     only unique per conversation.
+
+    `unknown` collects the turns left out for want of a price, by model. `keep`
+    says which of them count, so a caller showing one week passes
+    `Window.keeps_turn` and is told about that week.
     """
     paths = transcripts(root)
 
@@ -911,55 +1366,95 @@ def load_sessions(root: Path | str = DEFAULT_ROOT, *,
     cache = _cache_load() if use_cache else {}
     dirty = False
     sessions: dict[str, Session] = {}
-    # Where each message's kept copy sits, so a later file holding a more
-    # complete record of it can replace it. Forked subagents replay a shared
-    # prefix into sibling files, and the first file in sort order held the
-    # streaming partial for 104 of 137 such messages here: keeping the first
-    # broke the same max-`output_tokens` rule `iter_file` applies in-file.
     seen: dict[tuple[str, str], tuple[Session, int]] = {}
-
+    unpriced: list[tuple[Skipped, tuple[int, ...]]] = []
     for path in paths:
         key = str(path)
         try:
-            st = path.stat()
-            stamp = (st.st_mtime_ns, st.st_size)
+            stamp = _stamp(path)
         except OSError:
             continue
         hit = cache.get(key)
-        if use_cache and hit and tuple(hit[0]) == stamp and len(hit) >= 3 \
-                and _prices_unchanged(hit[1], hit[2]):
-            turns, seen_unknown = hit[1], hit[2]
+        if hit and hit[0] == stamp and _prices_unchanged(hit[1], hit[2]):
+            turns, skipped = hit[1], hit[2]
         else:
-            seen_unknown: dict[str, int] = {}
-            turns = list(iter_file(path, unknown=seen_unknown))
+            turns, skipped = _priced(path)
             if use_cache:
-                cache[key] = (stamp, turns, seen_unknown)
+                cache[key] = (stamp, turns, skipped)
                 dirty = True
-        if unknown is not None:
-            for m, n in seen_unknown.items():
-                unknown[m] = unknown.get(m, 0) + n
+        unpriced += skipped.items()
         for t in turns:
-            mark = (t.session, t.msg_id) if t.msg_id else None
-            if mark is not None and mark in seen:
-                owner, at = seen[mark]
-                kept = owner.turns[at]
-                if t.out > kept.out:
-                    t.final = t.final or kept.final
-                    owner.turns[at] = t
-                else:
-                    kept.final = kept.final or t.final
-                continue
-            s = sessions.get(t.session)
-            if s is None:
-                s = sessions[t.session] = Session(t.session, t.project)
-            s.turns.append(t)
-            if mark is not None:
-                seen[mark] = (s, len(s.turns) - 1)
+            _admit(t, sessions, seen)
 
     if use_cache and dirty:
         live = {str(p) for p in paths}
         _cache_store({k: v for k, v in cache.items() if k in live})
+    if unknown is not None:
+        _tally_unpriced(unpriced, set(sessions), unknown, keep, volume)
+    _drop_forked_copies(sessions)
     return sessions
+
+
+def _with_counts(owner: Turn, copy: Turn) -> Turn:
+    """`owner`'s turn, as the fuller of the two records has it.
+
+    A new object. These come out of the parse cache and go back into it, and
+    merging in place wrote what one file said into another file's entry.
+    """
+    more = copy if copy.out > owner.out else owner
+    return replace(more, session=owner.session, project=owner.project, ts=owner.ts,
+                   sidechain=owner.sidechain, agent_id=owner.agent_id,
+                   agent_type=owner.agent_type, agent_default=owner.agent_default,
+                   typed=owner.typed, forked=owner.forked,
+                   tools=tuple(dict.fromkeys(owner.tools + copy.tools)),
+                   final=owner.final or copy.final,
+                   compacted=owner.compacted or copy.compacted)
+
+
+def _drop_forked_copies(sessions: dict[str, Session]) -> None:
+    """Bill a turn to the conversation it happened in, and not again to each fork of it.
+
+    `(session, message id)` took a fork's copy for a turn of its own: 5,170 messages
+    here, $1,206 of $51,894. A copy belongs to the end of its chain of links, because a
+    fork can be forked. Where a transcript in between is gone it belongs to the original
+    with its timestamp, which is copied too; and with no original, one copy stands for it.
+    """
+    parent = {(s.id, t.msg_id): t.forked for s in sessions.values()
+              for t in s.turns if t.forked and t.msg_id}
+    if not parent:
+        return
+    ids = {m for _, m in parent}
+    at = {(s.id, t.msg_id): i for s in sessions.values()
+          for i, t in enumerate(s.turns) if t.msg_id in ids}
+    turn = {(sid, mid): sessions[sid].turns[i] for (sid, mid), i in at.items()}
+    written = {(mid, t.ts): sid for (sid, mid), t in turn.items() if not t.forked}
+    copies: dict[tuple, list[tuple[int, str]]] = defaultdict(list)
+    for sid, mid in parent:
+        root, passed = sid, set()
+        while (root, mid) in parent and root not in passed:
+            passed.add(root)
+            root = parent[root, mid]
+        ts = turn[sid, mid].ts
+        if (root, mid) not in at or (root, mid) in parent:
+            root = written.get((mid, ts), "")
+        # Nearest the original first, for when there is no original.
+        copies[mid, root, "" if root else ts].append((len(passed), sid))
+    gone: dict[str, set[int]] = defaultdict(set)
+    for (mid, root, _), found in copies.items():
+        owner = root or min(found)[1]
+        for _, sid in found:
+            if sid != owner:
+                mine, i = sessions[owner].turns, at[owner, mid]
+                mine[i] = _with_counts(mine[i], turn[sid, mid])
+                gone[sid].add(at[sid, mid])
+    for sid, dropped in gone.items():
+        s = sessions[sid]
+        opened = s.main_turns[:1]
+        s.turns = [t for i, t in enumerate(s.turns) if i not in dropped]
+        if not s.turns:
+            del sessions[sid]
+        elif opened and s.main_turns[:1] != opened:
+            s.opened = opened[0]
 
 
 @dataclass
@@ -982,6 +1477,7 @@ class Summary:
     thinking_tokens: int = 0
     in_tokens: int = 0
     unknown_models: dict[str, int] = field(default_factory=dict)
+    unknown_tokens: dict[str, dict[str, int]] = field(default_factory=dict)
     synthetic_turns: int = 0
     # Turns whose output count stopped at a streaming partial; see `Turn.final`.
     partial_turns: int = 0
@@ -1007,7 +1503,8 @@ def summarize(root: Path | str = DEFAULT_ROOT, *,
 
 
 def summarize_sessions(sessions: dict[str, Session], *,
-                       unknown: dict[str, int] | None = None) -> Summary:
+                       unknown: dict[str, int] | None = None,
+                       volume: dict[str, dict[str, int]] | None = None) -> Summary:
     """Aggregate an already-loaded session map.
 
     Split out from `summarize` so a filtered view -- one project, one week --
@@ -1024,17 +1521,19 @@ def summarize_sessions(sessions: dict[str, Session], *,
     s = Summary(
         n_sessions=len(sessions),
         unknown_models={m: n for m, n in raw.items() if not is_synthetic(m)},
+        unknown_tokens={m: v for m, v in (volume or {}).items() if not is_synthetic(m)},
         synthetic_turns=synthetic,
     )
     for sess in sessions.values():
         for t in sess.turns:
-            c = t.cost()
             r = t.rates()
+            into, outof = t.input_cost(at=r), t.output_cost(at=r)
+            c = into + outof
             s.total += c
-            s.input_side += t.input_cost()
-            s.output_side += t.output_cost()
+            s.input_side += into
+            s.output_side += outof
             s.cache_read_cost += t.cache_read * r.cache_read / 1_000_000
-            s.cache_write_cost += t.cache_write_cost()
+            s.cache_write_cost += t.cache_write_cost(at=r)
             s.thinking_cost += t.thinking_cost()
             s.by_model[t.model] += c
             s.turns_by_model[t.model] += 1
@@ -1060,7 +1559,7 @@ def summarize_sessions(sessions: dict[str, Session], *,
 # whether last week's change landed, by session if you are hunting an outlier.
 # --------------------------------------------------------------------------
 
-GROUPINGS = ("model", "project", "session", "day", "tool", "speed", "ttl")
+GROUPINGS = ("model", "project", "session", "day", "tool", "agent", "speed", "ttl")
 
 
 def _turn_keys(t: Turn, by: str) -> tuple[str, ...]:
@@ -1070,6 +1569,8 @@ def _turn_keys(t: Turn, by: str) -> tuple[str, ...]:
         return (t.project,)
     if by == "session":
         return (t.session,)
+    if by == "agent":
+        return (t.agent_type or "(type not recorded)",) if t.sidechain else ("(main chain)",)
     if by == "speed":
         return (t.speed,)
     if by == "ttl":

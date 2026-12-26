@@ -104,14 +104,8 @@ class VerbosityImpact:
         return self.reread_saved / self.generation_saved if self.generation_saved else 0.0
 
 
-def _measured_read_cost(sess, on: date | None = None) -> float:
-    return sum(
-        t.cache_read * t.rates(on).cache_read / M
-        for t in sess.turns
-    )
-
-
-def decompose_read_cost(sessions, on: date | None = None) -> tuple[float, float, float]:
+def decompose_read_cost(sessions, on: date | None = None, *,
+                        main_only: bool = False) -> tuple[float, float, float]:
     """Split MEASURED cache-read spend into (total, irreducible baseline, accumulated).
 
     Bounded by what was actually spent. A naive forward projection -- assume every
@@ -122,12 +116,16 @@ def decompose_read_cost(sessions, on: date | None = None) -> tuple[float, float,
     `accumulated` is the pool the three substitute levers compete over. Only the
     measured output share of it (~50%) is reachable by verbosity alone; the rest
     is tool results and user input. `verbosity_saving` applies that scaling.
+
+    `main_only` leaves out what subagents re-read in contexts of their own: the pool for
+    a lever that moves work out of the main conversation.
     """
     total = baseline = 0.0
     for s in sessions.values():
         if not s.turns:
             continue
-        measured = _measured_read_cost(s, on)
+        chains = [c for c in s.chains if not (main_only and c[0].sidechain)]
+        measured = sum(t.cache_read * t.rates(on).cache_read / M for c in chains for t in c)
         total += measured
         # Each chain against its OWN floor and its OWN turn count. The main
         # chain's floor is the system prompt, tools and CLAUDE.md; a subagent
@@ -138,12 +136,10 @@ def decompose_read_cost(sessions, on: date | None = None) -> tuple[float, float,
         # pool every substitute lever is scaled by, and `Session.base_context`
         # already spells out the same arithmetic in the other direction:
         # "Understating the floor overstates the pool."
-        side = [t for t in s.turns if t.sidechain]
         base_cost = 0.0
-        for chain in (s.main_turns, side):
-            if not chain:
-                continue
-            floor = min(t.context for t in chain)
+        for chain in chains:
+            floor = (min(t.context for t in chain) if chain[0].sidechain
+                     else s.base_context)
             base_cost += floor * len(chain) * chain[0].rates(on).cache_read / M
         baseline += min(base_cost, measured)      # can never exceed what was spent
     return total, baseline, max(0.0, total - baseline)

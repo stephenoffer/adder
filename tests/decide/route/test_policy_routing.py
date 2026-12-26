@@ -328,6 +328,7 @@ class TestRoutingDeclines:
         assert 0.20 < routing_overhead(500_000, OPUS) < 0.35
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestPolicyRouting:
     def test_hard_task_delegates_to_strong_tier(self):
         p = decide("refactor auth across the codebase",

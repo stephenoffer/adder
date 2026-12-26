@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
 
 import pytest
 
@@ -163,6 +164,33 @@ class TestPrintedConfig:
         assert json.loads(blob)['mcpServers']['adder'] == {
             'command': '/x/adder', 'args': ['mcp']}
 
+    @pytest.mark.parametrize('agent,key', [('crush', 'mcp'), ('zed', 'context_servers')])
+    def test_two_name_the_block_their_own_way(self, agent, key):
+        blob = json.loads(mcp.config_snippet(agent, exe='/x/adder').split('\n', 1)[1])
+        assert blob[key]['adder']['command'] == '/x/adder'
+        assert blob[key]['adder']['args'] == ['mcp']
+
+    def test_goose_gets_yaml(self):
+        got = mcp.config_snippet('goose', exe='/x/adder')
+        assert '\n    cmd: "/x/adder"\n    args: ["mcp"]\n' in got
+
+    def test_vscode_gets_one_quoted_argument(self):
+        code, flag, blob = shlex.split(mcp.config_snippet('vscode', exe="/it's/adder"))
+        assert (code, flag) == ('code', '--add-mcp')
+        assert json.loads(blob)['command'] == "/it's/adder"
+
+    def test_the_forms_the_released_clients_accepted(self):
+        """Run against each one. Their documentation had three of these wrong."""
+        got = {a: mcp.config_snippet(a, exe='/x/adder').strip() for a in mcp._ADD}
+        assert got['qwen'] == 'qwen mcp add adder /x/adder mcp'
+        assert got['cline'] == 'cline mcp add adder --yes -- /x/adder mcp'
+        assert got['opencode'] == 'opencode mcp add adder -- /x/adder mcp'
+        assert got['kilo'] == 'kilo mcp add adder -- /x/adder mcp'
+        assert got['copilot'] == 'copilot mcp add adder -- /x/adder mcp'
+
+    def test_every_client_offered_has_a_snippet(self):
+        assert all('/x/adder' in mcp.config_snippet(a, exe='/x/adder') for a in mcp.CLIENTS)
+
     def test_claude_gets_the_one_line_command(self):
         assert mcp.config_snippet('claude', exe='/x/adder') == \
             'claude mcp add adder -- /x/adder mcp\n'
@@ -176,3 +204,17 @@ class TestPrintedConfig:
         assert mcp.main(['--print-config', 'codex']) == 0
         assert sorted(p for p in isolated_home.rglob('*')) == before
         assert 'mcp_servers.adder' in capsys.readouterr().out
+
+
+def test_turns_left_out_of_a_total_are_in_the_answer(tmp_path, monkeypatch):
+    """They were on stderr, which only a failed call returned."""
+    import subprocess
+
+    def done(code):
+        return lambda *a, **k: subprocess.CompletedProcess(
+            a, code, "x" * (mcp.MAX_CHARS + 5), "noise\nadder: 3 turns have no price\n")
+
+    monkeypatch.setattr(subprocess, "run", done(0))
+    text, failed = mcp.run_tool(mcp.BY_TOOL["sessions"], {})
+    assert not failed
+    assert text.endswith("adder: 3 turns have no price") and "noise" not in text

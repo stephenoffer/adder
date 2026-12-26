@@ -63,11 +63,13 @@ from datetime import date
 from pathlib import Path
 
 from adder.core import settings as _settings
+from adder.core.filters import load_named
 from adder.core.filters import root_of as _root_of
-from adder.core.trace import DEFAULT_ROOT, _ordered, load_sessions
+from adder.core.trace import DEFAULT_ROOT, _count, _ordered
 from adder.pricing.cost import Rates
 from adder.pricing.prices import CACHE_WRITE_MULT, TTL_SECONDS
 from adder.pricing.registry import provider_for, rate
+from adder.util.records import mapping
 
 M = 1_000_000.0
 
@@ -171,7 +173,7 @@ class Opening:
         # turn recorded that subagent's small, cold context as the session's
         # floor -- 4 of 105 sessions here -- and this module's whole output is
         # what re-opening the conversation costs.
-        t = sess.main_turns[0]
+        t = sess.opened or sess.main_turns[0]
         return cls(
             floor_tokens=max(1, t.context),
             read_tokens=t.cache_read,
@@ -222,7 +224,7 @@ def _preceding_gap(sessions) -> dict[str, float | None]:
 
     out: dict[str, float | None] = {}
     for s in sessions.values():
-        if not s.turns:
+        if not s.turns or s.opened:         # a fork opened nothing: it was handed a context
             continue
         t = s.main_turns[0]
         if not t.when:
@@ -294,7 +296,7 @@ def warmth_by_gap(sessions) -> list[tuple[str, int, float]]:
     buckets: dict[str, list[float]] = {}
     order = ("<5m", "5m-1h", ">1h", "nothing before")
     for s in sessions.values():
-        if not s.turns:
+        if not s.turns or s.opened:
             continue
         t = s.main_turns[0]
         if t.context <= 0:
@@ -322,8 +324,8 @@ def warmth_by_gap(sessions) -> list[tuple[str, int, float]]:
 def cadence(op: Opening, *, model: str, growth: float, read_mult: float,
             floor_tokens: int | None = None, ttl: str = "1h",
             handoff_tokens: int = DEFAULT_HANDOFF, warm: bool = True,
-            observed_turns: int = 0, on: date | None = None
-            ) -> tuple[int, float, float]:
+            observed_turns: int = 0, limit: float = 0, survival: float = 1.0,
+            on: date | None = None) -> tuple[int, float, float]:
     """(turns per session, average turn cost at it, average turn cost never splitting).
 
     The closed form is `carry.optimal_split`'s: average per-turn input cost over
@@ -339,9 +341,10 @@ def cadence(op: Opening, *, model: str, growth: float, read_mult: float,
     cost-weighted: half the sessions on this machine are under 91 turns and
     account for a rounding error of the spend, while the ones holding the money
     run into four figures, and the average context they carry is the entire
-    question.
+    question. `limit` and `survival` say where a context here was compacted and what
+    was kept, as `Carry` measured them.
     """
-    from adder.measure.window.carry import optimal_split
+    from adder.measure.window.carry import mean_context, optimal_split
 
     F = op.floor_tokens if floor_tokens is None else floor_tokens
     W = (op.cost(model, ttl=ttl, handoff_tokens=handoff_tokens, on=on) if warm
@@ -352,9 +355,10 @@ def cadence(op: Opening, *, model: str, growth: float, read_mult: float,
                                      read_mult=read_mult, on=on)
     r = rate(model, on).inp
     per_tok = read_mult * r / M
-    at_k = per_tok * F + per_tok * growth * (k + 1) / 2.0 + W / k
+    # The handoff is carried on every turn, not only written once.
+    at_k = per_tok * (F + handoff_tokens) + per_tok * growth * (k + 1) / 2.0 + W / k
     n = observed_turns if observed_turns > 0 else k * 4
-    never = per_tok * F + per_tok * growth * (n + 1) / 2.0
+    never = per_tok * mean_context(n, floor=F, growth=growth, limit=limit, survival=survival)
     return k, at_k, never
 
 
@@ -418,9 +422,48 @@ class Composition:
         return max(0, self.opening - self.listed)
 
 
+def _opening_of(path: Path) -> tuple[int | None, int | None, dict[str, int]]:
+    """A transcript's opening context in tokens, and the characters it recorded of it.
+
+    The system prompt's, then each instructions file's by path. None is not recorded.
+    """
+    import json
+
+    ctx: int | None = None
+    sys_chars: int | None = None
+    file_chars: dict[str, int] = {}
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        for n, line in enumerate(fh):
+            if n > _HEAD_RECORDS:
+                break
+            try:
+                d = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(d, dict):
+                continue
+            a = d.get("attachment")
+            kind = a.get("type") if isinstance(a, dict) else None
+            if kind == "prompt_snapshot":
+                parts = a.get("systemPrompt")
+                if isinstance(parts, list):
+                    sys_chars = sum(len(str(x)) for x in parts)
+            elif kind == "instructions":
+                files = a.get("files")
+                file_chars.update(
+                    (str(f["path"]), len(str(f.get("content") or "")))
+                    for f in (files if isinstance(files, list) else [])
+                    if isinstance(f, dict) and f.get("path"))
+            elif d.get("type") == "assistant" and not d.get("isSidechain"):
+                u = mapping(d, "message", "usage")
+                ctx = sum(_count(u.get(k)) for k in (
+                    "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+                break
+    return ctx, sys_chars, file_chars
+
+
 def composition(root: Path | str = DEFAULT_ROOT) -> Composition:
     """Median opening composition over the main-session transcripts under `root`."""
-    import json
     import statistics
 
     from adder.core.trace import transcripts
@@ -430,34 +473,8 @@ def composition(root: Path | str = DEFAULT_ROOT) -> Composition:
     for path in transcripts(root):
         if path.parent.name == "subagents":
             continue
-        sys_chars, file_chars, ctx = None, {}, None
         try:
-            with path.open(encoding="utf-8", errors="replace") as fh:
-                for n, line in enumerate(fh):
-                    if n > _HEAD_RECORDS:
-                        break
-                    try:
-                        d = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(d, dict):
-                        continue
-                    a = d.get("attachment")
-                    if isinstance(a, dict) and a.get("type") == "prompt_snapshot":
-                        parts = a.get("systemPrompt")
-                        if isinstance(parts, list):
-                            sys_chars = sum(len(str(x)) for x in parts)
-                    elif isinstance(a, dict) and a.get("type") == "instructions":
-                        for f in a.get("files") or []:
-                            if isinstance(f, dict) and f.get("path"):
-                                file_chars[str(f["path"])] = len(str(f.get("content") or ""))
-                    elif d.get("type") == "assistant" and not d.get("isSidechain"):
-                        u = (d.get("message") or {}).get("usage") or {}
-                        if isinstance(u, dict):
-                            ctx = sum(int(u.get(k) or 0) for k in (
-                                "input_tokens", "cache_read_input_tokens",
-                                "cache_creation_input_tokens"))
-                        break
+            ctx, sys_chars, file_chars = _opening_of(path)
         except OSError:
             continue
         if not ctx or sys_chars is None:
@@ -499,7 +516,7 @@ def report(root: Path | str = DEFAULT_ROOT, *, model: str | None = None,
     from adder.measure.window.carry import Carry
 
     model = model or _settings.session_model()
-    sessions = load_sessions(root)
+    sessions = load_named(root)
     op = measure(sessions)
     carry = Carry.measure(sessions)
 
@@ -543,13 +560,15 @@ def report(root: Path | str = DEFAULT_ROOT, *, model: str | None = None,
                  "would only help.")
 
     g = max(1.0, carry.growth)
+    mult = carry.mult_for(model, on)
     observed = weighted_median_turns(sessions)
     k_warm, at_warm, never = cadence(op, model=model, growth=g,
-                                     read_mult=carry.read_mult, ttl=ttl,
+                                     read_mult=mult, ttl=ttl,
                                      handoff_tokens=handoff_tokens, warm=True,
-                                     observed_turns=observed, on=on)
+                                     observed_turns=observed, limit=carry.context_limit,
+                                     survival=carry.survival, on=on)
     k_cold, at_cold, _ = cadence(op, model=model, growth=g,
-                                 read_mult=carry.read_mult, ttl=ttl,
+                                 read_mult=mult, ttl=ttl,
                                  handoff_tokens=handoff_tokens, warm=False,
                                  observed_turns=observed, on=on)
     lines += ["", "  What that does to the restart cadence "
@@ -558,14 +577,17 @@ def report(root: Path | str = DEFAULT_ROOT, *, model: str | None = None,
               f"${at_cold:>7,.4f} per turn",
               f"    on the measured opening  {k_warm:>6,} turns   "
               f"${at_warm:>7,.4f} per turn",
-              f"    as run ({observed:,} turns){'':>10}${never:>7,.4f} per turn"]
+              f"    run to {observed:,} turns{'':>10}${never:>7,.4f} per turn"]
     if at_warm > 0:
         lines.append(f"\n  Restarting at the measured optimum is {never / at_warm:.1f}x "
                      f"cheaper per turn than running a session to {observed:,} turns,")
         lines.append(f"  on a context growing {g:,.0f} tok/turn with a "
-                     f"{carry.read_mult:.3f}x realized re-read multiplier. That is the "
+                     f"{mult:.3f}x realized re-read multiplier. That is the "
                      f"input side only:")
         lines.append("  output is generated once and is untouched by any of this.")
+        if carry.context_limit:
+            lines.append(f"  That session is compacted near {carry.context_limit:,} tokens and "
+                         f"keeps {carry.survival:.0%}, as here.")
     lines += ["",
               "  MODELLED: the handoff. A mid-task restart has to be told what the",
               f"  previous one knew, and {handoff_tokens:,} tokens is a prior, not a "
@@ -597,9 +619,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.json:
         import json
 
-        from adder.core.trace import load_sessions
 
-        sessions = load_sessions(a.root)
+        sessions = load_named(a.root)
         op = measure(sessions)
         print(json.dumps({
             "measured": op.measured,

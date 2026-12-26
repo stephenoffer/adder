@@ -16,6 +16,7 @@ kept, a malformed file refused rather than replaced, and `off` removing what
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -116,7 +117,8 @@ class TestMerging:
         not carry this machine's interpreter or this machine's checkout."""
         out, _ = merge({}, portable=True)
         for c in _commands(out):
-            assert c.startswith('adder hook ')
+            # Emptied, because an empty entry in it is the working directory.
+            assert c.startswith('PYTHONPATH= adder hook ')
             assert '/' not in c and '\\' not in c
 
     def test_both_forms_are_recognised_as_ours(self):
@@ -141,6 +143,177 @@ class TestMerging:
         once, _ = merge({})
         twice, changed = merge(once)
         assert changed == [] and twice == once
+
+    @pytest.mark.parametrize('portable', [False, True])
+    @pytest.mark.parametrize('old', [
+        '/usr/bin/python3 -m {module}',
+        "PYTHONPATH='/my code/adder' /usr/bin/python3.12 -m {module}",
+        '/usr/bin/python3 /old/adder/decide/hooks/{script}',
+        'adder hook {name}',
+        'adder hook {name} || true',
+    ])
+    def test_a_line_an_earlier_version_wrote_is_brought_up_to_date(self, old, portable):
+        """It was skipped as already installed, so no fix to the line reached it."""
+        want, _ = merge({}, portable=portable)
+        have = json.loads(json.dumps(want))
+        for h in HOOKS:
+            script = Path(h['script']).name
+            for g in have['hooks'][h['event']]:
+                for e in g['hooks']:
+                    e['command'] = old.format(module=h['module'], script=script,
+                                              name=h['name'])
+        out, changed = merge(have, portable=portable)
+        assert out == want and len(changed) == len(HOOKS)
+        assert merge(out, portable=portable) == (want, [])
+
+    @pytest.mark.parametrize('theirs', [
+        'PYTHONPATH=/my/plugins:/co python3 -m {module}',
+        "python3 -c 'import {module}; log()'",
+    ])
+    def test_a_line_that_only_looks_like_ours_is_left_alone(self, theirs):
+        h = HOOKS[0]
+        have = {'hooks': {h['event']: [{'hooks': [{'type': 'command', 'command':
+                theirs.format(module=h['module'], script=Path(h['script']).name)}]}]}}
+        assert merge(have)[0]['hooks'][h['event']] == have['hooks'][h['event']]
+
+    def test_a_folder_or_script_that_is_not_adders_is_left_alone(self, tmp_path):
+        h = HOOKS[0]
+        mine = tmp_path / '.claude' / 'hooks' / Path(h['script']).name
+        mine.parent.mkdir(parents=True)
+        mine.write_text('# not adder: keeps ladder/ private\nprint("my own")')
+        name = f".claude/hooks/{mine.name}"
+        module = f"python3 -m {h['module']}"
+        # A script of theirs is not our guard, so ours is installed beside it.
+        elsewhere = f'python3 /other/tool/{mine.name}'
+        beside = {'hooks': {h['event']: [{'hooks': [{'type': 'command', 'command': elsewhere}]}]}}
+        assert len(merge(beside)[0]['hooks'][h['event']]) == 2
+        assert unmerge(merge(beside)[0])[0] == beside
+        for cmd in (elsewhere, f"PYTHONPATH={tmp_path} {module}", f'python3 {mine}', f'python3 {name}',
+                    f'python3 "$CLAUDE_PROJECT_DIR"/{name}', f'python3 ~/{name}',
+                    f'{module} || true', f"python-sandbox.sh -m {h['module']}"):
+            have = {'hooks': {h['event']: [{'hooks': [{'type': 'command', 'command': cmd}]}]}}
+            assert merge(have)[0]['hooks'][h['event']][:1] == have['hooks'][h['event']]
+
+    @pytest.mark.parametrize('where', ['~', '$HOME', '"$CLAUDE_PROJECT_DIR"', '.'])
+    def test_on_then_off_gives_back_a_script_of_the_users_own(
+            self, where, tmp_path, monkeypatch):
+        """`off` deleted the line, and `on` had taken it for an installed guard."""
+        monkeypatch.setenv('HOME', str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        h = HOOKS[0]
+        name = f".claude/hooks/{Path(h['script']).name}"
+        (tmp_path / name).parent.mkdir(parents=True)
+        (tmp_path / name).write_text('print("my own")')
+        have = {'hooks': {h['event']: [{'hooks': [{'type': 'command',
+                                                   'command': f'python3 {where}/{name}'}]}]}}
+        on, changed = merge(have)
+        assert f"{h['event']}: {h['script']}" in changed
+        assert len(on['hooks'][h['event']]) == 2
+        assert unmerge(on)[0] == have
+
+    @pytest.mark.parametrize('line', [
+        'python3 ~/.claude/hooks/{s}; exit 0', 'python3 ~/.claude/hooks/{s}||true',
+        "bash -c 'python3 ~/.claude/hooks/{s}'", 'cd ~/.claude/hooks && python3 {s}',
+        'python3 ${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/hooks/{s}', '~/.claude/hooks/my_{s}',
+        'python3 ~/.claude/hooks/{s}'])
+    @pytest.mark.parametrize('body', ['print("mine")', 'from adder.decide import guard'])
+    def test_no_way_of_running_your_own_script_reads_as_adder(
+            self, line, body, tmp_path, monkeypatch):
+        monkeypatch.setenv('HOME', str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        h = HOOKS[0]
+        script = tmp_path / '.claude' / 'hooks' / h['script']
+        script.parent.mkdir(parents=True)
+        script.write_text(body)
+        have = {'hooks': {h['event']: [{'hooks': [{'type': 'command',
+                                                   'command': line.format(s=h['script'])}]}]}}
+        (tmp_path / '.claude' / 'settings.json').write_text(json.dumps(have))
+        assert guard.installed_in() == [] and h['script'] in auto.status().hooks_missing
+        assert unmerge(merge(have)[0])[0] == have
+
+    @pytest.mark.parametrize('line,installed', [
+        ('python3 {t}/plug/decide/hooks/{s}', False),      # somebody else's package
+        ('python3 "$CLAUDE_PROJECT_DIR"/.claude/hooks/{s}', False),  # in another project
+        ('python3 ~/.claude/hooks/{s}', False), ('python3 {t}/.claude/hooks/{s}', False),
+        ('webhook {n}', False), ('my.py --hook {n}-lite', False), ('adder hook {n}-lite', False),
+        ('python3 "$CLAUDE_PROJECT_DIR"/gone/.claude/hooks/{s}', False), ('python3 -m {m}_mine', False),
+        ('python3 {t}/wrap4/{s}', True), ('python3 {t}/wrap5/{s}', True),
+        ('python3 {t}/note/{s}', False), ('python3 {t}/wrap/mine.py', True),
+        ('python3 {t}/wrap2/{s}', True), ('python3 {t}/wrap3/{s}', True),
+        ('python3 {t}/wrap/{s}', True),                    # theirs, and it runs our hook
+        ("bash -c 'python3 /co/adder/decide/hooks/{s}'", True),
+        ('python3 /co/adder/decide/hooks/{s}; exit 0', True)])
+    def test_only_a_line_on_wrote_is_ever_changed(
+            self, line, installed, tmp_path, monkeypatch):
+        """One rule answered both "is it installed" and "may `off` delete it"."""
+        monkeypatch.setenv('HOME', str(tmp_path))
+        monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+        monkeypatch.chdir(tmp_path)
+        h = HOOKS[0]
+        package, leaf = h['module'].rsplit('.', 1)
+        for where, body in (('plug/decide/hooks', 'print("mine")'),
+                            ('wrap2', f'from {package} import {leaf} as g\ng.main()'),
+                            ('wrap4', f'from {package} import (\n    {leaf},\n)'),
+                            ('wrap5', 'import runpy\nrunpy.run_path('
+                                      f'"/co/adder/decide/hooks/{h["script"]}")'),
+                            ('note', f'# "{h["module"]}"\nfrom {package} import run  # {leaf}'),
+                            ('wrap3', f'import runpy\nrunpy.run_module("{h["module"]}")'),
+                            ('wrap', f"import log\nfrom {h['module']} import main\nmain()")):
+            (tmp_path / where).mkdir(parents=True)
+            (tmp_path / where / h['script']).write_text(body)
+            (tmp_path / where / 'mine.py').write_text(body)
+        cmd = line.format(t=tmp_path, s=h['script'], n=h['name'], m=h['module'])
+        have = {'hooks': {h['event']: [{'hooks': [{'type': 'command', 'command': cmd}]}]}}
+        (tmp_path / '.claude').mkdir()
+        (tmp_path / '.claude' / 'settings.json').write_text(json.dumps(have))
+        assert bool(guard.installed_in()) is installed
+        on = merge(have)[0]
+        assert len(on['hooks'][h['event']]) == (1 if installed else 2)
+        assert unmerge(on)[0] == have
+        assert any('left alone' in w for w in auto.plan_off().warnings) is installed
+
+    def test_an_old_script_in_a_checkout_is_ours_whatever_it_holds(self, tmp_path):
+        """Before it forwarded, it named none of the modules looked for now."""
+        (tmp_path / 'adder' / 'decide').mkdir(parents=True)
+        script = tmp_path / '.claude' / 'hooks' / HOOKS[0]['script']
+        script.parent.mkdir(parents=True)
+        script.write_text('from adder.decide.guard import decide')
+        have = {'hooks': {'PreToolUse': [{'hooks': [
+            {'type': 'command', 'command': f'python3 {script}'}]}]}}
+        assert unmerge(have)[0] == {}
+
+    def test_a_script_nobody_can_read_is_left_alone(self, tmp_path):
+        script = tmp_path / '.claude' / 'hooks' / HOOKS[0]['script']
+        script.mkdir(parents=True)                       # opening it fails, as mode 0 does
+        assert not auto._is_ours(f'python3 {script}')
+
+    def test_the_forwarding_script_in_a_checkout_is_still_ours(self, monkeypatch):
+        root = Path(auto.__file__).parents[2]
+        monkeypatch.chdir(root)
+        for h in HOOKS:
+            for where in ('"$CLAUDE_PROJECT_DIR"', str(root)):
+                shim = f"{where}/.claude/hooks/{h['script']}"
+                if (root / '.claude' / 'hooks' / h['script']).exists():
+                    assert auto._is_ours(f'python3 {shim}', h)
+
+    def test_adders_own_script_is_brought_up_to_date(self):
+        h = HOOKS[0]
+        ours = Path(auto.__file__).parent / 'hooks' / Path(h['script']).name
+        have = {'hooks': {h['event']: [{'hooks': [{'type': 'command',
+                                                   'command': f'/usr/bin/python3 {ours}'}]}]}}
+        assert f"{h['event']}: {h['script']} (updated)" in merge(have)[1]
+
+    def test_a_group_with_no_list_of_hooks_is_left_alone(self):
+        out, _ = merge({'hooks': {'PreToolUse': [{'hooks': 5}]}})
+        assert out['hooks']['PreToolUse'][0] == {'hooks': 5}
+
+    def test_a_line_the_user_changed_is_left_alone(self):
+        have, _ = merge({})
+        for groups in have['hooks'].values():
+            for g in groups:
+                for e in g['hooks']:
+                    e['command'] = 'nice -n 5 ' + e['command']
+        assert merge(have) == (have, [])
 
     def test_a_foreign_hook_on_the_same_event_is_kept(self):
         out, _ = merge(FOREIGN)
@@ -269,7 +442,8 @@ class TestApplying:
                     # The checkout prefix is optional; the interpreter is not.
                     cmd = e['command'].partition(' ')[2] \
                         if e['command'].startswith('PYTHONPATH=') else e['command']
-                    assert cmd.startswith(guard.interpreter() + ' -m ')
+                    assert cmd.startswith(guard.interpreter() + ' ')
+                    assert 'adder.decide.hooks.' in cmd
 
     def test_the_written_command_imports_adder_from_any_directory(self, clean_home,
                                                                   tmp_path):
@@ -298,7 +472,7 @@ class TestApplying:
         p = plan(cwd=clean_home)
         apply(p)
         for cmd in _commands(json.loads(p.settings_path.read_text())):
-            module = cmd.rsplit(' ', 1)[1]
+            module = re.search(r'adder\.decide\.hooks\.\w+', cmd)[0]
             assert Path(importlib.import_module(module).__file__).is_file(), \
                 "an installed hook that is not on disk fails on every tool call"
 
@@ -401,9 +575,14 @@ class TestTheAgentFiles:
 class TestWarnings:
     """Silent overrides that would make activation a lie."""
 
-    def test_a_subagent_model_override_is_called_out(self):
-        got = _override_warnings({'CLAUDE_CODE_SUBAGENT_MODEL': 'claude-opus-5'})
+    def test_a_forced_subagent_model_is_called_out(self):
+        got = _override_warnings({'CLAUDE_CODE_SUBAGENT_MODEL_FORCE': '1'})
         assert got and 'outranks' in got[0]
+
+    def test_a_default_subagent_model_is_not(self):
+        """Since Claude Code v2.1.251 it ranks below an agent's own `model`, so
+        the tier agents still route."""
+        assert _override_warnings({'CLAUDE_CODE_SUBAGENT_MODEL': 'opus'}) == []
 
     def test_an_env_kill_switch_is_called_out(self):
         assert _override_warnings({'ADDER_GUARD_ENFORCE': 'off'})

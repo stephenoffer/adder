@@ -46,6 +46,7 @@ import argparse
 import json
 from dataclasses import dataclass, field
 
+from adder.core import settings as _settings
 from adder.measure.argtypes import positive_int
 from adder.pricing.catalog import Catalog, Entry
 from adder.util import render
@@ -104,7 +105,7 @@ def affinity_value(ctx_tokens: int, model: str, remaining_turns: int) -> float:
 
     if ctx_tokens <= 0 or remaining_turns <= 0:
         return 0.0
-    r = Rates.for_model(model)
+    r = Rates.for_model(model, prompt=ctx_tokens)
     cold = ctx_tokens * r.inp * remaining_turns / 1_000_000.0
     warm = ctx_tokens * r.cache_read * remaining_turns / 1_000_000.0
     return max(0.0, cold - warm)
@@ -116,7 +117,7 @@ def migration_cost(ctx_tokens: int, target: str) -> float:
 
     if ctx_tokens <= 0:
         return 0.0
-    r = Rates.for_model(target)
+    r = Rates.for_model(target, prompt=ctx_tokens)
     return ctx_tokens * (r.inp + r.cache_write) / 1_000_000.0
 
 
@@ -124,7 +125,7 @@ def per_turn_cost(model: str, ctx_tokens: int, out_tokens: int) -> float:
     """A steady-state warm turn: read the prefix cached, write the answer."""
     from adder.pricing.cost import Rates
 
-    r = Rates.for_model(model)
+    r = Rates.for_model(model, prompt=ctx_tokens)
     return (ctx_tokens * r.cache_read + out_tokens * r.out) / 1_000_000.0
 
 
@@ -151,13 +152,13 @@ class _EntryRates:
     cache_write: float
 
 
-def _rates_for(e: Entry):
+def _rates_for(e: Entry, prompt: int = 0):
     """Registry rates when it knows the model, the entry's own otherwise."""
     from adder.pricing.cost import Rates
     from adder.pricing.registry import UnknownModelError, UnpricedModelError
 
     try:
-        return Rates.for_model(e.id)
+        return Rates.for_model(e.id, prompt=prompt)
     except (UnknownModelError, UnpricedModelError):
         if e.inp is None or e.out is None:
             return None
@@ -283,7 +284,7 @@ def evaluate(
             opts.infeasible += 1
             continue
 
-        r = _rates_for(e)
+        r = _rates_for(e, ctx_tokens)
         if r is None:
             continue
         per_turn = (ctx_tokens * r.cache_read + out_tokens * r.out) / 1_000_000.0
@@ -407,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
         description="Should this warm session move to a cheaper model? "
                     "Prices the prefix you would be throwing away.",
     )
-    ap.add_argument("--model", default="claude-opus-5",
+    ap.add_argument("--model", default=_settings.session_model(),
                     help="the model the session is running on now")
     ap.add_argument("--context", type=int, default=190_000,
                     help="current context size in tokens")

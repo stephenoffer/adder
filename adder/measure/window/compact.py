@@ -54,11 +54,13 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import date
+from itertools import pairwise
 
 from adder.core import settings as _settings
 from adder.core.filters import root_of as _root_of
-from adder.core.trace import project_name
+from adder.core.trace import compaction_turns, project_name
 from adder.measure.argtypes import positive_int
+from adder.measure.window.carry import Carry
 from adder.pricing.cost import Rates
 from adder.pricing.registry import context_window, rate
 
@@ -87,6 +89,10 @@ class Event:
     rebuild_tokens: int    # measured cache_creation on the following turn
     remaining: int         # turns the session had left after the event
     ttl: str = "5m"
+    # Tokens not re-read because of it: how far each later turn sat below
+    # `before`, summed, up to the next compaction. None when the turns that
+    # followed are not known, and then `freed` is charged for all of them.
+    spared: int | None = None
 
     @property
     def freed(self) -> int:
@@ -99,19 +105,26 @@ class Event:
     def rebuild_cost(self, *, on: date | None = None) -> float:
         """USD actually paid to write the surviving prefix back."""
         return self.rebuild_tokens * Rates.for_model(
-            self.model, ttl=self.ttl, on=on).cache_write / M
+            self.model, ttl=self.ttl, on=on, prompt=self.after).cache_write / M
 
     def carry_saved(self, read_mult: float, *, on: date | None = None) -> float:
-        """USD of re-reads the smaller prefix avoided over the turns that followed."""
-        r = rate(self.model, on).inp
-        return self.freed * r * read_mult * self.remaining / M
+        """USD of re-reads the smaller prefix avoided over the turns that followed.
+
+        Against the context the session actually had on each of them. Holding
+        `freed` constant to the end ignored that a compacted context refills,
+        and counted the same turns again for each later compaction: 218
+        events came to $75,664, several times what the sessions had cost.
+        """
+        r = rate(self.model, on, prompt=self.before).inp
+        spared = self.freed * self.remaining if self.spared is None else self.spared
+        return spared * r * read_mult / M
 
     def net(self, read_mult: float, *, on: date | None = None) -> float:
         return self.carry_saved(read_mult, on=on) - self.rebuild_cost(on=on)
 
     def breakeven_turns(self, read_mult: float, *, on: date | None = None) -> int:
         """Turns that had to remain for this compaction to have paid for itself."""
-        r = rate(self.model, on).inp
+        r = rate(self.model, on, prompt=self.before).inp
         denom = self.freed * r * read_mult / M
         if denom <= 0:
             return 0
@@ -119,7 +132,7 @@ class Event:
 
     def verdict(self, read_mult: float, *, on: date | None = None) -> str:
         need = self.breakeven_turns(read_mult, on=on)
-        if self.remaining >= need:
+        if self.net(read_mult, on=on) >= 0:
             return "paid off"
         return "too late" if self.remaining < need / 2 else "marginal"
 
@@ -166,8 +179,8 @@ class Miss:
         """
         if not self.contexts:
             return 0.0
-        r = rate(self.model, on).inp
         start = self.contexts[0]
+        r = rate(self.model, on, prompt=start).inp
         sim = start * kept
         total = 0.0
         for actual in self.contexts:
@@ -176,7 +189,7 @@ class Miss:
             # being done either way, so the compacted context refills with the
             # same content and stops where the real one stopped.
             sim = min(float(actual), sim + max(0.0, self.growth))
-        rebuild = start * kept * _write_rate(self.model) / M
+        rebuild = start * kept * _write_rate(self.model, on=on, prompt=int(start * kept)) / M
         return max(0.0, total - rebuild)
 
 
@@ -184,7 +197,10 @@ class Miss:
 class CompactReport:
     events: list[Event] = field(default_factory=list)
     misses: list[Miss] = field(default_factory=list)
+    # The multiple for `model`, and the one to quote. Each event is priced at
+    # `mult(its own model)`, since a history can span cache-read rates.
     read_mult: float = 0.10
+    carry: Carry | None = None
     # The model the break-even rule should be stated for. The rule is a ratio
     # of write premium to read multiplier, and that ratio is 12.5 on Anthropic
     # and 1.0 where writes carry no premium -- so quoting one workload's rule
@@ -198,20 +214,23 @@ class CompactReport:
     def n(self) -> int:
         return len(self.events)
 
+    def mult(self, model: str, on: date | None = None) -> float:
+        return self.carry.mult_for(model, on) if self.carry else self.read_mult
+
     def net_total(self, *, on: date | None = None) -> float:
-        return sum(e.net(self.read_mult, on=on) for e in self.events)
+        return sum(e.net(self.mult(e.model, on), on=on) for e in self.events)
 
     def rebuild_total(self, *, on: date | None = None) -> float:
         return sum(e.rebuild_cost(on=on) for e in self.events)
 
     def missed_total(self, *, on: date | None = None) -> float:
-        return sum(m.saving(self.read_mult, kept=self.survival, on=on)
+        return sum(m.saving(self.mult(m.model, on), kept=self.survival, on=on)
                    for m in self.misses)
 
     def by_verdict(self) -> dict[str, int]:
         out: dict[str, int] = {}
         for e in self.events:
-            v = e.verdict(self.read_mult)
+            v = e.verdict(self.mult(e.model))
             out[v] = out.get(v, 0) + 1
         return out
 
@@ -224,12 +243,10 @@ class CompactReport:
 def find_events(sessions) -> list[Event]:
     """Every compaction on record, with its measured rebuild.
 
-    The detector is `carry.is_compaction`, imported rather than restated: two
+    The detector is `trace.compaction_turns`, imported rather than restated: two
     definitions of "that was a compaction" is how `sessions` and `carry` came
     to disagree about how many there were.
     """
-    from adder.measure.window.carry import is_compaction
-
     out: list[Event] = []
     for s in sessions.values():
         # Main chain only, the same walk `Session.compactions` does and for the
@@ -243,15 +260,15 @@ def find_events(sessions) -> list[Event]:
         # for the same session, which is the disagreement this repo has already
         # paid for once.
         turns = s.main_turns
-        for i in range(1, len(turns)):
+        cuts = compaction_turns(turns)
+        for i, end in pairwise([*cuts, len(turns)]):
             prev, cur = turns[i - 1], turns[i]
-            if not is_compaction(prev.context, cur.context, cur.model):
-                continue
             out.append(Event(
                 session=s.id, project=s.project, model=cur.model, turn=i,
                 before=prev.context, after=cur.context,
                 rebuild_tokens=cur.cache_write or cur.context,
                 remaining=len(turns) - 1 - i, ttl=cur.ttl or "5m",
+                spared=sum(max(0, prev.context - t.context) for t in turns[i + 1:end]),
             ))
     return out
 
@@ -281,7 +298,7 @@ def find_misses(sessions, *, min_turns: int = MISSED_TURNS,
         if len(above) < min_turns:
             continue
         first = next(i for i, t in enumerate(turns) if t.context >= trigger)
-        if any(is_compaction_pair(turns, i) for i in range(first, len(turns))):
+        if any(i >= first for i in compaction_turns(turns)):
             continue
         out.append(Miss(
             session=s.id, project=s.project, model=model,
@@ -290,14 +307,6 @@ def find_misses(sessions, *, min_turns: int = MISSED_TURNS,
             remaining=len(turns) - first,
         ))
     return sorted(out, key=lambda m: -m.turns_above)
-
-
-def is_compaction_pair(turns, i: int) -> bool:
-    from adder.measure.window.carry import is_compaction
-
-    if i <= 0 or i >= len(turns):
-        return False
-    return is_compaction(turns[i - 1].context, turns[i].context, turns[i].model)
 
 
 def breakeven_context(model: str, remaining_turns: int, *, read_mult: float = 0.10,
@@ -356,9 +365,10 @@ def breakeven_remaining(*, read_mult: float = 0.10, kept: float = 0.35,
     return int(kept * _write_mult(model, ttl) / ((1.0 - kept) * read_mult)) + 1
 
 
-def _write_rate(model: str, ttl: str = "5m", on: date | None = None) -> float:
+def _write_rate(model: str, ttl: str = "5m", on: date | None = None, *,
+                prompt: int = 0) -> float:
     """USD per Mtok to write a prefix back on this model's provider."""
-    return Rates.for_model(model, ttl=ttl, on=on).cache_write
+    return Rates.for_model(model, ttl=ttl, on=on, prompt=prompt).cache_write
 
 
 def _write_mult(model: str, ttl: str = "5m", on: date | None = None) -> float:
@@ -381,7 +391,8 @@ def versus_restart(sessions, *, model: str, context_tokens: int,
     from adder.measure.window.prefix import measure as measure_opening
 
     op = measure_opening(sessions)
-    compact_cost = context_tokens * kept * _write_rate(model, ttl, on) / M
+    left = int(context_tokens * kept)
+    compact_cost = left * _write_rate(model, ttl, on, prompt=left) / M
     restart_cost = op.cost(model, ttl=ttl, handoff_tokens=handoff_tokens, on=on)
     gap = compact_cost - restart_cost
     if gap > 0:
@@ -402,14 +413,14 @@ def _dominant_model(sessions) -> str:
 
 
 def analyse(sessions, *, on: date | None = None) -> CompactReport:
-    from adder.measure.window.carry import Carry
-
     c = Carry.measure(sessions) if sessions else Carry.default()
+    model = _dominant_model(sessions)
     rep = CompactReport(
         events=find_events(sessions),
         misses=find_misses(sessions, growth=c.growth),
-        read_mult=c.read_mult,
-        model=_dominant_model(sessions),
+        read_mult=c.mult_for(model, on),
+        carry=c,
+        model=model,
         survival=c.survival,
         sessions=len(sessions),
         source=c.source,
@@ -438,14 +449,14 @@ def report(rep: CompactReport, sessions, *, top: int = 10,
     ]
 
     if rep.events:
-        ranked = sorted(rep.events, key=lambda e: e.net(rep.read_mult, on=on))
+        ranked = sorted(rep.events, key=lambda e: e.net(rep.mult(e.model, on), on=on))
         body = []
         for e in ranked[:top]:
             body.append([
                 e.session[:8], e.turn, tokens(e.before), tokens(e.after),
                 f"{e.kept:.0%}", e.remaining, money(e.rebuild_cost(on=on)),
-                money(e.net(rep.read_mult, on=on), sign=True),
-                e.verdict(rep.read_mult, on=on),
+                money(e.net(rep.mult(e.model, on), on=on), sign=True),
+                e.verdict(rep.mult(e.model, on), on=on),
             ])
         lines += table(body, ["session", "turn", "before", "after", "kept",
                               "left", "rebuild", "net", "verdict"],
@@ -461,7 +472,7 @@ def report(rep: CompactReport, sessions, *, top: int = 10,
         lines += ["", f"  Carried but never compacted — {money(rep.missed_total(on=on))} "
                       "of avoidable carry:", ""]
         body = [[m.session[:8], project_name(m.project)[:24], m.turns_above, tokens(m.mean_context),
-                 money(m.saving(rep.read_mult, kept=rep.survival, on=on))]
+                 money(m.saving(rep.mult(m.model, on), kept=rep.survival, on=on))]
                 for m in rep.misses[:top]]
         lines += table(body, ["session", "project", "turns above", "mean ctx",
                               "one compaction is worth"], align="<<>>>")
@@ -483,7 +494,7 @@ def _json(rep: CompactReport, *, top: int, on: date | None = None) -> str:
         "median_kept": round(rep.mean_kept(), 4),
         "source": rep.source,
         "breakeven_remaining_turns": breakeven_remaining(
-            read_mult=rep.read_mult, kept=rep.mean_kept()),
+            read_mult=rep.read_mult, kept=rep.mean_kept(), model=rep.model),
         "rebuild_cost": round(rep.rebuild_total(on=on), 4),
         "net": round(rep.net_total(on=on), 4),
         "by_verdict": rep.by_verdict(),
@@ -493,16 +504,16 @@ def _json(rep: CompactReport, *, top: int, on: date | None = None) -> str:
              "kept": round(e.kept, 4), "freed": e.freed, "remaining": e.remaining,
              "rebuild_tokens": e.rebuild_tokens,
              "rebuild_cost": round(e.rebuild_cost(on=on), 4),
-             "carry_saved": round(e.carry_saved(rep.read_mult, on=on), 4),
-             "net": round(e.net(rep.read_mult, on=on), 4),
-             "breakeven_turns": e.breakeven_turns(rep.read_mult, on=on),
-             "verdict": e.verdict(rep.read_mult, on=on)}
-            for e in sorted(rep.events, key=lambda e: e.net(rep.read_mult, on=on))[:top]
+             "carry_saved": round(e.carry_saved(rep.mult(e.model, on), on=on), 4),
+             "net": round(e.net(rep.mult(e.model, on), on=on), 4),
+             "breakeven_turns": e.breakeven_turns(rep.mult(e.model, on), on=on),
+             "verdict": e.verdict(rep.mult(e.model, on), on=on)}
+            for e in sorted(rep.events, key=lambda e: e.net(rep.mult(e.model, on), on=on))[:top]
         ],
         "missed": [
             {"session": m.session, "project": m.project, "turns_above": m.turns_above,
              "mean_context": m.mean_context,
-             "saving": round(m.saving(rep.read_mult, kept=rep.survival, on=on), 4)}
+             "saving": round(m.saving(rep.mult(m.model, on), kept=rep.survival, on=on), 4)}
             for m in rep.misses[:top]
         ],
         "missed_total": round(rep.missed_total(on=on), 4),

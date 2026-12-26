@@ -24,6 +24,35 @@ def _sess(make_turn, spec: dict[str, tuple[int, int]]) -> dict[str, Session]:
     return {"s": s}
 
 
+class TestLikeWithLike:
+    def test_a_gap_between_models_is_not_efforts(self, make_turn):
+        """Medium was mostly small models here, and read as 41% less output."""
+        s = _sess(make_turn, {"medium": (60, 900), "xhigh": (60, 1000)})
+        s["s"].turns += [make_turn(effort="medium", out=100, model="claude-haiku-5-5")
+                         for _ in range(100)]
+        f = fit(s)
+        assert (f.others, f.levels["medium"].mean_out) == (100, 900)
+        assert f.keep("xhigh", "medium") == 0.9
+        assert "Compared on" in report(f)
+
+    def test_a_model_with_two_levels_beats_a_busier_one_with_one(self, make_turn):
+        s = _sess(make_turn, {"medium": (60, 930), "xhigh": (60, 1000)})
+        s["s"].turns += [make_turn(effort="xhigh", out=9, model="claude-opus-5-5")
+                         for _ in range(400)]
+        assert fit(s).keep("xhigh", "medium") == 0.93
+
+    def test_a_session_of_nothing_but_subagents_is_not_a_conversation(self, make_turn):
+        s = _sess(make_turn, {"high": (60, 1000)})
+        s["b"] = Session("b", "p", [make_turn(effort="medium", out=9, sidechain=True)] * 60)
+        assert list(fit(s).levels) == ["high"]
+
+    def test_the_smaller_saving_of_prior_and_measured(self, make_turn):
+        f = fit(_sess(make_turn, {"medium": (60, 100), "high": (60, 1000)}))
+        assert f.keep("high", "medium") == 0.6           # the prior; measured says 0.1
+        assert f.keep("max", "high") == 1 / 2.2           # never seen: the prior
+        assert f.keep("medium", "high") == f.keep("odd", "low") == 1.0
+
+
 class TestFit:
     def test_no_labels_means_no_levels(self, make_turn):
         sessions = _sess(make_turn, {"": (10, 500)})
@@ -154,6 +183,13 @@ class TestStepDownProvenance:
         assert rows["high → medium"].rstrip().endswith("measured")
         for step in ("max → xhigh", "xhigh → high", "medium → low"):
             assert "MODELLED" in rows[step], step
+
+    def test_a_lower_level_that_wrote_more_is_not_priced(self, make_turn):
+        """`high → medium` was printed as a measured cost of going down a level."""
+        sessions = _sess(make_turn, {"high": (MIN_TURNS, 900), "medium": (MIN_TURNS, 1000)})
+        row = next(x for x in report(fit(sessions), sessions=sessions).splitlines()
+                   if "high → medium" in x and "xhigh" not in x)
+        assert "$" not in row and "`medium` wrote more" in row
 
 
 class TestModelFlag:

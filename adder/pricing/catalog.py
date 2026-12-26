@@ -43,7 +43,7 @@ import json
 import os
 import re
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -110,6 +110,49 @@ def normalize_key(s: str) -> str:
     return s.strip("-")
 
 
+def plain_name(s: str) -> str:
+    """A model name as its source writes it, minus vendor and effort, dates kept."""
+    return _PAREN.sub("", (s or "").split("/")[-1]).strip().lower().replace(" ", "-")
+
+
+# Runtimes that serve weights off hardware somebody here pays for. Their tokens
+# have no list price, and the hosted price of the same weights is not theirs.
+SELF_HOSTED = frozenset({
+    "local", "hf.co", "ollama", "ollama_chat", "lmstudio", "lm_studio", "lm-studio", "llamacpp",
+    "llama.cpp", "llama-server", "vllm", "hosted_vllm", "sglang", "mlx", "mlx-lm"})
+_OLLAMA_TAG = re.compile(r":(?:latest|e?\d+(?:\.\d+)?b(?:-.*)?)$")
+
+
+def self_hosted(model: str) -> bool:
+    """Does this id say it was served by a runtime the user operates?"""
+    head, slash, _ = (model or "").lower().partition("/")
+    # `gpt-oss:20b` with no vendor in front: only Ollama writes a size as a tag.
+    return head in SELF_HOSTED if slash else _OLLAMA_TAG.search(head) is not None
+
+
+def local_key(model: str) -> str:
+    """The catalog key a self-hosted model's own price is stored under."""
+    return "local/" + plain_name(model.removesuffix(":latest")).replace(":", "-")
+
+
+_BEDROCK = re.compile(
+    r"^(?:(?:us-gov|us|eu|apac|au|jp|ca|in|global)\.)?(?:anthropic|openai|meta|mistral|"
+    r"deepseek|qwen|moonshotai|moonshot|zai|minimax|google|nvidia|amazon|cohere|writer)\.")
+
+
+def served_name(model: str) -> str:
+    """The model a cloud's own spelling refers to.
+
+    Bedrock writes `us.anthropic.claude-opus-5-6-v1:0`, Vertex
+    `claude-opus-5-6@default`, Databricks `databricks-claude-opus-5-6`. None of
+    them matched anything, so Claude Code on any of the three was all unpriced.
+    """
+    name = (model or "").strip().lower().split("/")[-1]
+    if _BEDROCK.match(name):
+        name = re.sub(r"-v\d+(?::\d+\w*)?$", "", _BEDROCK.sub("", name))
+    return re.sub(r"@[\w-]+$", "", name).removeprefix("databricks-").removeprefix("system.ai.")
+
+
 def _strs(v: Any) -> tuple[str, ...]:
     """A tuple of strings from whatever a hand-edited file put here.
 
@@ -145,9 +188,15 @@ def _num(v: Any) -> float | None:
         return None
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return f if f == f and abs(f) != float("inf") else None
+
+
+def _price(v: Any) -> float | None:
+    """A rate, or None. A negative one is a sentinel or a typo, never a price."""
+    f = _num(v)
+    return None if f is None or f < 0 else f
 
 
 def _int(v: Any) -> int | None:
@@ -186,6 +235,61 @@ def _worth_writing(key: str, value: Any) -> bool:
 
 
 @dataclass(frozen=True)
+class Tier:
+    """A second price list, in force once a request's prompt passes `over` tokens.
+
+    It reprices the whole request, not the part past the line. A rate the
+    source leaves out is None and falls back to the base price. Ignoring these
+    halves the bill of a long GPT-6 session, and long sessions are the subject.
+    """
+
+    over: int
+    inp: float | None = None
+    out: float | None = None
+    cache_read: float | None = None
+    cache_write: float | None = None
+
+    @staticmethod
+    def from_json(d: Any) -> Tier | None:
+        if not isinstance(d, dict) or not (over := _int(d.get("over"))) or over < 0:
+            return None
+        return Tier(over, *(_num(d.get(k)) for k in
+                            ("inp", "out", "cache_read", "cache_write")))
+
+
+@dataclass(frozen=True)
+class AgentScore:
+    """One model's row on Agent Arena: real agent sessions, not chat votes.
+
+    `score` is a treatment effect around zero, not an Elo, so it never goes
+    into a win-probability formula; two rows compare by their intervals.
+    `out_tokens` is the median output a task took, which is how a cheap model
+    that writes four times as much stops looking cheap.
+    """
+
+    score: float
+    lo: float
+    hi: float
+    out_tokens: float | None = None
+    variant: str = ""
+
+    def versus(self, other: AgentScore) -> int:
+        """1 or -1 when the intervals separate the two models, 0 when they overlap."""
+        return (self.lo > other.hi) - (self.hi < other.lo)
+
+    @staticmethod
+    def from_json(d: Any) -> AgentScore | None:
+        if not isinstance(d, dict):
+            return None
+        score, lo, hi = (_num(d.get(k)) for k in ("score", "lo", "hi"))
+        if score is None or lo is None or hi is None:
+            return None
+        out = _num(d.get("out_tokens"))
+        return AgentScore(score, lo, hi, out if out and out > 0 else None,
+                          str(d.get("variant") or ""))
+
+
+@dataclass(frozen=True)
 class Entry:
     """One model, joined across every source that knows about it."""
 
@@ -200,6 +304,7 @@ class Entry:
     out: float | None = None
     cache_read: float | None = None
     cache_write: float | None = None
+    tiers: tuple[Tier, ...] = ()          # long-prompt price lists
 
     context: int | None = None
     max_output: int | None = None
@@ -225,7 +330,11 @@ class Entry:
     intelligence: float | None = None
     coding: float | None = None
     agentic: float | None = None
+    agent: AgentScore | None = None
 
+    # Other exact names for this model: its Hugging Face id and its dated slug,
+    # lowercase and without the vendor. A vLLM or Fireworks log carries these.
+    aliases: tuple[str, ...] = ()
     released: str | None = None           # ISO date
     verified: bool = False                # price from a first-party source
     sources: tuple[str, ...] = ()
@@ -250,6 +359,20 @@ class Entry:
     def priced(self) -> bool:
         return self.inp is not None and self.out is not None
 
+    def tier(self, prompt: int) -> Tier | None:
+        """The long-prompt price list in force for a request this size, if any."""
+        return max((t for t in self.tiers if prompt > t.over),
+                   key=lambda t: t.over, default=None)
+
+    def at_prompt(self, prompt: int) -> Entry:
+        """This entry with the rates a request of `prompt` tokens is billed at."""
+        t = self.tier(prompt)
+        if t is None:
+            return self
+        return replace(self, tiers=(), **{
+            k: v for k in ("inp", "out", "cache_read", "cache_write")
+            if (v := getattr(t, k)) is not None})
+
     def rating(self, boards: Iterable[str] = CODING_BOARDS) -> float | None:
         """Best available arena rating, preferring code-shaped boards."""
         b = self.rating_board(boards)
@@ -272,12 +395,14 @@ class Entry:
         if not self.elo:
             return None
         for b in boards:
-            matching = [full for full in self.elo
-                        if full == b or full.split("-")[0] == b]
-            if matching:
-                # Best rating on that board, as the docstring on `rating` says.
-                return min(matching, key=lambda k: (-self.elo[k], k))
+            if (key := self.board_key(b)) is not None:
+                return key
         return min(self.elo, key=lambda k: (-self.elo[k], k))
+
+    def board_key(self, board: str) -> str | None:
+        """The key holding this model's best rating on one board, or None."""
+        return min((k for k in self.elo if k == board or k.split("-")[0] == board),
+                   key=lambda k: (-self.elo[k], k), default=None)
 
     def rating_interval(
         self, boards: Iterable[str] = CODING_BOARDS
@@ -320,13 +445,17 @@ class Entry:
             "key": self.key, "id": self.id, "name": self.name, "org": self.org,
             "license": self.license, "inp": self.inp, "out": self.out,
             "cache_read": self.cache_read, "cache_write": self.cache_write,
+            "tiers": [{k: v for k, v in asdict(t).items() if v is not None}
+                      for t in self.tiers],
             "context": self.context, "max_output": self.max_output,
             "modalities": list(self.modalities), "params": list(self.params),
             "elo": dict(self.elo), "elo_lo": dict(self.elo_lo),
             "elo_hi": dict(self.elo_hi), "rating_variant": self.rating_variant,
             "votes": self.votes,
             "intelligence": self.intelligence, "coding": self.coding,
-            "agentic": self.agentic, "released": self.released,
+            "agentic": self.agentic,
+            "agent": asdict(self.agent) if self.agent else None,
+            "aliases": list(self.aliases), "released": self.released,
             "verified": self.verified, "sources": list(self.sources),
             "fetched_at": self.fetched_at,
         }
@@ -348,8 +477,10 @@ class Entry:
             name=str(d.get("name") or ""),
             org=normalize_org(str(d.get("org") or "")),
             license=str(d.get("license") or ""),
-            inp=_num(d.get("inp")), out=_num(d.get("out")),
-            cache_read=_num(d.get("cache_read")), cache_write=_num(d.get("cache_write")),
+            inp=_price(d.get("inp")), out=_price(d.get("out")),
+            cache_read=_price(d.get("cache_read")), cache_write=_price(d.get("cache_write")),
+            tiers=tuple(t for raw in (d.get("tiers") if isinstance(d.get("tiers"), list)
+                                      else ()) if (t := Tier.from_json(raw))),
             context=_int(d.get("context")), max_output=_int(d.get("max_output")),
             modalities=_strs(d.get("modalities")),
             params=_strs(d.get("params")),
@@ -364,10 +495,26 @@ class Entry:
             rating_variant=str(d.get("rating_variant") or ""),
             votes=_int(d.get("votes")) or 0,
             intelligence=_num(d.get("intelligence")), coding=_num(d.get("coding")),
-            agentic=_num(d.get("agentic")), released=_iso(d.get("released")),
+            agentic=_num(d.get("agentic")), agent=AgentScore.from_json(d.get("agent")),
+            aliases=_strs(d.get("aliases")), released=_iso(d.get("released")),
             verified=bool(d.get("verified", False)),
             sources=_strs(d.get("sources")), fetched_at=_iso(d.get("fetched_at")),
         )
+
+
+def shared_board(a: Entry, b: Entry) -> tuple[str, str] | None:
+    """The first board that rates both models, as each one's key on it.
+
+    Boards have separate scales: the best model on `webdev` is near 1940 and the
+    same model on `text` is near 1550. Subtracting one from the other reads as a
+    390-point gap between a model and itself, so with no board in common there is
+    no comparison to make.
+    """
+    for board in CODING_BOARDS:
+        ka, kb = a.board_key(board), b.board_key(board)
+        if ka is not None and kb is not None:
+            return ka, kb
+    return None
 
 
 def merge(base: Entry, over: Entry) -> Entry:
@@ -387,11 +534,19 @@ def merge(base: Entry, over: Entry) -> Entry:
         # override looked applied and was not.
         if v is not None and v != "":
             out[f] = v
-    for f in ("modalities", "params"):
+    for f in ("modalities", "params", "aliases"):
         v = getattr(over, f)
         if v:
             out[f] = v
-    for f in ("intelligence", "coding", "agentic"):
+    # A price list is one thing. New base rates arriving without tiers mean the
+    # source says there are none, so the old ones must not outlive the base
+    # price they were published beside.
+    if over.priced:
+        out["tiers"] = over.tiers
+        # Same for the cache rates: a model pinned to 0/0 still charged for reads.
+        if (over.inp, over.out) != (base.inp, base.out):
+            out["cache_read"], out["cache_write"] = over.cache_read, over.cache_write
+    for f in ("intelligence", "coding", "agentic", "agent"):
         v = getattr(over, f)
         if v is not None:
             out[f] = v
@@ -412,7 +567,11 @@ def merge(base: Entry, over: Entry) -> Entry:
         out["votes"] = max(base.votes, over.votes)
     out["verified"] = base.verified or over.verified
     out["sources"] = tuple(dict.fromkeys(base.sources + over.sources))
-    newest = max([x for x in (base.fetched_at, over.fetched_at) if x], default=None)
+    # The stamp is the age of the price. A source that brought only a rating must
+    # not make an old price look new.
+    stamps = (over.fetched_at,) if over.priced else (
+        (base.fetched_at,) if base.priced else (base.fetched_at, over.fetched_at))
+    newest = max([x for x in stamps if x], default=None)
     if newest:
         out["fetched_at"] = newest
     return replace(base, **out)
@@ -424,6 +583,7 @@ class Catalog:
     def __init__(self, entries: Iterable[Entry] = (), *,
                  provenance: dict[str, Any] | None = None):
         self._by_key: dict[str, Entry] = {}
+        self._by_alias: dict[str, str] = {}
         for e in entries:
             self.add(e)
         self.provenance: dict[str, Any] = provenance or {}
@@ -432,6 +592,8 @@ class Catalog:
     def add(self, e: Entry) -> None:
         prev = self._by_key.get(e.key)
         self._by_key[e.key] = merge(prev, e) if prev else e
+        for a in e.aliases:
+            self._by_alias[a] = e.key
 
     def __len__(self) -> int:
         return len(self._by_key)
@@ -443,7 +605,18 @@ class Catalog:
         return normalize_key(key) in self._by_key
 
     def get(self, key: str) -> Entry | None:
-        return self._by_key.get(normalize_key(key))
+        # Here and not only in the registry: `models show`, `pick` and the ladder
+        # ask the catalog directly, and each quoted the hosted price.
+        if self_hosted(key):
+            return self._by_key.get(local_key(key))
+        raw = key.strip().lower()
+        # A row somebody wrote for one seller's id: `groq/my-model`.
+        if (own := self._by_key.get(raw)) is not None and own.id.lower() == raw:
+            return own
+        return (self._by_key.get(self._by_alias.get(plain_name(key), ""))
+                or self._by_key.get(normalize_key(key))
+                or self._by_key.get(local_key(key))
+                or self._by_key.get(normalize_key(served_name(key))))
 
     def overlay(self, other: Catalog) -> Catalog:
         c = Catalog(self)
@@ -528,7 +701,7 @@ class Catalog:
                 f"catalog schema {d.get('schema')!r} != {SCHEMA}; "
                 "run `adder models refresh` to rebuild it")
         return Catalog((Entry.from_json(m) for m in d.get("models", [])),
-                       provenance=d.get("provenance", {}))
+                       provenance=p if isinstance(p := d.get("provenance"), dict) else {})
 
     def save(self, path: Path) -> Path:
         """Write the catalog atomically, under a name no other writer shares.
@@ -555,6 +728,7 @@ class Catalog:
 # Layered loading
 # --------------------------------------------------------------------------
 
+OVERRIDE = "your .adder/catalog.json"
 BUNDLED = Path(__file__).with_name("data") / "catalog.json"
 
 
@@ -602,7 +776,7 @@ def _load_file(p: Path) -> Catalog | None:
         if not p.is_file():
             return None
         return Catalog.from_json(json.loads(p.read_text(encoding="utf-8")))
-    except (OSError, ValueError, json.JSONDecodeError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         # A corrupt cache must degrade to the bundled snapshot, never crash a
         # cost report. The refresh command reports the failure loudly instead.
         return None
@@ -639,6 +813,10 @@ def first_party(on: date | None = None) -> Catalog:
             inp=r.inp, out=r.out,
             cache_read=round(r.inp * (m.cache_read_mult or CACHE_READ_MULT), 6),
             cache_write=round(r.inp * CACHE_WRITE_MULT["5m"], 6),
+            tiers=(Tier(m.long_over, m.long.inp, m.long.out,
+                        round(m.long.inp * (m.cache_read_mult or CACHE_READ_MULT), 6),
+                        round(m.long.inp * CACHE_WRITE_MULT["5m"], 6)),)
+            if m.long else (),
             context=m.context, max_output=m.max_output,
             modalities=("text", "image"),
             params=("tools", "reasoning") if m.efforts else ("tools",),
@@ -647,9 +825,70 @@ def first_party(on: date | None = None) -> Catalog:
     return Catalog(out, provenance={"first-party": {"fetched_at": stamp}})
 
 
+def snapshot() -> Catalog:
+    """What the public sources said: the bundled copy and the user's, newer on top."""
+    layers = [c for p in (BUNDLED, user_cache()) if (c := _load_file(p)) is not None]
+    # A file with no date was put there by hand, and still wins.
+    layers.sort(key=lambda c: str(c.provenance.get("refreshed_at") or "~"))
+    cat = Catalog()
+    for c in layers:
+        cat = cat.overlay(c)
+    return cat
+
+
+# The rest is a date or a price of its own; the release is new either way.
+_RELEASE = re.compile(r"claude-([a-z]+)-(\d+(?:-\d{1,2})?)(?![\d.])")
+
+
+def claude_drift() -> list[str]:
+    """Where the hand-kept Claude table and the last refresh disagree.
+
+    `prices.py` beats anything scraped, which is right until Anthropic ships or
+    reprices something. Then it is wrong with `verified` on it, and nothing said
+    so. A row is compared on the day it was fetched: an introductory rate that
+    ended since is not a disagreement.
+    """
+    from adder.pricing import prices
+
+    newest: dict[str, tuple[int, ...]] = {}
+    for mid in prices.MODELS:
+        if m := _RELEASE.match(mid):
+            newest[m[1]] = max(newest.get(m[1], ()), tuple(map(int, m[2].split("-"))))
+    out = []
+    for e in load(include_first_party=False):
+        name = served_name(e.id).replace(".", "-")
+        if not name.startswith("claude-") or not e.priced or (
+                e.id.startswith("~") or ":" in e.id or OVERRIDE in e.sources):
+            continue
+        theirs = f"${e.inp:g}/${e.out:g}"
+        try:
+            model = prices.resolve(name)
+        except prices.UnknownModelError:
+            m = _RELEASE.match(name)
+            if m and tuple(map(int, m[2].split("-"))) > newest.get(m[1], ()):
+                out.append(f"{name} ({theirs}) is newer than this version of adder")
+            continue
+        try:
+            day = parse_iso(e.fetched_at or "").date()
+        except (ValueError, TypeError):
+            day = None
+        r = model.rate(day)
+        read = r.inp * (model.cache_read_mult or prices.CACHE_READ_MULT)
+        if any(abs(a - b) > 0.01 * b for a, b in (
+                (e.inp, r.inp), (e.out, r.out),
+                (read if e.cache_read is None else e.cache_read, read))):
+            cached = "" if e.cache_read is None else f", ${e.cache_read:g} cached"
+            out.append(f"{model.id} is ${r.inp:g}/${r.out:g}, ${read:g} cached here and "
+                       f"{theirs}{cached} in the last refresh")
+    return out
+
+
 def load(*, cwd: Path | None = None, include_first_party: bool = True,
          on: date | None = None) -> Catalog:
-    """Bundled snapshot, then user cache, then project override, then Claude.
+    """Bundled snapshot and user cache, older first, then project override, then Claude.
+
+    The cache used to win whatever its age, so a refresh from January went on
+    overriding the newer prices that every later release of adder shipped.
 
     Never touches the network. Refresh is an explicit command.
 
@@ -663,11 +902,12 @@ def load(*, cwd: Path | None = None, include_first_party: bool = True,
         cat = _load_file(Path(pinned).expanduser()) or Catalog()
         return cat.overlay(first_party(on)) if include_first_party else cat
 
-    cat = Catalog()
-    for p in (BUNDLED, user_cache(), project_override(cwd)):
-        got = _load_file(p)
-        if got is not None:
-            cat = cat.overlay(got)
+    cat = snapshot()
+    mine = project_override(cwd)
+    if (got := _load_file(mine)) is not None:
+        # Marked, so that a price the user set beats a provider's list.
+        cat = cat.overlay(Catalog((replace(e, sources=(*e.sources, OVERRIDE)) if e.priced
+                                   else e for e in got), provenance=got.provenance))
     if include_first_party:
         cat = cat.overlay(first_party(on))
     return cat

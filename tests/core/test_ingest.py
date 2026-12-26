@@ -626,3 +626,281 @@ class TestHeadRecordsIsBounded:
             "\n".join(json.dumps(r) for r in rows))
         tally, silent = ingest.classify_files([tmp_path / "a.jsonl"])
         assert tally == {ingest.OPENAI_CHAT: 1} and silent == []
+
+
+class TestToolingLogs:
+    """LiteLLM, Langfuse and Helicone each count tokens their own way."""
+
+    def test_litellm_counts_the_cache_inside_the_prompt_even_for_claude(self):
+        row = {"request_id": "r1", "call_type": "acompletion", "model": "claude-opus-5",
+               "custom_llm_provider": "anthropic", "prompt_tokens": 50_000,
+               "completion_tokens": 400, "startTime": "2026-12-01T00:00:00Z",
+               "session_id": "s1", "cache_hit": "False",
+               # The proxy's table stores this column as a string.
+               "metadata": json.dumps({"usage_object": {
+                   "cache_read_input_tokens": 45_000,
+                   "cache_creation_input_tokens": 4_000}})}
+        assert ingest.sniff(row) == ingest.LITELLM
+        u = ingest.usage_from(row)
+        assert (u.uncached_in, u.cache_read, u.cache_write, u.out) == (1_000, 45_000, 4_000, 400)
+        assert u.session == "s1"
+
+    def test_litellm_reads_openai_style_cache_detail_and_epoch_times(self):
+        u = ingest.usage_from({
+            "id": "r", "call_type": "completion", "model": "gpt-5", "prompt_tokens": 10_000,
+            "completion_tokens": 10, "startTime": 1767225600.0,
+            "metadata": {"usage_object": {"prompt_tokens_details": {"cached_tokens": 9_000}}}})
+        assert (u.uncached_in, u.cache_read) == (1_000, 9_000)
+        assert u.ts.startswith("2026-01-01")
+
+    def test_an_answer_from_litellms_own_cache_cost_nothing(self):
+        assert ingest.usage_from({"call_type": "completion", "model": "gpt-5",
+                                  "prompt_tokens": 10, "completion_tokens": 5,
+                                  "cache_hit": "True"}) is None
+
+    @pytest.mark.parametrize("extra,model", [
+        ({"custom_llm_provider": "groq"}, "groq/openai/gpt-oss-120b"),
+        ({"custom_llm_provider": "hosted_vllm"}, "hosted_vllm/openai/gpt-oss-120b"),
+        ({"custom_llm_provider": "openai", "api_base": "http://localhost:8000/v1"},
+         "local/openai/gpt-oss-120b"),
+    ])
+    def test_litellm_names_who_served_it(self, extra, model):
+        u = ingest.usage_from({"call_type": "completion", "model": "openai/gpt-oss-120b",
+                               "prompt_tokens": 10, "completion_tokens": 5, **extra})
+        assert u.model == model
+
+    @pytest.mark.parametrize("names", [
+        ("usageDetails", "model", "sessionId", "startTime"),
+        ("usage_details", "provided_model_name", "session_id", "start_time"),
+    ])
+    def test_langfuse_buckets_do_not_overlap(self, names):
+        usage, model, session, began = names
+        row = {"id": "o1", "type": "GENERATION", model: "gpt-5", session: "s",
+               began: "2026-12-01T00:00:00Z",
+               usage: {"input": 86, "input_cached_tokens": 17_817, "output": 100,
+                       "output_reasoning_tokens": 88, "total": 18_091}}
+        assert ingest.sniff(row) == ingest.LANGFUSE
+        u = ingest.usage_from(row)
+        assert (u.uncached_in, u.cache_read, u.out, u.thinking) == (86, 17_817, 188, 88)
+        assert u.session == "s" and u.ts
+
+    def test_langfuse_keeps_the_hour_long_writes_apart(self):
+        u = ingest.usage_from({"model": "claude-opus-5", "usageDetails": {
+            "input": 1, "output": 2, "input_cache_creation_5m": 30, "input_cache_creation_1h": 40}})
+        assert (u.cache_write, u.cache_write_1h) == (70, 40)
+
+    @pytest.mark.parametrize("prompt,out,expect", [
+        (86, 100, (86, 17_817, 188)),
+        # All of it cached, all of it reasoning: Helicone falls back to the totals.
+        (17_817, 88, (0, 17_817, 88)),
+    ])
+    def test_helicone_takes_cache_and_reasoning_out(self, prompt, out, expect):
+        row = {"request_id": "h1", "request_created_at": "2026-12-01T00:00:00Z",
+               "provider": "OPENAI", "response_model": None, "model": "gpt-5",
+               "prompt_tokens": prompt, "prompt_cache_read_tokens": 17_817,
+               "prompt_cache_write_tokens": 0, "completion_tokens": out, "reasoning_tokens": 88,
+               "request_properties": {"Helicone-Session-Id": "s9"}}
+        assert ingest.sniff(row) == ingest.HELICONE
+        u = ingest.usage_from(row)
+        assert (u.uncached_in, u.cache_read, u.out) == expect
+        assert u.session == "s9"
+
+    def test_langfuse_with_openais_own_names_holds_totals(self):
+        u = ingest.usage_from({"model": "gpt-5", "usageDetails": {
+            "prompt_tokens": 1_000, "prompt_tokens_details.cached_tokens": 900,
+            "completion_tokens": 50, "completion_tokens_details.reasoning_tokens": 40}})
+        assert (u.uncached_in, u.cache_read, u.out, u.thinking) == (100, 900, 50, 40)
+
+    def test_a_record_with_its_own_usage_is_not_unwrapped(self, tmp_path):
+        p = tmp_path / "log.jsonl"
+        p.write_text(json.dumps({"model": "gpt-5", "input_tokens": 100, "output_tokens": 5,
+                                 "data": [1]}))
+        assert len(list(ingest.iter_turns(p))) == 1
+
+    def test_hostile_values_do_not_raise(self):
+        row = {"call_type": "completion", "model": "gpt-5", "prompt_tokens": 10,
+               "completion_tokens": 5}
+        assert ingest.usage_from({**row, "metadata": "[" * 200_000}).uncached_in == 10
+        assert ingest.usage_from({**row, "prompt_tokens": 10**400}).uncached_in == 0
+
+    def test_a_provider_without_a_cached_rate_keeps_its_makers_convention(self):
+        # gpt-5.4-pro publishes no cached rate; OpenAI's total still holds the cache.
+        u = ingest.usage_from({"attributes": {
+            "gen_ai.response.model": "azure/gpt-5.4-pro", "gen_ai.usage.input_tokens": 1_000,
+            "gen_ai.usage.cache_read_input_tokens": 900, "gen_ai.usage.output_tokens": 1}})
+        assert (u.uncached_in, u.cache_read) == (100, 900)
+
+    def test_an_api_response_saved_whole_yields_its_rows(self, tmp_path):
+        p = tmp_path / "export.json"
+        p.write_text(json.dumps({"meta": {}, "data": [
+            {"id": str(i), "model": "gpt-5", "usageDetails": {"input": 5, "output": 5}}
+            for i in range(3)]}))
+        assert len(list(ingest.iter_turns(p))) == 3
+
+
+def test_litellm_keeps_the_hour_long_writes_apart():
+    row = {"prompt_tokens": 100_000, "completion_tokens": 0, "model": "claude-opus-5-6",
+           "custom_llm_provider": "anthropic", "startTime": 1_766_000_000,
+           "metadata": {"usage_object": {"prompt_tokens_details": {
+               "cache_creation_tokens": 100_000, "cache_creation_token_details": {
+                   "ephemeral_5m_input_tokens": 60_000,
+                   "ephemeral_1h_input_tokens": 40_000}}}}}
+    u = ingest._from_litellm(row)
+    assert (u.cache_write, u.cache_write_1h) == (100_000, 40_000)
+
+
+@pytest.mark.parametrize("blank", [None, {}])
+def test_an_empty_split_beside_litellms_own_does_not_hide_it(blank):
+    u = ingest._from_litellm({
+        "prompt_tokens": 1_000, "completion_tokens": 1, "model": "claude-opus-5-6",
+        "metadata": {"usage_object": {"cache_creation": blank, "prompt_tokens_details": {
+            "cache_creation_tokens": 1_000,
+            "cache_creation_token_details": {"ephemeral_1h_input_tokens": 400}}}}})
+    assert (u.cache_write, u.cache_write_1h) == (1_000, 400)
+
+
+def test_a_line_separator_inside_a_string_is_not_a_line_end(tmp_path):
+    """`splitlines` cuts at U+2028, which JSON allows unescaped, and lost the record."""
+    path = tmp_path / "log.jsonl"
+    rows = [{"text": "a\u2028b"}, {"text": "c"}]
+    path.write_text("\r\n".join(json.dumps(r, ensure_ascii=False) for r in rows),
+                    encoding="utf-8")
+    assert list(ingest.iter_records(path)) == rows
+
+
+# --- Trace spans ---------------------------------------------------------------
+# The reader knew one spelling of the cached count, and the convention had moved to
+# another. On a current trace it saw no cache, so a cached prefix was priced as fresh
+# input. And an agent's span repeats the counts of the calls under it.
+
+GENAI = {"gen_ai.operation.name": "chat", "gen_ai.response.model": "gpt-5",
+         "gen_ai.usage.input_tokens": 1_000, "gen_ai.usage.output_tokens": 50,
+         "gen_ai.usage.cache_read.input_tokens": 700,
+         "gen_ai.usage.cache_creation.input_tokens": 100,
+         "gen_ai.usage.reasoning.output_tokens": 20}
+PHOENIX = {"openinference.span.kind": "LLM", "llm.model_name": "gpt-5",
+           "llm.token_count.prompt": 1_000, "llm.token_count.completion": 50,
+           "llm.token_count.prompt_details.cache_read": 700,
+           "llm.token_count.prompt_details.cache_write": 100,
+           "llm.token_count.completion_details.reasoning": 20}
+WANT = (200, 700, 100, 50, 20)
+
+
+def _split(t):
+    return t.uncached_in, t.cache_read, t.cache_write, t.out, t.thinking
+
+
+def _span(attributes, n=1, **over):
+    return {"name": "x", "context": {"span_id": f"s{n}"}, "attributes": attributes, **over}
+
+
+def _otlp(*spans):
+    """The JSON an OpenTelemetry collector writes: typed values, integers as strings."""
+    def value(v):
+        return {"intValue": str(v)} if isinstance(v, int) else {"stringValue": v}
+    return {"resourceSpans": [{"scopeSpans": [{"spans": [
+        {"spanId": f"s{i}", "startTimeUnixNano": "1798307901000000000",
+         "attributes": [{"key": k, "value": value(v)} for k, v in a.items()]}
+        for i, a in enumerate(spans)]}]}]}
+
+
+def _nested(flat):
+    out: dict = {}
+    for k, v in flat.items():
+        *path, last = k.split(".")
+        at = out
+        for p in path:
+            at = at.setdefault(p, {})
+        at[last] = v
+    return out
+
+
+@pytest.mark.parametrize("attributes", [GENAI, PHOENIX], ids=["otel", "openinference"])
+@pytest.mark.parametrize("model", ["gpt-5", "claude-opus-5"])
+def test_the_cache_comes_out_of_the_input_whoever_the_provider_is(attributes, model):
+    a = {k: model if v == "gpt-5" else v for k, v in attributes.items()}
+    assert _split(ingest.turn_from(_span(a), session="s")) == WANT
+
+
+def test_the_newer_name_for_a_cache_write():
+    a = {k.replace("cache_creation.", "cache_write."): v for k, v in GENAI.items()}
+    assert _split(ingest.turn_from(_span(a), session="s")) == WANT
+
+
+def test_an_input_smaller_than_its_cache_was_written_without_it():
+    a = {**GENAI, "gen_ai.usage.input_tokens": 200}
+    assert _split(ingest.turn_from(_span(a), session="s")) == WANT
+
+
+def test_phoenix_exports_nested_and_as_columns():
+    columns = {f"attributes.{k}": v for k, v in PHOENIX.items()}
+    for d in (_span(_nested(PHOENIX)), columns):
+        assert ingest.sniff(d) == ingest.OPENINFERENCE
+        assert _split(ingest.turn_from(d, session="s")) == WANT
+
+
+def test_a_collector_file_holds_many_calls_to_a_line(tmp_path):
+    p = tmp_path / "spans.json"
+    p.write_text(json.dumps(_otlp(GENAI, PHOENIX)) + "\n")
+    turns = list(ingest.iter_turns(p))
+    assert [_split(t) for t in turns] == [WANT, WANT]
+    assert turns[0].ts.startswith("2026-12-26")
+    assert ingest.classify_files([p]) == ({"otel": 1}, [])
+
+
+@pytest.mark.parametrize("total", [
+    {**GENAI, "gen_ai.operation.name": "invoke_agent"},
+    {**PHOENIX, "openinference.span.kind": "AGENT"},
+    {**GENAI, "gen_ai.operation.name": "invoke_runner"},
+    {"ai.operationId": "ai.workflowAgent.stream", "ai.model.id": "gpt-5",
+     "ai.usage.inputTokens": 1_000, "ai.usage.outputTokens": 50},
+    {"ai.operationId": "ai.generateText", "ai.model.id": "gpt-5", "ai.usage.inputTokens": 1_000,
+     "ai.usage.outputTokens": 50},
+])
+def test_a_span_that_sums_its_calls_is_not_another_call(tmp_path, total):
+    p = tmp_path / "t.jsonl"
+    p.write_text("".join(json.dumps(_span(a, i)) + "\n" for i, a in enumerate((GENAI, total))))
+    assert len(list(ingest.iter_turns(p))) == 1
+    # Alone, it is the only trace of calls that are not in the file. Say so.
+    p.write_text(json.dumps(_span(total)) + "\n")
+    unknown: dict[str, int] = {}
+    assert list(ingest.iter_turns(p, unknown=unknown)) == []
+    assert unknown == {ingest.SUMS_ONLY: 1}
+
+
+def test_a_total_is_named_when_its_own_trace_has_no_call(tmp_path):
+    agent = {**GENAI, "gen_ai.operation.name": "invoke_agent"}
+    p = tmp_path / "t.jsonl"
+    p.write_text("".join(json.dumps(_span(a, i, traceId=t)) + "\n" for i, (a, t) in enumerate(
+        [(agent, "one"), (GENAI, "two"), (agent, "two")])))
+    unknown: dict[str, int] = {}
+    assert len(list(ingest.iter_turns(p, unknown=unknown))) == 1
+    assert unknown == {ingest.SUMS_ONLY: 1}
+
+
+def test_a_span_with_no_counts_is_not_a_total(tmp_path):
+    p = tmp_path / "t.jsonl"
+    p.write_text(json.dumps(_span({"gen_ai.operation.name": "execute_tool"})) + "\n")
+    unknown: dict[str, int] = {}
+    assert list(ingest.iter_turns(p, unknown=unknown)) == [] and not unknown
+
+
+@pytest.mark.parametrize("at", ["\u00b2", "9" * 5_000, "9" * 400, 10**400])
+def test_a_time_no_clock_could_show_is_no_time(at):
+    assert ingest.turn_from(_span(GENAI, startTimeUnixNano=at), session="s").ts is None
+
+
+def test_the_ai_sdks_older_call_span():
+    a = {"ai.operationId": "ai.generateText.doGenerate", "ai.response.model": "gpt-5",
+         "ai.usage.inputTokens": 1_000, "ai.usage.outputTokens": 50,
+         "ai.usage.inputTokenDetails.noCacheTokens": 200,
+         "ai.usage.inputTokenDetails.cacheReadTokens": 700,
+         "ai.usage.inputTokenDetails.cacheWriteTokens": 100, "ai.usage.reasoningTokens": 20}
+    assert _split(ingest.turn_from(_span(a), session="s")) == WANT
+
+
+def test_a_span_is_priced_as_the_host_it_names():
+    a = {**GENAI, "gen_ai.provider.name": "ollama"}
+    assert ingest.turn_from(_span(a), session="s").model == "ollama/gpt-5"
+    a = {**GENAI, "gen_ai.provider.name": "aws.bedrock", "gen_ai.response.model": "claude-opus-5"}
+    assert "opus-5" in ingest.turn_from(_span(a), session="s").model

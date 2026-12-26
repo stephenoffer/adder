@@ -133,6 +133,15 @@ class TestCadence:
         assert 0 < at_k < never
         assert k < 536
 
+    def test_the_handoff_is_carried_on_every_turn(self):
+        """It was charged for being written, and then for nothing."""
+        op = measure(_workload())
+        k, at_k, _ = cadence(op, model=OPUS, growth=1_000, read_mult=0.1, handoff_tokens=150_000)
+        per_tok = 0.1 * 5 / 1e6
+        assert at_k == pytest.approx(
+            per_tok * (op.floor_tokens + 150_000 + 1_000 * (k + 1) / 2)
+            + op.cost(OPUS, handoff_tokens=150_000) / k)
+
     def test_the_comparison_horizon_is_the_one_it_is_given(self):
         """Quoting against a horizon nobody reaches would flatter the result."""
         op = measure(_workload())
@@ -141,6 +150,14 @@ class TestCadence:
         _, _, long_ = cadence(op, model=OPUS, growth=960, read_mult=0.115,
                               observed_turns=1_000)
         assert long_ > short
+
+    def test_a_long_session_is_compacted_not_grown_past_the_window(self):
+        """It was priced on a straight line to 1.4M tokens, as 10.9x the cost of restarting."""
+        op = measure(_workload())
+        k, _, line = cadence(op, model=OPUS, growth=1_000, read_mult=0.1, observed_turns=1_000)
+        k2, _, real = cadence(op, model=OPUS, growth=1_000, read_mult=0.1, observed_turns=1_000,
+                              limit=300_000, survival=0.2)
+        assert k == k2 and real < 0.4 * line
 
 
 class TestEvidence:
@@ -351,3 +368,17 @@ class TestWhatAnOpeningHolds:
         self._write(tmp_path, "s0", 8_000, 4_000, 30_000)
         text = "\n".join(render_composition(composition(tmp_path)))
         assert "everything else" in text and "estimated" in text and "measured" in text
+
+    @pytest.mark.parametrize("bad", [
+        {"type": "assistant", "message": "x"},
+        {"type": "assistant", "message": {"usage": {"input_tokens": "many"}}},
+        {"type": "attachment", "attachment": {"type": "instructions", "files": 7}}])
+    def test_a_malformed_record_does_not_end_the_report(self, tmp_path, bad):
+        from adder.measure.window.prefix import composition
+
+        self._write(tmp_path, "good", 8_000, 4_000, 30_000)
+        import json
+
+        (tmp_path / "p").mkdir(exist_ok=True)
+        (tmp_path / "p" / "bad.jsonl").write_text(json.dumps(bad) + "\n")
+        assert composition(tmp_path).sessions == 1

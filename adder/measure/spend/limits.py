@@ -80,11 +80,12 @@ class Block:
 
     start: datetime
     turns: list[Turn] = field(default_factory=list)
+    hours: float = WINDOW_HOURS
 
     @property
     def end(self) -> datetime:
         """When the window closes, not when work in it stopped."""
-        return self.start + timedelta(hours=WINDOW_HOURS)
+        return self.start + timedelta(hours=self.hours)
 
     @property
     def last(self) -> datetime:
@@ -212,18 +213,19 @@ def blocks(sessions: dict, *, hours: float = WINDOW_HOURS) -> list[Block]:
     span = timedelta(hours=hours)
     for t in ts:
         when = t.when
-        if out:
-            cur = out[-1]
-            # Two ways a block ends: the window elapsed, or nothing happened
-            # for long enough that the next turn opens a fresh one.
-            if when < cur.start + span and (when - cur.last) < span:
-                cur.turns.append(t)
-                continue
+        # A gap as long as the window ends one too, and needs no test of its own:
+        # the block opened before the last turn in it. Asking `Block.last` anyway
+        # read the whole block again for every turn, and a history of 541,000 turns
+        # had not finished after thirteen minutes.
+        if out and when < out[-1].start + span:
+            out[-1].turns.append(t)
+            continue
         # The block opens on the hour, which is the convention the community
         # tooling settled on. It is a guess about somebody else's boundary and
-        # it is the only place that guess is made.
-        out.append(Block(start=when.replace(minute=0, second=0, microsecond=0),
-                         turns=[t]))
+        # it is the only place that guess is made. A window shorter than that would
+        # close before the turn that opened it.
+        opened = when.replace(minute=0, second=0, microsecond=0) if hours >= 1 else when
+        out.append(Block(start=opened, turns=[t], hours=hours))
     return out
 
 
@@ -289,12 +291,13 @@ class Report:
             return None
         span = timedelta(days=days)
         best, at = 0, self.blocks[0].start
+        sizes = [b.tokens for b in self.blocks]
         for i, anchor in enumerate(self.blocks):
             total = 0
-            for b in self.blocks[i:]:
+            for b, size in zip(self.blocks[i:], sizes[i:], strict=True):
                 if b.start - anchor.start >= span:
                     break
-                total += b.tokens
+                total += size
             if total > best:
                 best, at = total, anchor.start
         return best, at

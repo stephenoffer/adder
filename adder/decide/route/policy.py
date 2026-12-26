@@ -350,14 +350,14 @@ def routing_overhead(context_tokens: int, session_model: str, on: date | None = 
     actually paid instead -- 15% more, on the transcripts this was written
     against, and the bar moves with it.
     """
-    r = Rates.for_model(session_model, on=on)
+    r = Rates.for_model(session_model, on=on, prompt=context_tokens)
     # Without a measured carry model, the best case is that the routing turn
     # re-reads the context at whatever this provider charges for a cache read.
     # On a provider with no cache that is the full input rate, which raises the
     # bar tenfold -- correctly, because on that provider a routing turn really
     # does cost ten times more, and advice that cannot clear it should not be
     # emitted.
-    per_token = r.cache_read if carry is None else r.inp * carry.read_mult
+    per_token = r.cache_read if carry is None else r.inp * carry.mult_for(session_model, on)
     return (
         context_tokens * per_token
         + ROUTING_TURN_OUTPUT_TOKENS * r.out
@@ -1293,12 +1293,10 @@ def substitutes(
     tier = plan.tier
     difficulty = TIER_DIFFICULTY[tier]
     tolerance = SUBSTITUTE_TOLERANCE[tier]
-    floor = baseline_entry.rating()
-    if floor is None:
+    if baseline_entry.rating() is None:
         # No rating for the model being replaced means no bar to clear. Offering
         # a substitute here would be comparing a price against nothing.
         return []
-    floor -= tolerance
 
     need = Need(
         context_tokens=context_tokens or est_read_tokens,
@@ -1347,7 +1345,7 @@ def substitutes(
                       + "; prices and ratings may have moved (`adder models refresh`)")
 
     out: list[Substitute] = []
-    for pick in rank(need, cat=cat, quality_floor=floor, limit=limit * 6):
+    for pick in rank(need, cat=cat, tolerance=tolerance, limit=limit * 6):
         e = pick.entry
         if e.key == baseline_entry.key:
             continue
@@ -1557,7 +1555,13 @@ def main(argv: list[str] | None = None) -> int:
         # Never measured, session or not: it is the tier's typical size.
         assumed.append(f"the tier's typical read of ~{_TYPICAL_READ[p.tier]:,} tokens")
     if assumed:
-        lead = ("no session was found for this directory, so this assumed "
+        from adder.measure.session.live import newest_file, unpriced
+
+        # An unpriced session is found; there is just nothing to price it with.
+        path = newest_file() if looked and not found else None
+        named = unpriced(path) if path else ""
+        lead = (f"this session runs on {named}, which has no price here, so this assumed "
+                if named else "no session was found for this directory, so this assumed "
                 if looked and not found else "this assumed ")
         p.warnings.append(lead + ", ".join(assumed)
                           + "; pass --context, --remaining or --read-tokens to "

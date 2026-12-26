@@ -104,6 +104,9 @@ COMMANDS: tuple[Command, ...] = (
     Command("harvest", "adder.decide.route.harvest", "Decide",
             "[root] [--handoff TOK] [--discount R] [--json]",
             "could this work survive interruption, and what would that buy?"),
+    Command("hosts", "adder.decide.route.hosts", "Decide",
+            "<model> [--context TOK] [--remaining N] [--json]",
+            "which host runs an open model cheapest for the rest of this session"),
     Command("place", "adder.decide.route.place", "Decide",
             "[--model M] [--context TOK] [--turns N] [--json]",
             "stay warm, or move this session somewhere cheaper?"),
@@ -119,7 +122,7 @@ COMMANDS: tuple[Command, ...] = (
     Command("frontier", "adder.decide.route.frontier", "Decide",
             '["<task>"] [--board B] [--context TOK] [--json]',
             "the cost-quality frontier, with domination decided by intervals"),
-    Command("models", "adder.decide.route.models", "Decide", "[list|show|ladder|refresh]",
+    Command("models", "adder.decide.route.models", "Decide", "[list|show|ladder|local|refresh]",
             "the cross-provider catalog: what exists, at what price and rating"),
     # Evaluate — check that a lever is real before trusting it.
     Command("savings", "adder.evaluate.claims.savings", "Evaluate", "[root] [--max-turns N]",

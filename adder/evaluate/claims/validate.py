@@ -17,13 +17,15 @@ because a check like this caught them:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from adder.core.filters import load_named
 from adder.core.filters import root_of as _root_of
-from adder.core.trace import DEFAULT_ROOT, load_sessions
+from adder.core.trace import DEFAULT_ROOT
 from adder.measure.session.horizon import DEFAULT_REMAINING, MIN_SAMPLES, Horizon
 from adder.measure.spend.debt import decompose_read_cost
+from adder.pricing.prices import CURRENT
 
 M = 1_000_000.0
 
@@ -211,7 +213,7 @@ def session_model_choice_is_not_marginal(sessions, min_share: float = 0.20) -> C
     from adder.evaluate.replay.plan import Regime, replay
 
     base = replay(sessions, Regime())
-    cheap = replay(sessions, Regime(session_model="claude-sonnet-5", session_rework=0.0))
+    cheap = replay(sessions, Regime(session_model=CURRENT["sonnet"], session_rework=0.0))
     if not base.total:
         return untestable("starting cheap beats switching cheap", "no data",
                           f">={min_share:.0%} of spend")
@@ -501,13 +503,15 @@ def the_target_reduction_is_reachable(sessions, target: float = 10.0) -> Claim:
     that a 10x is not available, not that the tool should look harder. That is
     the same caveat `sessions_are_long` carries.
     """
-    from adder.evaluate.replay.plan import Regime, frontier, replay
+    from adder.evaluate.replay.plan import Regime, as_today, frontier, prepare, replay
 
-    base = replay(sessions, Regime())
+    # Against today's Claude Code, as `plan` and `bench` measure it.
+    now = as_today(prepare(sessions), sessions)
+    base = replay(now, Regime())
     if not base.total:
         return untestable(f"a regime exists that reaches {target:.0f}x",
                           "no data", f">={target:.0f}x")
-    edge = replay(sessions, frontier())
+    edge = replay(now, frontier())
     got = base.total / edge.total if edge.total else float("inf")
     return Claim(f"a regime exists that reaches {target:.0f}x", got >= target,
                  f"{got:.1f}x", f">={target:.0f}x",
@@ -595,7 +599,8 @@ def restarting_beats_running_long(sessions) -> Claim:
         return untestable("restarting beats running long", "no data", "k* < as-run")
     c = Carry.measure(sessions)
     k, at_k, never = cadence(op, model="claude-opus-5", growth=max(1.0, c.growth),
-                             read_mult=c.read_mult, observed_turns=observed)
+                             read_mult=c.mult_for("claude-opus-5"), limit=c.context_limit,
+                             survival=c.survival, observed_turns=observed)
     ratio = never / at_k if at_k else 0.0
     return Claim("restarting beats running long", k < observed and ratio > 1.0,
                  f"{k:,} vs {observed:,}", "k* < as-run",
@@ -645,9 +650,9 @@ def installing_adder_pays_by_itself(sessions, min_mult: float = 1.05) -> Claim:
     b = _bench(sessions)
     if not b.baseline:
         return untestable("installing it pays before you obey it", "no data",
-                          f">={min_mult:.1f}x")
+                          f">={min_mult:.2f}x")
     return Claim("installing it pays before you obey it", b.installed >= min_mult,
-                 f"{b.installed:.1f}x", f">={min_mult:.1f}x",
+                 f"{b.installed:.2f}x", f">={min_mult:.2f}x",
                  "guard at its shipped defaults plus the agent tiers; no behaviour change")
 
 
@@ -661,6 +666,11 @@ def the_benchmark_headline_holds(sessions, min_mult: float = 2.0) -> Claim:
     carries the worst corner of the sweep, because the two are far apart and
     printing only the first is how a benchmark becomes marketing.
 
+    Measured since December 2026 against the same turns on today's Claude Code,
+    which compacts near 400K. The README quotes well under 2x now, so this fails
+    there, and the bar stays: 2x is what would make following the advice clearly
+    worth the trouble.
+
     Workload-dependent, and expected to fail on some workloads for the same
     reason `sessions_are_long` is: a workload whose sessions stay short has
     little carry to remove, and 5x is not available there at any threshold.
@@ -670,8 +680,8 @@ def the_benchmark_headline_holds(sessions, min_mult: float = 2.0) -> Claim:
         return untestable(f"the advice reaches {min_mult:.0f}x", "no data",
                           f">={min_mult:.0f}x")
     return Claim(f"the advice reaches {min_mult:.0f}x", b.followed >= min_mult,
-                 f"{b.followed:.1f}x", f">={min_mult:.0f}x",
-                 f"nominal; worst corner of the modelled inputs is {b.worst_corner:.1f}x")
+                 f"{b.followed:.2f}x", f">={min_mult:.0f}x",
+                 f"nominal; worst corner of the modelled inputs is {b.worst_corner:.2f}x")
 
 
 def the_guard_never_speaks_at_a_loss(sessions) -> Claim:
@@ -718,6 +728,25 @@ def the_guard_never_speaks_at_a_loss(sessions) -> Claim:
     )
 
 
+_BASH_MEMO: tuple[object, object, list] | None = None
+
+
+def _bash_results(sessions, root) -> list[tuple[int, str, int]]:
+    """`(position among all calls, command, result tokens)` for every Bash call.
+
+    Two claims need it, and it is a parse of every transcript. Keyed as `_guards` is.
+    """
+    global _BASH_MEMO
+    if _BASH_MEMO is None or _BASH_MEMO[0] is not sessions or _BASH_MEMO[1] != root:
+        from adder.core.shapes import iter_results
+
+        _BASH_MEMO = (sessions, root, [
+            (i, (inp or {}).get("command") or "", size)
+            for i, (tool, inp, size) in enumerate(iter_results(root or DEFAULT_ROOT))
+            if tool == "Bash"])
+    return _BASH_MEMO[2]
+
+
 def the_guard_predicts_sizes_it_used_to_assume(sessions, root=None) -> Claim:
     """Claim: learned result sizes beat the constant they replaced, on holdout.
 
@@ -728,16 +757,13 @@ def the_guard_predicts_sizes_it_used_to_assume(sessions, root=None) -> Claim:
     shape key were made so specific that every shape became a singleton, which
     is exactly what a regex splitter did to it once.
     """
-    from adder.core.shapes import SizeModel, iter_results, segments, shape
+    from adder.core.shapes import SizeModel, segments, shape
 
     OLD_CONSTANT = 15_000
     train_shapes: dict[str, list[int]] = {}
     train_heads: dict[str, list[int]] = {}
     test: list[tuple[str, int]] = []
-    for i, (tool, inp, size) in enumerate(iter_results(root or DEFAULT_ROOT)):
-        if tool != "Bash":
-            continue
-        cmd = (inp or {}).get("command") or ""
+    for i, cmd, size in _bash_results(sessions, root):
         if i % 2:
             test.append((cmd, size))
             continue
@@ -858,7 +884,7 @@ def a_brief_can_cross_a_restart(sessions, min_tokens: int = 2_000) -> Claim:
             break
     load_horizon()          # keeps the horizon fit warm for the note below
     budget = max_handoff(context=context, remaining=turns, model="claude-opus-5",
-                         read_mult=c.read_mult, opening=op)
+                         read_mult=c.mult_for("claude-opus-5"), opening=op)
     return Claim("a brief can cross a restart", budget >= min_tokens,
                  f"{budget:,} tok", f">={min_tokens:,} tok",
                  f"at the median {context:,}-token context with {turns:,} turns "
@@ -883,20 +909,18 @@ def the_aggregate_beats_the_tail(sessions, root=None) -> Claim:
     """
     from collections import defaultdict
 
-    from adder.core.shapes import iter_results, shape
+    from adder.core.shapes import shape
     from adder.decide.guard import AGGREGATE_TOKENS
 
     per: dict[tuple[str, str], int] = defaultdict(int)
     total = 0
     big_single = 0
-    for tool, inp, size in iter_results(root or DEFAULT_ROOT):
-        if tool != "Bash":
-            continue
+    for _, cmd, size in _bash_results(sessions, root):
         total += size
         # `iter_results` does not carry the session id, so the key is the shape
         # alone; that under-counts nothing and over-counts nothing that matters,
         # because a shape's total is what the rule reads.
-        per[("", shape((inp or {}).get("command") or ""))] += size
+        per[("", shape(cmd))] += size
         if size >= 5_000:
             big_single += size
 
@@ -917,6 +941,37 @@ def the_aggregate_beats_the_tail(sessions, root=None) -> Claim:
     )
 
 
+_GUARD_MEMO: tuple[object, object, tuple] | None = None
+
+
+def _guards(sessions, root):
+    """`(uptake, advisory replay, enforcing replay)`, from one read of the transcripts.
+
+    Two claims replay the guard, at different thresholds, and nearly all of a
+    replay is reading the calls. Keyed as `_bench` is, plus the root.
+    """
+    global _GUARD_MEMO
+    if _GUARD_MEMO is None or _GUARD_MEMO[0] is not sessions or _GUARD_MEMO[1] != root:
+        from adder.decide.auto import ENFORCING_THRESHOLDS
+        from adder.decide.guard import Settings, replay_each, uptake
+
+        base = Settings.resolve()
+        # `replace`: a list of fields written out here dropped every setting
+        # added after it, so the claim was about a guard nobody runs.
+        full = replace(base, min_tokens=int(ENFORCING_THRESHOLDS['guard_min_tokens']),
+                       min_cost=float(ENFORCING_THRESHOLDS['guard_min_cost']),
+                       max_fires=int(ENFORCING_THRESHOLDS['guard_max_fires']),
+                       enforce='full')
+        # Prefer the measured uptake to the assumed one the moment there is
+        # enough of it. The claim gets stronger or weaker on evidence rather
+        # than staying anchored to a default nobody has checked.
+        u = uptake(root)
+        runs = [(base, u.rate if u.measured else base.advice_taken),
+                (full, base.advice_taken)]
+        _GUARD_MEMO = (sessions, root, (u, *replay_each(runs, root)))
+    return _GUARD_MEMO[2]
+
+
 def the_guard_is_worth_more_than_it_costs(sessions, root=None) -> Claim:
     """Claim: the one mechanism that runs unattended pays for itself here.
 
@@ -933,18 +988,11 @@ def the_guard_is_worth_more_than_it_costs(sessions, root=None) -> Claim:
     already discounted by the assumed uptake. If this ever fails, the guard
     should be off by default.
     """
-    from adder.decide.guard import replay as guard_replay
-    from adder.decide.guard import uptake as guard_uptake
-
-    # Prefer the measured uptake to the assumed one the moment there is enough
-    # of it. The claim gets stronger or weaker on evidence rather than staying
-    # anchored to a default nobody has checked.
     # The root this run was given, not the default. Every session-based claim
     # here reads the corpus it was pointed at; the transcript-scanning ones
     # silently read `~/.claude/projects`, so `adder validate <a-corpus>` tested
     # half its claims against one workload and half against another.
-    u = guard_uptake(root)
-    r = guard_replay(root, advice_taken=u.rate if u.measured else None)
+    u, r, _ = _guards(sessions, root)
     if not r.calls:
         return untestable("the guard pays for the advice it gives",
                           measured="n/a", expected="saving > advice cost",
@@ -1003,7 +1051,7 @@ def activating_it_pays_more_than_installing_it(sessions, min_mult: float = 1.08)
     advisory = _bench(sessions)
     if not advisory.baseline:
         return untestable("activating it beats installing it", "no data",
-                          f">={min_mult:.1f}x")
+                          f">={min_mult:.2f}x")
     # No corner sweep: this claim quotes one multiple, and the sweep is eight
     # more full replays than that multiple needs.
     active = bench_run(sessions, enforcing=True, corners=False,
@@ -1011,8 +1059,8 @@ def activating_it_pays_more_than_installing_it(sessions, min_mult: float = 1.08)
                        min_tokens=int(ENFORCING_THRESHOLDS['guard_min_tokens']))
     return Claim("activating it beats installing it",
                  active.installed >= min_mult and active.installed > advisory.installed,
-                 f"{active.installed:.1f}x", f">={min_mult:.1f}x",
-                 f"{advisory.installed:.1f}x advisory; the difference is the guard "
+                 f"{active.installed:.2f}x", f">={min_mult:.2f}x",
+                 f"{advisory.installed:.2f}x advisory; the difference is the guard "
                  "refusing rather than describing, with no change in how you work")
 
 
@@ -1036,18 +1084,7 @@ def enforcement_removes_the_assumption(sessions, root=None,
     those are what activation actually configures, and validating a
     configuration nobody runs is how a claim quietly becomes decorative.
     """
-    from adder.decide.auto import ENFORCING_THRESHOLDS
-    from adder.decide.guard import Settings
-    from adder.decide.guard import replay as guard_replay
-
-    base = Settings.resolve()
-    cfg = type(base)(min_tokens=int(ENFORCING_THRESHOLDS['guard_min_tokens']),
-                     min_cost=float(ENFORCING_THRESHOLDS['guard_min_cost']),
-                     hard_tokens=base.hard_tokens, block=base.block,
-                     advice_taken=base.advice_taken,
-                     max_fires=int(ENFORCING_THRESHOLDS['guard_max_fires']),
-                     state_path=base.state_path, enforce='full')
-    r = guard_replay(root, cfg=cfg)
+    _, _, r = _guards(sessions, root)
     if not r.calls or not r.fires:
         # Two different reasons, and the note used to give the first for both:
         # "no local tool calls" on a history of 1,600 calls none of which fired.
@@ -1115,7 +1152,7 @@ def run(root: Path | str = DEFAULT_ROOT) -> list[Claim]:
     """
     import inspect
 
-    sessions = load_sessions(root)
+    sessions = load_named(root)
     out = []
     for c in CHECKS:
         takes_root = "root" in inspect.signature(c).parameters

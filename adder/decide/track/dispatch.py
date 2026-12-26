@@ -74,7 +74,12 @@ def tier_for_model(model: str) -> str:
     rebinds a rung gets the tier it configured instead of the one that was true
     when this was written.
 
-    Exact id first, then the nearest list price. A tier here is a *cost* tier
+    Exact id first, then the family, then the nearest list price. Family comes
+    before price because prices move and roles do not: once Haiku 5.5 took the
+    bottom rung at $0.10, every Haiku 4.5 run on record ($1) was nearest to
+    Sonnet's $2 and its outcomes were counted as evidence about Sonnet.
+
+    Price is for a model no rung's family covers. A tier here is a *cost* tier
     -- that is the whole reason the escalation gate exists -- so a run on
     `claude-opus-4-8` belongs on the same rung as one on `claude-opus-5`: same
     $5/$25, same arithmetic, same decision. Matching ids alone left every run on
@@ -91,7 +96,7 @@ def tier_for_model(model: str) -> str:
     from adder.decide.route.classify import ladder as _ladder
 
     LADDER = _ladder()
-    from adder.pricing.prices import is_known, resolve
+    from adder.pricing.prices import family, is_known, resolve
 
     if not model or not is_known(model):
         return ""
@@ -102,6 +107,10 @@ def tier_for_model(model: str) -> str:
                 return tier
         except Exception:
             continue
+    kin = family(target.id)
+    for tier, mid in LADDER.items():
+        if family(mid) == kin:
+            return tier
     best, best_gap = "", math.inf
     for tier, mid in LADDER.items():
         try:
@@ -211,7 +220,7 @@ def scan(root: Path | str = DEFAULT_ROOT, *, window=None) -> Scan:
     seen: dict[str, Dispatch] = {}
     answered: set[str] = set()
 
-    for path in transcripts(root):
+    for path in transcripts(root, window=window):
         try:
             fh = path.open(encoding="utf-8", errors="replace")
         except OSError:
@@ -222,7 +231,7 @@ def scan(root: Path | str = DEFAULT_ROOT, *, window=None) -> Scan:
                     continue
                 try:
                     d = json.loads(line)
-                except (json.JSONDecodeError, ValueError):
+                except (ValueError, RecursionError):
                     continue
                 if window is not None and not window.keeps_record(
                         d, path.parent.name):

@@ -10,9 +10,14 @@ duplicates while context deltas were not (duplicate records carry an identical
 context, so the delta between them is zero) -- which is precisely how a real
 52% became a reported 105%.
 
-Re-derived on deduplicated records: assistant output is **52%** of main-chain
+Re-derived on deduplicated records: assistant output is about half of main-chain
 context growth. Still the largest single source, but no longer the whole story,
 and no longer enough to justify terseness as the only lever.
+
+The read side was then wrong the other way. It counted what subagents read, and
+sessions on models with no price, against the main context's growth and output. The
+sources came to 183% of the growth they were explaining, and the report told a
+history whose growth is mostly the model's own output that most of it was read.
 
 Context grows for exactly four reasons, and only one of them is the model's
 prose:
@@ -66,6 +71,7 @@ class Growth:
     assistant_text: int = 0        # estimated, for reference only
     tool_results: int = 0
     user_messages: int = 0
+    subagent_results: int = 0      # read into contexts of their own; in no total
     by_tool: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     tool_calls: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     big_results: list[tuple[str, int]] = field(default_factory=list)
@@ -90,19 +96,20 @@ class Growth:
         return self.assistant_output
 
 
-def scan(root: Path | str, *, limit: int | None = None, window=None) -> Growth:
-    """Attribute context growth across every transcript under `root`.
+def scan(root: Path | str, *, limit: int | None = None, window=None, sessions=None) -> Growth:
+    """Attribute the main contexts' growth across every transcript under `root`.
+
+    `sessions` are the ones the growth was measured on; records of any other are left out.
 
     `window` filters raw records the same way `filters.Window` filters turns.
     Without it, `adder context --since 7d` would report last week's *billed*
     totals beside an attribution computed over all history -- two numbers from
     different populations printed as though they described each other.
     """
+    from adder.core.scan import Copies
     from adder.core.trace import transcripts
 
-    paths = transcripts(root)
-    if limit:
-        paths = paths[:limit]
+    copies = Copies(transcripts(root, window=window))
     g = Growth()
     pending: dict[str, str] = {}          # tool_use_id -> tool name
     # Scan-wide dedup, keyed by the id of the thing being counted. Two
@@ -115,8 +122,9 @@ def scan(root: Path | str, *, limit: int | None = None, window=None) -> Growth:
     seen_msg: set[tuple[str, str]] = set()
     seen_use: set[str] = set()
     answered: set[str] = set()
+    said: set[str] = set()              # prompts, which a resumed file repeats
 
-    for path in paths:
+    for path in copies.paths[:limit or None]:
         g.n_files += 1
         try:
             fh = path.open(encoding="utf-8", errors="replace")
@@ -126,7 +134,9 @@ def scan(root: Path | str, *, limit: int | None = None, window=None) -> Growth:
             for line in fh:
                 try:
                     d = json.loads(line)
-                except (json.JSONDecodeError, ValueError):
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(d, dict) or copies.has(d, path):
                     continue
                 if window is not None and not window.keeps_record(d, path.parent.name):
                     continue
@@ -134,6 +144,9 @@ def scan(root: Path | str, *, limit: int | None = None, window=None) -> Growth:
                 msg = mapping(d, "message")
                 content = msg.get("content")
                 session = str(d.get("sessionId") or path.stem)
+                if sessions and session not in sessions:
+                    continue
+                side = bool(d.get("isSidechain"))
 
                 if typ == "assistant":
                     mid = str(msg.get("id") or "")
@@ -149,7 +162,8 @@ def scan(root: Path | str, *, limit: int | None = None, window=None) -> Growth:
                                     continue
                                 seen_use.add(use_id)
                             name = str(b.get("name") or "?")
-                            g.tool_calls[name] += 1
+                            if not side:
+                                g.tool_calls[name] += 1
                             if use_id:
                                 pending[use_id] = name
                     # Text and thinking are per-message; count once per id, and
@@ -159,7 +173,7 @@ def scan(root: Path | str, *, limit: int | None = None, window=None) -> Growth:
                         continue
                     if mid:
                         seen_msg.add(key)
-                    for b in blocks:
+                    for b in blocks if not side else ():
                         if not isinstance(b, dict):
                             continue
                         if b.get("type") == "text":
@@ -167,9 +181,13 @@ def scan(root: Path | str, *, limit: int | None = None, window=None) -> Growth:
                             g.assistant_text += _est_tokens(b.get("text") or "")
 
                 elif typ == "user":
+                    uid = str(d.get("uuid") or "")
+                    if uid and uid in said:
+                        continue
+                    said.add(uid)
                     blocks = content if isinstance(content, list) else []
                     if isinstance(content, str):
-                        g.user_messages += _est_tokens(content)
+                        g.user_messages += 0 if side else _est_tokens(content)
                         continue
                     for b in blocks:
                         if not isinstance(b, dict):
@@ -181,12 +199,15 @@ def scan(root: Path | str, *, limit: int | None = None, window=None) -> Growth:
                                     continue
                                 answered.add(use_id)
                             n = _est_tokens(flatten_text(b.get("content")))
+                            if side:
+                                g.subagent_results += n
+                                continue
                             g.tool_results += n
                             name = pending.get(use_id, "?")
                             g.by_tool[name] += n
                             if n >= BIG_RESULT_TOKENS:
                                 g.big_results.append((name, n))
-                        elif b.get("type") == "text":
+                        elif b.get("type") == "text" and not side:
                             g.user_messages += _est_tokens(b.get("text") or "")
     return g
 
@@ -210,10 +231,7 @@ def measured_growth(sessions) -> int:
     total = 0
     for s in sessions.values():
         main = [t for t in s.turns if not t.sidechain]
-        for a, b in pairwise(main):
-            d = b.context - a.context
-            if d > 0:
-                total += d
+        total += sum(b.admitted_since(a) for a, b in pairwise(main))
     return total
 
 
@@ -231,7 +249,7 @@ def output_share_of_growth(sessions) -> float:
 
 
 def report(root: Path | str, sessions=None, *, window=None) -> str:
-    g = scan(root, window=window)
+    g = scan(root, window=window, sessions=sessions)
     if sessions:
         g.assistant_output = sum(
             t.out for s in sessions.values() for t in s.turns if not t.sidechain)
@@ -298,9 +316,14 @@ def report(root: Path | str, sessions=None, *, window=None) -> str:
                 lines.append("  (the shortfall is tool-result estimation error, system")
                 lines.append("   reminders, and attachments -- read content, not written)")
 
+    if g.subagent_results:
+        lines.append("")
+        lines.append(f"  Subagents read {g.subagent_results:,} tok more, into contexts of their "
+                     "own. Not in any figure here.")
+
     if g.by_tool:
         lines.append("")
-        lines.append("  Tool output admitted to context, by tool:")
+        lines.append("  Tool output admitted to the main context, by tool:")
         lines.append(f"  {'tool':<20}{'calls':>8}{'est. tokens':>14}{'per call':>11}")
         for name, n in sorted(g.by_tool.items(), key=lambda kv: -kv[1])[:8]:
             calls = g.tool_calls.get(name, 0) or 1
@@ -337,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
     sessions, window = load_window(a)
 
     if a.json:
-        g = scan(a.root, window=window)
+        g = scan(a.root, window=window, sessions=sessions)
         g.assistant_output = sum(t.out for s in sessions.values()
                                  for t in s.turns if not t.sidechain)
         g.thinking = sum(t.thinking for s in sessions.values()
@@ -347,6 +370,7 @@ def main(argv: list[str] | None = None) -> int:
             "thinking": g.thinking,
             "tool_results": g.tool_results,
             "user_messages": g.user_messages,
+            "subagent_results": g.subagent_results,
             "total": g.total,
             "shares": {k: round(v, 5) for k, v in g.shares().items()},
             "measured_growth": measured_growth(sessions),

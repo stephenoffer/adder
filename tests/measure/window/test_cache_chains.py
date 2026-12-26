@@ -13,10 +13,16 @@ separately for the same reason; this pins the third.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from adder.core.trace import Session, Turn
+from adder.measure.session.speed import samples
+from adder.measure.spend import anomaly
 from adder.measure.window.cache import EXPIRY_FIXABLE, analyse
+from adder.measure.window.carry import measured_read_mult
 
 START = datetime(2026, 8, 1, 9, 0, tzinfo=timezone.utc)
 
@@ -51,6 +57,60 @@ def test_spend_still_counts_every_turn():
     rep = analyse(_session_with_a_subagent())
     assert rep.n_turns == 8
     assert rep.write_tokens == 260_000
+
+
+def test_each_subagent_opens_a_context_of_its_own():
+    """They were one chain, so 4,038 of 9,893 rebuilds here were openings."""
+    s = Session("s", "p")
+    s.turns = [_turn(0, "claude-opus-5", write=200_000), _turn(1, "claude-opus-5", read=200_000)]
+    for a in range(3):
+        for k, spend in enumerate(({"write": 60_000}, {"read": 60_000}, {"write": 61_000})):
+            s.turns.append(replace(_turn(10 * a + k + 2, "claude-haiku-4-5", side=True, **spend),
+                                   agent_id=f"a{a}"))
+    assert [len(c) for c in s.chains] == [2, 3, 3, 3]
+    # What each really lost is still found: its third turn.
+    assert len(analyse({"s": s}).misses) == len(s.cache_misses()) == 3
+    causes = [f.cause for f in anomaly.scan({"s": s}, turn_z=-1e9).turns]
+    assert causes.count("opening write") == 4 and causes.count("prefix rebuild") == 3
+    assert len(s.gaps()) == len(samples({"s": s}, max_gap_s=1e9)) == 7
+    assert measured_read_mult({"s": s}, min_turns=1) == pytest.approx(
+        (3 * (60_000 * 0.1 + 61_000 * 1.25) + 20_000) / (3 * 121_000 + 200_000))
+
+
+def test_subagents_with_no_id_split_where_the_conversation_speaks():
+    s = Session("s", "p")
+    s.turns = [_turn(i, "claude-opus-5", side=side, read=9)
+               for i, side in enumerate((True, True, False, True, False))]
+    assert [[t.msg_id for t in c] for c in s.chains] == [["m2", "m4"], ["m0", "m1"], ["m3"]]
+
+
+def test_unnamed_runs_each_open_a_context_in_every_report():
+    s = Session("s", "p")
+    s.turns = [_turn(i, "claude-opus-5", side=i % 2 == 1, write=60_000) for i in range(4)]
+    causes = [f.cause for f in anomaly.scan({"s": s}, turn_z=-1e9).turns]
+    assert causes.count("opening write") == 3
+
+
+def test_subagents_do_not_lengthen_the_conversation(make_session, make_turn):
+    """Ten turns and two hundred delegated ones were 210 here."""
+    from adder.evaluate.claims.savings import splitting
+    from adder.measure.session import live, sched
+    from adder.measure.session.horizon import Horizon
+    from adder.measure.window.carry import _cost_weighted_length
+
+    alone = {"s": make_session(400)}
+    busy = make_session(400)
+    busy.turns += [make_turn(session="s", sidechain=True, read=900_000) for _ in range(200)]
+    both = {"s": busy}
+    assert len(sched.points(both)) == 400 and sched.lengths_of(both) == [400]
+    assert _cost_weighted_length(both) == 400
+    assert splitting(both, max_turns=100).saving == splitting(alone, max_turns=100).saving > 0
+    r = live.analyse(busy, horizon=Horizon([800] * 20))
+    assert r.projected_total == pytest.approx(busy.cost * (1 + r.expected_remaining / 400))
+    for t in busy.turns[400:]:
+        t.out = 1
+    assert live.analyse(busy).out_per_turn == live.analyse(make_session(400)).out_per_turn
+    assert "reach turn 400 typically" in live.render(busy)
 
 
 def test_a_real_mid_chain_model_switch_is_still_caught():

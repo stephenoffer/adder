@@ -100,6 +100,18 @@ class TestFindEvents:
         assert compact.find_events({"s": s})[0].rebuild_tokens == 40_000
 
 
+    def test_the_saving_shrinks_as_the_context_refills(self, session):
+        s = session([900_000] * 2 + [40_000] + [100_000] * 5 + [500_000, 900_000, 950_000])
+        [e] = compact.find_events({"s": s})
+        assert e.spared == 5 * 800_000 + 400_000
+        assert e.carry_saved(0.1) == pytest.approx(4_400_000 * 5 * 0.1 / 1e6)
+
+    def test_turns_after_a_second_compaction_belong_to_it(self, session):
+        s = session([900_000] * 2 + [40_000] + [100_000] * 5 + [900_000, 50_000, 60_000])
+        first, second = compact.find_events({"s": s})
+        assert (first.spared, second.spared) == (4_000_000, 840_000)
+
+
 class TestFindMisses:
     def test_a_long_run_at_the_ceiling_with_no_compaction(self, session):
         s = session([700_000] * 60)
@@ -335,3 +347,23 @@ class TestBreakevenSentence:
     def test_it_never_claims_a_zero_turn_payback(self):
         # `need` can round to 0; "repays within 0 turns" is not a sentence.
         assert "0 turn" not in compact.breakeven_sentence(0, 0.05)
+
+
+def test_a_long_haiku_context_is_priced_at_its_long_rate(session):
+    """Every compaction happens past Haiku 5.5's 100K price threshold."""
+    haiku = "claude-haiku-5-5"
+    [e] = compact.find_events({"s": session([700_000] * 2 + [200_000] * 101, model=haiku,
+                                            writes=[0, 0, 200_000] + [0] * 100)})
+    assert e.carry_saved(0.1) == pytest.approx(100 * 500_000 * 0.50 * 0.1 / 1e6)
+    assert e.rebuild_cost() == pytest.approx(200_000 * 0.625 / 1e6)
+    m = compact.Miss("s", "p", haiku, (700_000,) * 50, 0.0, 50)
+    assert m.saving(0.1, kept=0.5) == pytest.approx(
+        50 * 350_000 * 0.50 * 0.1 / 1e6 - 350_000 * 0.625 / 1e6)
+
+
+def test_each_event_is_priced_at_its_own_models_multiple(session):
+    """Opus 5 re-reads at 0.10x and Opus 5.6 at 0.05x of input."""
+    s = {m: session([900_000] * 30 + [90_000] * 30, sid=m, model=m)
+         for m in ("claude-opus-5", "claude-opus-5-6")}
+    rep = compact.analyse(s)
+    assert rep.mult("claude-opus-5") == pytest.approx(2 * rep.mult("claude-opus-5-6"))

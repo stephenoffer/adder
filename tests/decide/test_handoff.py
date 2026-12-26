@@ -9,6 +9,7 @@ budget reported as a *target* rather than a bound invites a 300,000-token
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -243,6 +244,61 @@ class TestTheBudgetReadsTheConversation:
                             sidechain=True))
         assert handoff.budget(s, remaining=200).context > 100_000
         assert handoff.budget(s, remaining=200).model == "claude-opus-5"
+
+
+def test_the_advisor_quotes_the_brief_the_restart_can_afford(make_session, monkeypatch):
+    from adder.decide.hooks import session_cost_advisor as advisor
+
+    class R:
+        carry_turns, read_mult = 830.0, 0.05
+
+        def context_verdict(self):
+            return "restart", 9.0
+
+        def compaction_net(self):
+            return 1.0
+
+        def brief_limit(self):
+            return 7_123
+
+    sess = make_session(200, growth=1_500)
+    assert handoff.budget(sess, remaining=830, limit=7_123).tokens == 7_123
+    monkeypatch.setattr("adder.measure.session.live.current_transcript", lambda *a, **k: None)
+    monkeypatch.setattr(handoff, "items_from", lambda *a, **k: [])
+    assert "up to 7,123 tokens still pays" in advisor._context_verdict(R(), sess, None)
+
+
+@pytest.mark.parametrize("ttl,per_mtok", [("5m", 6.25), ("1h", 10.0)])
+def test_the_brief_is_priced_at_the_sessions_own_cache_lifetime(make_session, ttl, per_mtok):
+    """A 5-minute session was quoted the 1-hour rate, 1.6x too much."""
+    b = handoff.budget(make_session(200), remaining=400, limit=100_000, ttl=ttl)
+    assert b.model == "claude-opus-5"
+    assert handoff._write_cost(b) == pytest.approx(per_mtok / 10)
+
+
+def test_a_hypothetical_context_uses_the_ttl_setting(isolated_home, monkeypatch, capsys):
+    """It was priced at the 1-hour rate whatever the setting said, and told a
+    100K context with 10 turns left not to restart."""
+    got = {}
+    for ttl in ("5m", "1h"):
+        monkeypatch.setenv("ADDER_TTL", ttl)
+        assert handoff.main(["--context", "100000", "--remaining", "10", "--json",
+                             "--model", "claude-opus-5-6"]) == 0
+        got[ttl] = json.loads(capsys.readouterr().out)["budget_tokens"]
+    assert got == {"5m": 9285, "1h": 0}
+
+
+def test_the_command_passes_the_sessions_cache_lifetime(make_session, monkeypatch, capsys):
+    seen = {}
+    real = handoff.plan
+    monkeypatch.setattr(handoff, "plan", lambda *a, **k: seen.update(k) or real(*a, **k))
+    sess = make_session(200, model="claude-opus-5-6")
+    sess.turns = [replace(t, ttl="5m") for t in sess.turns]
+    monkeypatch.setattr("adder.measure.session.live.current_session", lambda *a, **k: sess)
+    monkeypatch.setattr("adder.measure.session.live.current_transcript", lambda *a, **k: None)
+    handoff.main(["--json"])
+    assert seen["ttl"] == "5m"
+    assert handoff.budget(Session("s", "p"), remaining=10, ttl="5m").ttl == "5m"
 
 
 class TestHypotheticalFlags:

@@ -248,19 +248,19 @@ tool *input*, is where that one belongs.
 
 ## What each level is worth
 
-`adder guard --replay` over 34,144 recorded tool calls on the author's machine,
+`adder guard --replay` over 595,470 recorded tool calls on the author's machine,
 at the thresholds each level ships with:
 
 | level | fires | of which refusals | prevented | argued for | cost | net | rests on the assumption |
 |---|---|---|---|---|---|---|---|
-| `off` | 265 | 0 | — | $96.28 | $2.81 | $93.47 | 100% |
-| `certain` | 315 | 52 | $13.13 | $95.56 | $3.19 | $105.50 | 88% |
-| `full`, advisory thresholds | 315 | 278 | $166.00 | $19.13 | $3.17 | $181.96 | 10% |
-| **`full`, as shipped** | **2,554** | **2,356** | **$516.65** | **$23.36** | **$26.97** | **$513.04** | **4%** |
+| `off` | 874 | 0 | — | $179 | $3.66 | $176 | 100% |
+| `certain` | 907 | 93 | $19 | $168 | $3.79 | $183 | 90% |
+| `full`, advisory thresholds | 906 | 855 | $328 | $14 | $3.72 | $338 | 4% |
+| **`full`, as shipped** | **8,328** | **8,177** | **$1,121** | **$24** | **$37.85** | **$1,107** | **2%** |
 
-The last column is the one to read. `full` roughly doubles the net, but the
-more important change is that nine tenths of it stops depending on whether
-anybody takes the advice.
+The last column is the one to read: under `full`, nearly all of it stops depending
+on whether anybody takes the advice. Against a $50,817 bill all four are small, and
+they are upper bounds; see [guard.md](guard.md).
 
 ## What it would have done here
 

@@ -70,7 +70,7 @@ Rules for reporting honestly:
   without invalidating the prompt cache. A model downgrade rebuilds the entire
   prefix at up to 12.5x the cached read price; an effort change costs nothing to
   apply mid-session. Prefer it to a downgrade.
-- **Per-turn model downgrade is the smallest lever**, typically well under 1%.
+- **Per-turn model downgrade is a small lever**, at most a few percent.
   If the user expected model routing to be the answer, say plainly that the data
   disagrees — and that at a typical context the cheap model cannot even hold the
   conversation.

@@ -69,15 +69,26 @@ answer instead of an expensive one.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, field, replace
 from datetime import date
+from itertools import accumulate
 from pathlib import Path
 
 from adder.core import settings as _settings
+from adder.core.filters import load_named
 from adder.core.filters import root_of as _root_of
-from adder.core.trace import DEFAULT_ROOT, load_sessions
+from adder.core.trace import DEFAULT_ROOT, Turn, compaction_turns
 from adder.decide.route.classify import Tier
 from adder.decide.route.classify import ladder as ladder_models
+from adder.measure.session.effort import fit
+from adder.measure.window.carry import (
+    AUTO_COMPACT_AT,
+    COLD_AFTER,
+    COLD_MIN_WORTH,
+    COMPACT_KEPT,
+    compacts_early,
+)
 from adder.measure.window.prefix import DEFAULT_HANDOFF, Opening
 from adder.pricing.cost import (
     EFFORT_OUTPUT_MULT,
@@ -85,13 +96,21 @@ from adder.pricing.cost import (
     Rates,
     subagent_run_cost,
 )
-from adder.pricing.registry import context_window, fits, rate
+from adder.pricing.prices import CURRENT, US_RESIDENCY_MULT
+from adder.pricing.registry import context_window, fits, rate, resolve
+from adder.util.stats import median
 
 M = 1_000_000.0
 
 # Tokens of task brief a delegated step has to be given. Small, but it is paid
 # on every delegation and there are a lot of them.
 BRIEF_TOKENS = 400
+
+# How much more than usual a context reads back in over the 20 turns after a
+# compaction, measured on the author's machine, and how long the summary is, which
+# is an assumption. When it compacts and what it keeps are in `window.carry`.
+COMPACT_REFILL = 27_000
+COMPACT_SUMMARY = 8_000
 
 
 # Fraction of context growth that is assistant output rather than tool results
@@ -115,7 +134,9 @@ class Regime:
     summary_ratio: float = 0.10           # what a delegated step hands back
     split_turns: int | None = None        # start a fresh session every N turns
     handoff_tokens: int = DEFAULT_HANDOFF  # what a restart has to be told. MODELLED.
-    effort: str | None = None             # main-session effort, from "high"
+    effort: str | None = None             # turns recorded above this level come down to it
+    # Context size Claude Code compacts at: `autoCompactWindow`, less its margin.
+    compact_at: int = AUTO_COMPACT_AT
     terseness: float = 0.0                # fraction of assistant output not written
     tool_discipline: float = 0.0          # fraction of tool output not admitted
     right_size: bool = True               # pick the subagent tier by expected cost
@@ -125,6 +146,12 @@ class Regime:
     p_fail: float = 0.15                  # chance a delegated step has to be redone
     session_model: str | None = None      # start the session here, not on Opus
     session_rework: float = 0.20          # share of it redone on the original model
+    # The model the subagents already on record run on. They were 46% of spend on
+    # one history and no regime here could touch them. `p_fail` of the work is
+    # redone on the model it was recorded on.
+    subagent_model: str | None = None
+    # Move only the runs that named no model, which is all a default can do.
+    subagent_default_only: bool = False
     # Refuse a read whose content the context already holds -- `guard_enforce`
     # at `certain`. Separate from `tool_discipline` on purpose: that one is a
     # fraction somebody has to keep achieving, and this is a measured set of
@@ -139,13 +166,9 @@ class Regime:
     # at ~21K. MODELLED: how far a given setup can actually be trimmed is a
     # property of what it loads, which the transcript does not itemise.
     prefix_tokens: int | None = None
-
-    @property
-    def effort_mult(self) -> float:
-        """Output volume relative to `high`, which is what the transcripts are."""
-        if not self.effort:
-            return 1.0
-        return EFFORT_OUTPUT_MULT[self.effort] / EFFORT_OUTPUT_MULT["high"]
+    # Start fresh, rather than rebuild the cache, on coming back to a conversation
+    # over this size whose cache has expired. What `auto on --pause-cold` offers.
+    restart_cold: int | None = None
 
 
 @dataclass
@@ -158,6 +181,8 @@ class Result:
     sub_run: float = 0.0          # delegated steps, priced on their own model
     sub_escalation: float = 0.0   # the modelled cost of redoing the ones that fail
     session_rework: float = 0.0   # the modelled cost of a cheaper session model failing
+    agent_run: float = 0.0        # the subagents already on record, input and output
+    agent_rework: float = 0.0     # the modelled cost of redoing the ones a cheaper model fails
     restart: float = 0.0          # re-opening a session: the prefix read back, plus a handoff
     # The main-context turn that dispatches a delegated step. The read is
     # refused, so the model has to issue the Agent call instead, and that turn
@@ -167,6 +192,7 @@ class Result:
     dispatch: float = 0.0
     turns: int = 0
     restarts: int = 0
+    compactions: int = 0          # made by the replay, under `as_today`
     delegated: int = 0
     delegated_tokens: int = 0
     admitted_tokens: int = 0
@@ -178,7 +204,7 @@ class Result:
     def total(self) -> float:
         return (self.main_input + self.main_out + self.sub_run
                 + self.sub_escalation + self.session_rework + self.restart
-                + self.dispatch)
+                + self.dispatch + self.agent_run + self.agent_rework)
 
     @property
     def delegated_share(self) -> float:
@@ -189,6 +215,19 @@ class Result:
         a rule that catches 4% of turns can still catch half the tokens.
         """
         return self.delegated_tokens / self.admitted_tokens if self.admitted_tokens else 0.0
+
+
+def _chains(turns: list[Turn]) -> list[str]:
+    """Which context window each turn ran in: "" for the conversation itself.
+
+    A subagent's turns with no `agent_id` are one run until the main chain
+    speaks again, which is how `agents.runs` splits them.
+    """
+    out, block = [], 0
+    for t in turns:
+        block += not t.sidechain
+        out.append((t.agent_id or f"(unnamed {block})") if t.sidechain else "")
+    return out
 
 
 def _admissions(sess) -> tuple[int, int, list[int], list[int]]:
@@ -215,19 +254,20 @@ def _admissions(sess) -> tuple[int, int, list[int], list[int]]:
     # to the main context, and the climb back reads as a single enormous one
     # that this replay then prices on every later turn.
     # `carry._context_dynamics`, `agents.missed` and `anomaly.scan` all split
-    # the chains for the same reason and say so.
+    # the chains for the same reason and say so. Each subagent is a chain of its
+    # own: differenced against the one before it, a new subagent's opening read
+    # as growth or as a compaction.
     adm = [0] * len(sess.turns)
     prev_out = [0] * len(sess.turns)
-    prev: dict[bool, int | None] = {False: None, True: None}
-    last_out: dict[bool, int] = {False: 0, True: 0}
-    for i, t in enumerate(sess.turns):
-        was = prev[t.sidechain]
-        adm[i] = 0 if was is None else max(0, t.context - was)
-        prev_out[i] = 0 if was is None else last_out[t.sidechain]
-        prev[t.sidechain] = t.context
-        last_out[t.sidechain] = int(t.out)
+    last: dict[str, Turn] = {}
+    for i, (t, chain) in enumerate(zip(sess.turns, _chains(sess.turns), strict=True)):
+        was = last.get(chain)
+        if was is not None:
+            adm[i] = max(0, t.context - was.context)
+            prev_out[i] = int(was.out)
+        last[chain] = t
     main = [t.context for t in sess.main_turns] or [0]
-    return main[0], min(main), adm, prev_out
+    return main[0], sess.base_context, adm, prev_out
 
 
 @dataclass(frozen=True)
@@ -265,6 +305,11 @@ class Step:
     # spawn subagents -- and 39% of the delegations the replay credited were
     # turns already running inside one.
     side: bool = False
+    chain: str = ""       # which subagent; "" on the main chain
+    pinned: bool = False  # a fork: it runs on its parent's model, whatever is asked
+    default: bool = False  # a subagent nobody named a model for
+    us: bool = False      # billed for US-only inference, which a swap keeps paying
+    hour: float = 0.0     # share of the cache write billed at the 1h rate
     # Of `adm`, the part that was this chain's previous turn's own output: the
     # model's reasoning and edits, which no hook can move into a subagent. The
     # delegation gate fired on the whole admission and then re-priced that
@@ -286,6 +331,14 @@ class Step:
     uncached_cost: float = 0.0
     read_rate: float = 0.0
     write_rate: float = 0.0
+    compacted: int = 0        # what the context was before the compaction on record here
+    # Share of this turn's output each effort level would leave. The cut was taken
+    # from `high` for every turn, so one already at `medium` was cut to 60% again.
+    effort_keep: dict = field(default_factory=dict)
+    # On the first turn of a fork: what its parent opened with, in tokens and dollars. A
+    # restart opens there, not with the history the fork was handed.
+    opened: tuple[int, float] | None = None
+    cold: bool = False        # the conversation's cache had expired before this turn
 
     @property
     def tool_part(self) -> int:
@@ -298,7 +351,7 @@ class Step:
 
 
 def prepare(sessions, on: date | None = None,
-            dups: dict[tuple[str, int], int] | None = None
+            dups: dict[tuple[str, str], int] | None = None
             ) -> list[tuple[int, int, list[Step]]]:
     """Flatten sessions into (start context, restart floor, steps) per session.
 
@@ -310,11 +363,28 @@ def prepare(sessions, on: date | None = None,
     exceed its minuend is a negative admission waiting to happen.
     """
     out = []
+    fitted = fit(sessions)
+    keeps = {lv: {to: fitted.keep(lv, to) for to in EFFORT_OUTPUT_MULT}
+             for lv in EFFORT_OUTPUT_MULT}
     for sess in sessions.values():
         start_ctx, floor_ctx, adm, prev_out = _admissions(sess)
         sid = str(getattr(sess, "id", "") or "")
+        opened, first = getattr(sess, "opened", None), next(iter(sess.main_turns), None)
         steps = []
-        for i, t in enumerate(sess.turns):
+        before: dict = {}               # and that message itself
+        last: dict[str, str] = {}       # each context's previous message
+        chains = _chains(sess.turns)
+        cut: dict[int, int] = {}        # each compaction, and the context it cut
+        for c in set(chains):
+            own = [i for i, x in enumerate(chains) if x == c]
+            for k in compaction_turns([sess.turns[i] for i in own]):
+                cut[own[k]] = sess.turns[own[k - 1]].context
+        # A run that took the default is on its parent's model. One that is not
+        # had a model named in its agent file, which the record does not say.
+        parents = {t.model for t in sess.main_turns}
+        for i, (t, chain) in enumerate(zip(sess.turns, chains, strict=True)):
+            was, before[chain] = before.get(chain), t
+            asked, last[chain] = last.get(chain, ""), t.msg_id
             r = t.rates(on)
             # Split the input bill by what drives each half. Reads and uncached
             # input are proportional to the context being carried; writes are
@@ -331,16 +401,60 @@ def prepare(sessions, on: date | None = None,
             # there. Measured here, writes run at 2.1x admissions, so this is
             # about half of every write dollar.
             rebuilt = max(0, t.cache_write - adm[i]) * w_rate
-            dup = min(adm[i], int((dups or {}).get((str(sid), i), 0)))
+            dup = min(adm[i], int((dups or {} if asked else {}).get(
+                (f"{sid}:{chain}" if chain else sid, asked), 0)))
+            # Growth beyond what was newly sent came from the cache: two streams
+            # sharing a chain, and a step back to the larger. No hook could have
+            # sent it elsewhere, so it counts with the session's own output.
+            fresh = min(adm[i], (t.cache_write + t.uncached_in) or adm[i])
             steps.append(Step(t.input_cost(on) - w_cost, w_cost - rebuilt,
                               t.output_cost(on),
                               t.context, adm[i], r.inp, r.out, t.model, t.ttl,
                               t.pricing_date(on), dup, side=bool(t.sidechain),
-                              own=min(adm[i], prev_out[i]), rebuild_cost=rebuilt,
+                              chain=chain, pinned=t.agent_type == "fork",
+                              default=t.agent_default and t.model in parents, us=t.geo == "us",
+                              hour=(t.write_split()[1] / t.cache_write
+                                    if t.cache_write and t.cache_write_1h is not None
+                                    else float(t.ttl == "1h")),
+                              own=max(min(adm[i], prev_out[i]), adm[i] - fresh),
+                              rebuild_cost=rebuilt,
                               uncached_cost=t.uncached_in * r.inp / M,
-                              read_rate=r.cache_read,
+                              compacted=cut.get(i, 0),
+                              # What the hook would hold: a person came back after long
+                              # enough, the cache really was gone, and Claude Code had not
+                              # compacted it for them. Without the first, a build that ran
+                              # for an hour counted as somebody free to start fresh.
+                              cold=bool(was and t.typed and not t.compacted
+                                        and was.when and t.when
+                                        and (t.when - was.when).total_seconds() >= COLD_AFTER
+                                        and t.cache_read < 0.5 * min(was.context, t.context)),
+                              opened=((opened.context, opened.input_cost(on))
+                                      if opened and t is first else None),
+                              effort_keep=keeps.get(t.effort or "high", {}), read_rate=r.cache_read,
                               write_rate=w_rate * M if w_rate else r.cache_write))
         out.append((start_ctx, floor_ctx, steps))
+    return out
+
+
+class Today(list):
+    """`prepare`'s output, to be replayed as today's Claude Code would run it.
+
+    `kept` is what a context holds just after a compaction. The compactions are
+    not fixed here: `replay` makes one when the context *that regime* carries
+    reaches `AUTO_COMPACT_AT`. Placed once, on the unchanged history, they also
+    shrank every slimmer regime, whose context had not filled, and credited a
+    regime that halved admissions with 1.83x where 1.29x was right.
+    """
+
+    kept: int = COMPACT_KEPT
+
+
+def as_today(prepared, sessions) -> Today:
+    """The same turns, compacting where today's Claude Code would."""
+    out = Today(prepared)
+    after = [t.context for s in sessions.values() for t in s.turns if t.compacted]
+    if len(after) >= 5:
+        out.kept = int(median(after))
     return out
 
 
@@ -380,15 +494,23 @@ def cheapest_tier(read_tokens: int, summary_tokens: int, *, p_fail: float,
     return best
 
 
-def swapped_input(st: Step, cheap: str, *, context_scale: float, kept_frac: float) -> float:
-    """This turn's input bill, as the regime leaves it, at `cheap`'s rates.
+def _swapped_rates(st: Step, cheap: str, prompt: int = 0) -> Rates:
+    """`cheap`'s rates for this turn: same day, same residency, same write split."""
+    r = Rates.for_model(cheap, ttl="1h" if st.hour else "5m", on=st.on, prompt=prompt)
+    if 0 < st.hour < 1:
+        short = Rates.for_model(cheap, ttl="5m", on=st.on, prompt=prompt)
+        r = replace(r, cache_write=st.hour * r.cache_write + (1 - st.hour) * short.cache_write)
+    return r.scaled(US_RESIDENCY_MULT) if st.us and resolve(cheap).first_party else r
+
+
+def swapped_input(st: Step, cr: Rates, *, context_scale: float, kept_frac: float) -> float:
+    """This turn's input bill, as the regime leaves it, at the rates `cr`.
 
     Each part at its own rate: uncached input at the input rate, carried
     context at the cache-read rate, writes at the cache-write rate. A part
     whose recorded rate is zero -- a free endpoint, or a turn recorded
     before the rates were kept -- falls back to the input-rate ratio.
     """
-    cr = Rates.for_model(cheap, ttl=st.ttl, on=st.on)
     by_inp = cr.inp / st.inp if st.inp else 1.0
 
     def ratio(new: float, old: float) -> float:
@@ -401,8 +523,410 @@ def swapped_input(st: Step, cheap: str, *, context_scale: float, kept_frac: floa
             * ratio(cr.cache_write, st.write_rate))
 
 
+@dataclass
+class _Shared:
+    """What every session of one replay has in common."""
+
+    regime: Regime
+    res: Result
+    output_share: float
+    floor: bool
+    kept_now: int | None      # what a compaction leaves today; None replays as recorded
+    models: dict[str, str]    # read once: it cannot change inside a replay
+    early: dict[str, bool] = field(default_factory=dict)   # models that compact near 400K
+
+
+class _Replayed:
+    """One session under one regime, a turn at a time.
+
+    `replay` was all of this in one function of 356 lines, where a name set for one stage
+    was still there, stale, in the next.
+    """
+
+    def __init__(self, shared: _Shared, start_ctx: int, floor_ctx: int,
+                 steps: list[Step]) -> None:
+        self.shared, self.steps = shared, steps
+        self.regime, self.res, self.floor = shared.regime, shared.res, shared.floor
+        self.kept_now, self.models = shared.kept_now, shared.models
+        self.t2m = shared.models[Tier.T2.name]
+        # What trimming the prefix removes from every context this session
+        # carries: the part of its smallest context above the target.
+        # Of a session resumed at 400K, most of that is conversation.
+        prefix = self.regime.prefix_tokens
+        self.trim = (0 if prefix is None
+                     else max(0, min(floor_ctx, self.kept_now or floor_ctx) - prefix))
+        # One simulated context per chain. With one for the whole session, a
+        # restart counted subagent turns towards its cadence and reset a
+        # subagent to the conversation's opening, which nobody can do.
+        self.ctxs: dict[str, float] = {"": float(start_ctx - self.trim)}
+        self.real_prevs: dict[str, int] = {}
+        self.n_main = -1
+        self.since = -1               # main turns since the last restart, either kind
+        # Per subagent: as it ran, moved, fits throughout.
+        self.runs: dict[str, list] = {}
+        self.first = next((st for st in steps if not st.side), None)
+        self.fresh, self.reopen = self._opening(start_ctx, floor_ctx)
+        # Compactions today's Claude Code would have made before this point. One
+        # made with less in the context, by hand or under a smaller window, would
+        # still happen here, and stays.
+        self.moved = [bool(self.kept_now) and sj.compacted > self.regime.compact_at
+                      and self._compacts(sj, sj.compacted) for sj in steps]
+        # What the session read back in after one that moved is in the turns on
+        # record, so that many are not charged for it again.
+        self.refills: dict[str, int] = {}
+        for sj, m in zip(steps, self.moved, strict=True):
+            self.refills[sj.chain] = self.refills.get(sj.chain, 0) + m
+        # Main-chain admissions so far, to see when a context will next fill.
+        self.grown = (list(accumulate(sj.adm for sj in steps if not sj.side))
+                      if self.kept_now else [])
+        self.main_left = self._turns_left()
+
+    def _opening(self, start_ctx: int, floor_ctx: int) -> tuple[int, float]:
+        """What a restart of this session opens with, in tokens and dollars."""
+        first, kept_now, trim = self.first, self.kept_now, self.trim
+        # What re-opening this session costs, taken from what opening it cost.
+        # `steps[0].in_cost` is the recorded bill for the turn that established
+        # this session's prefix -- mostly a cache read of a floor that other
+        # sessions had already made resident. Assuming a rebuild instead
+        # over-states it ~3x; assuming zero, which is what this replay used to
+        # do, under-states it by all of it.
+        reopen = first.in_cost if first else 0.0
+        fresh = max(start_ctx, floor_ctx)
+        if trim and start_ctx:
+            reopen *= (start_ctx - trim) / start_ctx
+        if first and first.opened:
+            fresh, reopen = first.opened
+            reopen *= (fresh - trim) / fresh if fresh else 1.0
+        # A first turn already larger than a compacted context is a session being
+        # resumed. A restart does not open there.
+        if first and kept_now and fresh > kept_now:
+            reopen = (first.opened[1] if first.opened else first.in_cost) * (
+                kept_now - trim) / fresh
+            fresh = kept_now
+        return fresh, reopen
+
+    def _compacts(self, st: Step, size: float) -> bool:
+        """Does the model this turn runs on compact early? In the main chain
+        that is the one it is moved to, if it fits. A subagent keeps its
+        recorded model's answer, because what it cost there is priced on the
+        same context: one moved off 4.6 has its saving understated."""
+        to, early = self.regime.session_model, self.shared.early
+        m = to if to and not (st.side or st.pinned) and fits(to, int(size)) else st.model
+        if m not in early:
+            early[m] = compacts_early(m)
+        return early[m]
+
+    def _turns_left(self) -> list[int]:
+        """Main-chain turns still to come after each step.
+
+        How many times an admission would be re-read. This is the session's real
+        horizon, which the guard only estimates, so the delegation gate decides with
+        hindsight -- an upper bound on what the hook achieves, never a floor.
+        A compaction ends the carry too -- it keeps a few percent of the
+        context -- so the count stops at the next main-chain turn whose
+        context fell below half the one before it.
+        """
+        steps, moved, kept_now = self.steps, self.moved, self.kept_now
+        cut = [False] * len(steps)
+        last = None
+        for j, sj in enumerate(steps):
+            if sj.side:
+                continue
+            if (last is not None and not moved[j]
+                    and (sj.real_ctx < 0.5 * steps[last].real_ctx
+                         or (kept_now and sj.compacted and self._compacts(sj, sj.compacted)))):
+                cut[j] = True
+            last = j
+        main_left, left = [0] * len(steps), 0
+        for j in range(len(steps) - 1, -1, -1):
+            main_left[j] = left
+            if steps[j].side:
+                continue
+            left = 0 if cut[j] else left + 1
+        return main_left
+
+    def _dropped(self, i: int, st: Step, ctx: float, today: bool) -> tuple[float, bool]:
+        """The context after a compaction on record, and whether it is left out here."""
+        real_prev = self.real_prevs.get(st.chain, 0)
+        # The session compacted: it dropped a share of its context, so the
+        # replay drops the same share. Without this the simulated context
+        # runs away from the real one and every later turn is priced against
+        # a conversation that never existed.
+        # One that moved happens when this regime's own context fills. One
+        # that stays leaves a size, not a share, and a context already under
+        # that size had nothing to compact.
+        skip = self.moved[i]
+        if today and st.compacted and not skip:
+            left = max(0, st.real_ctx - st.adm - (0 if st.side else self.trim))
+            skip = ctx < left
+            ctx = min(ctx, float(left))
+        elif not skip and real_prev and st.real_ctx < real_prev:
+            ctx *= st.real_ctx / real_prev
+        self.real_prevs[st.chain] = st.real_ctx
+        return ctx, skip
+
+    def _restarts(self, st: Step, ctx: float) -> bool:
+        regime = self.regime
+        return bool(regime.split_turns and not st.side and self.since == regime.split_turns) or (
+            regime.restart_cold is not None and st.cold and ctx >= regime.restart_cold
+            and ctx * (st.write_rate - st.read_rate) / M >= COLD_MIN_WORTH)
+
+    def _restarted(self, st: Step, cheap: str | None) -> float:
+        """Open a fresh session here. Its cost is booked, and its context returned."""
+        first, fresh, reopen = self.first, self.fresh, self.reopen
+        # A cold one also pays its recorded rebuild below, at the new size, so
+        # its opening is charged twice. That errs against the option.
+        # A fresh session starts at the opening context, not at the
+        # session's smallest context: `floor_ctx` can sit below the
+        # opening on a session that compacted, and a restart cannot
+        # open smaller than an opening. It also has to be told what the
+        # last one knew, which is written in at the cache-write rate.
+        self.since = 0
+        handoff = self.regime.handoff_tokens
+        ctx = float(fresh + handoff - self.trim)
+        # At the new session's size, not the long prompt it replaces.
+        cost = reopen + handoff * _swapped_rates(st, st.model, int(ctx)).cache_write / M
+        stay = cost
+        if (cheap and cheap != st.model and st.inp > 0
+                and fits(cheap, int(ctx))):
+            # `st.inp > 0`: the catalog carries free endpoints, and a
+            # recorded turn on one has an input rate of zero. Rescaling
+            # by a ratio of rates divides by it. The opening is
+            # re-priced part by part, like every other turn below.
+            s0 = first
+            size = reopen / s0.in_cost if s0.in_cost else 1.0
+            cost = (swapped_input(s0, _swapped_rates(s0, cheap),
+                                  context_scale=size, kept_frac=size)
+                    if s0.model == st.model else reopen * rate(cheap, st.on).inp / st.inp)
+            cost += handoff * _swapped_rates(st, cheap, int(ctx)).cache_write / M
+            cost = min(cost, stay) if self.floor else cost
+        self.res.restart += cost
+        self.res.restarts += 1
+        return ctx
+
+    def _delegated(self, i: int, st: Step, ctx: float, tool_part: int,
+                   today: bool) -> int | None:
+        """The summary a subagent hands back for this read. None if sending it loses."""
+        summary = max(1, int(tool_part * self.regime.summary_ratio))
+        main_r = Rates.for_model(st.model, ttl=st.ttl, on=st.on)
+        overhead = ctx * main_r.cache_read / M
+        if self.regime.right_size:
+            tier = cheapest_tier(tool_part, summary, p_fail=self.regime.p_fail,
+                                 overhead=overhead, on=st.on, models=self.models)
+            sub_model = self.models[tier.name]
+        else:
+            sub_model = self.regime.sub_model
+        redo = sub_run_cost(self.t2m, min(tool_part, context_window(self.t2m, tool_part)),
+                            summary, st.on)
+        run = sub_run_cost(sub_model, tool_part, summary, st.on)
+        # The guard delegates only what is cheaper delegated, and so
+        # does this. Without the test, every result over the size
+        # floor went out, including the ones whose subagent opening and
+        # dispatch turn cost more than carrying them would have.
+        # A restart ends the carry, so under a split regime the horizon
+        # is the turns left before the next one, not in the session.
+        horizon = self.main_left[i]
+        if self.regime.split_turns:
+            horizon = min(horizon, self.regime.split_turns - 1 - self.since)
+        if today:
+            fills = bisect_right(
+                self.grown, self.grown[self.n_main] + self.regime.compact_at - ctx)
+            horizon = min(horizon, max(0, fills - 1 - self.n_main))
+        # Carry priced the way this replay charges it, off the turn's
+        # own bill: its write cost per admitted token and its read cost
+        # per carried token. List rates here and recorded costs below
+        # disagree, and a gate that disagrees with the accounting it
+        # gates admits delegations the accounting then scores as losses.
+        w_tok = st.write_cost / st.adm if st.adm else main_r.cache_write / M
+        r_tok = ((st.read_cost + st.rebuild_cost) / st.real_ctx if st.real_ctx
+                 else main_r.cache_read / M)
+        per_token = w_tok + r_tok * horizon
+        cost_out = (run + overhead + summary * per_token
+                    + self.regime.p_fail * (redo + overhead))
+        if not cost_out < tool_part * per_token:
+            return None
+        if self.regime.right_size:
+            self.res.by_tier[tier.name] = self.res.by_tier.get(tier.name, 0) + 1
+        self.res.sub_run += run
+        self.res.sub_escalation += self.regime.p_fail * (redo + overhead)
+        self.res.dispatch += overhead
+        self.res.delegated += 1
+        self.res.delegated_tokens += tool_part
+        return summary
+
+    def _kept(self, i: int, st: Step, ctx: float, raw: int, keep_out: float,
+              today: bool) -> float:
+        """Tokens this turn admits, of the `raw` it admitted."""
+        regime = self.regime
+        # Terseness and effort both attack assistant output and compose
+        # on it; tool discipline attacks the other half. Neither reaches
+        # the other's half, which is the whole reason the split is
+        # measured rather than assumed.
+        share = self.shared.output_share
+        keep_adm = share * keep_out + (1.0 - share) * (1.0 - regime.tool_discipline)
+        # Only a tool result can be sent elsewhere, and only from the main
+        # chain. The model's own output stays where it was written, on the
+        # model that wrote it, and keeps its terseness and effort scaling.
+        tool_part = min(raw, st.tool_part)
+        if regime.delegate_above is None or st.side or tool_part < regime.delegate_above:
+            return raw * keep_adm
+        if self.floor:
+            return min(raw * keep_adm, max(1, int(tool_part * regime.summary_ratio))
+                       + (raw - tool_part) * keep_out)
+        summary = self._delegated(i, st, ctx, tool_part, today)
+        if summary is None:
+            return raw * keep_adm
+        return float(summary) + (raw - tool_part) * keep_out
+
+    def _packed(self, st: Step, ctx: float, kept: float, cheap: str | None,
+                today: bool) -> tuple[float, float, float]:
+        """The context after a compaction this turn needs, and its cost on each model."""
+        packed = packed_cheap = 0.0
+        if today and self.floor:
+            # Never below what a compaction leaves, and nothing paid for it.
+            ctx = min(ctx, float(max(0, self.kept_now - self.trim)))
+        elif (today and ctx + kept > self.regime.compact_at
+                and ctx > self.kept_now + COMPACT_REFILL):
+            left = max(0, self.kept_now - (0 if st.side else self.trim))
+            if self.refills[st.chain]:
+                self.refills[st.chain] -= 1
+            else:
+                left += COMPACT_REFILL
+            packed = packed_cheap = (ctx * st.read_rate + COMPACT_SUMMARY * st.out_rate
+                                     + left * st.write_rate) / M
+            if cheap and cheap != st.model and fits(cheap, int(ctx)):
+                cr = _swapped_rates(st, cheap, int(ctx))
+                packed_cheap = (ctx * cr.cache_read + COMPACT_SUMMARY * cr.out
+                                + left * cr.cache_write) / M
+            self.res.compactions += 1
+            ctx = float(left)
+        return ctx, packed, packed_cheap
+
+    def _bill(self, st: Step, ctx: float, kept: float, raw: int, keep_out: float,
+              cheap: str | None, today: bool, skip: bool,
+              packed: float, packed_cheap: float) -> None:
+        """Price one turn at the context the regime leaves it.
+
+        Rebuilding the input side from first principles -- context at the
+        cache-read rate plus admissions at the write rate -- missed the
+        measured total by 22%, because a real turn's uncached / read /
+        written split is not recoverable from the context size alone. It
+        does not have to be, as long as the recorded number is scaled by
+        the right quantity: reads and uncached input by how much context
+        the regime left this turn carrying, writes by how much of the
+        admission it kept.
+
+        Scaling both by context was wrong in a way that only showed up at
+        the extremes, which is where the recommendations live. Splitting
+        every 19 turns cuts carried context ~12x; it does not cut what the
+        session writes at all, because the same content is still admitted,
+        just into a shorter-lived context. Charging writes as if they had
+        fallen 12x too made restarts look free a second time over.
+        """
+        scale = (ctx / st.real_ctx) if st.real_ctx else 1.0
+        kept_frac = (kept / raw) if raw else 1.0
+        in_cost = ((st.read_cost + st.rebuild_cost) * scale
+                   + st.write_cost * kept_frac)
+        if skip:
+            # Its rebuild was the compaction. Without one it is a cache read.
+            st = replace(st, read_cost=st.real_ctx * st.read_rate / M,
+                         uncached_cost=0.0, rebuild_cost=0.0, write_cost=0.0)
+            in_cost = st.read_cost * scale
+        out_cost = st.out_cost * keep_out
+
+        # Running the session on a cheaper model is a pure rate substitution
+        # on the recorded accounting -- no cache rebuild, because there was
+        # never a prefix on the expensive model to lose. It only applies to
+        # turns the cheaper model could actually have held.
+        # A subagent has its own lever, settled for the whole run once the
+        # session ends. Deciding by turn moved a run back to the dear model
+        # when it outgrew the cheap one, with no cache rebuild charged.
+        if (cheap and cheap != st.model
+                and st.inp > 0 and st.out_rate > 0
+                and fits(cheap, int(ctx if today else max(ctx, st.real_ctx)))):
+            # Both rates strictly positive: the substitution below is a
+            # ratio, and a turn recorded on a free endpoint (the catalog
+            # carries sixteen) has a rate of zero on one or both sides.
+            cr = _swapped_rates(st, cheap, int(ctx))
+            in_new = swapped_input(st, cr, context_scale=scale, kept_frac=kept_frac)
+            in_new += packed_cheap
+            in_cost += packed
+            out_new = out_cost * (cr.out / st.out_rate)
+            if st.side:
+                run = self.runs.setdefault(st.chain, [0.0, 0.0, True])
+                run[0] += in_cost + out_cost
+                run[1] += in_new + out_new
+            elif self.floor:
+                self.res.main_input += min(in_cost + out_cost, in_new + out_new)
+            else:
+                self.res.main_input += in_new
+                self.res.main_out += out_new
+                self.res.session_rework += self.regime.session_rework * (in_cost + out_cost)
+                self.res.reprised += 1
+        elif st.side:
+            run = self.runs.setdefault(st.chain, [0.0, 0.0, True])
+            run[0] += in_cost + out_cost + packed
+            run[1] += in_cost + out_cost + packed
+            # Already on the cheap model, or free: nothing stops the run.
+            # Too big for it: the run stays where it was.
+            if cheap and cheap != st.model and not fits(
+                    cheap, int(ctx if today else max(ctx, st.real_ctx))):
+                run[2] = False
+        else:
+            self.res.main_input += in_cost + packed
+            self.res.main_out += out_cost
+
+    def turn(self, i: int, st: Step) -> None:
+        regime, res = self.regime, self.res
+        res.turns += 1
+        keep_out = (1.0 - regime.terseness) * st.effort_keep.get(regime.effort, 1.0)
+        # A subagent opens at the size it was recorded opening at.
+        ctx = self.ctxs.get(st.chain, float(st.real_ctx))
+        self.n_main += not st.side
+        self.since += not st.side
+        cheap = regime.subagent_model if st.side else regime.session_model
+        if st.pinned or (st.side and regime.subagent_default_only and not st.default):
+            cheap = None
+        today = bool(self.kept_now) and self._compacts(st, ctx)
+        ctx, skip = self._dropped(i, st, ctx, today)
+        if self._restarts(st, ctx):
+            ctx = self._restarted(st, cheap)
+
+        raw = st.adm
+        if regime.refuse_duplicates:
+            # A refusal is a deletion, not a compression: the call does not
+            # run, so the tokens are never written and never carried. That
+            # is why it is subtracted before the delegation gate rather
+            # than folded into `tool_discipline`, which scales what is
+            # admitted rather than removing a measured part of it.
+            raw = max(0, raw - st.dup)
+            res.refused_tokens += st.dup
+        res.admitted_tokens += raw
+        kept = self._kept(i, st, ctx, raw, keep_out, today)
+        # Admit before pricing. `adm[i]` is the growth that happened
+        # *between* the previous turn and this one, so it is already in the
+        # context this turn has to read; charging it from the next turn
+        # onward under-prices every turn by one admission.
+        ctx, packed, packed_cheap = self._packed(st, ctx, kept, cheap, today)
+        ctx += kept
+        self.ctxs[st.chain] = ctx
+        self._bill(st, ctx, kept, raw, keep_out, cheap, today, skip, packed, packed_cheap)
+
+    def settle(self) -> None:
+        """Book the subagents' runs, each where the regime leaves it."""
+        for was, now, whole in self.runs.values():
+            redo = 0.0 if self.floor or now >= was else self.regime.p_fail * was
+            # Chosen run by run, only the ones that pay are moved. A default
+            # moves them all, including any it makes dearer.
+            if whole and (now + redo < was or self.regime.subagent_default_only):
+                self.res.agent_run += now
+                self.res.agent_rework += redo
+            else:
+                self.res.agent_run += was
+
+
 def replay(sessions, regime: Regime, *, output_share: float = DEFAULT_OUTPUT_SHARE,
-           on: date | None = None) -> Result:
+           on: date | None = None, floor: bool = False) -> Result:
     """Re-price every recorded turn under `regime`.
 
     `sessions` may be a session dict or the output of `prepare()`; callers that
@@ -428,224 +952,37 @@ def replay(sessions, regime: Regime, *, output_share: float = DEFAULT_OUTPUT_SHA
     module, and the report prints it next to the row rather than burying it.
     """
     prepared = sessions if isinstance(sessions, list) else prepare(sessions, on)
-    res = Result(regime=regime)
-    models = ladder_models()          # once: it cannot change inside a replay
-    t2m = models[Tier.T2.name]
-    cheap = regime.session_model
-    keep_out = (1.0 - regime.terseness) * regime.effort_mult
-    keep_adm = output_share * keep_out + (1.0 - output_share) * (1.0 - regime.tool_discipline)
-
+    shared = _Shared(regime, Result(regime=regime), output_share, floor,
+                     prepared.kept if isinstance(prepared, Today) else None, ladder_models())
     for start_ctx, floor_ctx, steps in prepared:
-        # What trimming the prefix removes from every context this session
-        # carries: the part of its smallest context above the target.
-        trim = (max(0, floor_ctx - regime.prefix_tokens)
-                if regime.prefix_tokens is not None else 0)
-        ctx, real_prev = float(start_ctx - trim), 0
-        # What re-opening this session costs, taken from what opening it cost.
-        # `steps[0].in_cost` is the recorded bill for the turn that established
-        # this session's prefix -- mostly a cache read of a floor that other
-        # sessions had already made resident. Assuming a rebuild instead
-        # over-states it ~3x; assuming zero, which is what this replay used to
-        # do, under-states it by all of it.
-        reopen = steps[0].in_cost if steps else 0.0
-        if trim and start_ctx:
-            reopen *= (start_ctx - trim) / start_ctx
-        # Main-chain turns still to come after each step: how many times an
-        # admission would be re-read. This is the session's real horizon, which
-        # the guard only estimates, so the delegation gate below decides with
-        # hindsight -- an upper bound on what the hook achieves, never a floor.
-        # A compaction ends the carry too -- it keeps a few percent of the
-        # context -- so the count stops at the next main-chain turn whose
-        # context fell below half the one before it.
-        cut = [False] * len(steps)
-        last = None
-        for j, sj in enumerate(steps):
-            if sj.side:
-                continue
-            if last is not None and sj.real_ctx < 0.5 * steps[last].real_ctx:
-                cut[j] = True
-            last = j
-        main_left, left = [0] * len(steps), 0
-        for j in range(len(steps) - 1, -1, -1):
-            main_left[j] = left
-            if steps[j].side:
-                continue
-            left = 0 if cut[j] else left + 1
+        session = _Replayed(shared, start_ctx, floor_ctx, steps)
         for i, st in enumerate(steps):
-            res.turns += 1
-
-            # The session compacted: it dropped a share of its context, so the
-            # replay drops the same share. Without this the simulated context
-            # runs away from the real one and every later turn is priced against
-            # a conversation that never existed.
-            if real_prev and st.real_ctx < real_prev:
-                ctx *= st.real_ctx / real_prev
-            real_prev = st.real_ctx
-
-            if regime.split_turns and i and i % regime.split_turns == 0:
-                # A fresh session starts at the opening context, not at the
-                # session's smallest context: `floor_ctx` can sit below the
-                # opening on a session that compacted, and a restart cannot
-                # open smaller than an opening. It also has to be told what the
-                # last one knew, which is written in at the cache-write rate.
-                handoff = regime.handoff_tokens
-                ctx = float(max(start_ctx, floor_ctx) + handoff - trim)
-                cost = reopen + handoff * Rates.for_model(
-                    st.model, ttl=st.ttl, on=st.on).cache_write / M
-                if (cheap and cheap != st.model and not st.side and st.inp > 0
-                        and fits(cheap, int(ctx))):
-                    # `st.inp > 0`: the catalog carries free endpoints, and a
-                    # recorded turn on one has an input rate of zero. Rescaling
-                    # by a ratio of rates divides by it. The opening is
-                    # re-priced part by part, like every other turn below.
-                    s0 = steps[0]
-                    cost = (swapped_input(s0, cheap, context_scale=1.0, kept_frac=1.0)
-                            if s0.model == st.model else reopen * rate(cheap, st.on).inp / st.inp)
-                    cost += handoff * Rates.for_model(cheap, ttl=st.ttl,
-                                                      on=st.on).cache_write / M
-                res.restart += cost
-                res.restarts += 1
-
-            raw = st.adm
-            if regime.refuse_duplicates:
-                # A refusal is a deletion, not a compression: the call does not
-                # run, so the tokens are never written and never carried. That
-                # is why it is subtracted before the delegation gate rather
-                # than folded into `tool_discipline`, which scales what is
-                # admitted rather than removing a measured part of it.
-                raw = max(0, raw - st.dup)
-                res.refused_tokens += st.dup
-            res.admitted_tokens += raw
-
-            # Only a tool result can be sent elsewhere, and only from the main
-            # chain. The model's own output stays where it was written, on the
-            # model that wrote it, and keeps its terseness and effort scaling.
-            tool_part = min(raw, st.tool_part)
-            gate = (regime.delegate_above is not None and not st.side
-                    and tool_part >= regime.delegate_above)
-            if gate:
-                summary = max(1, int(tool_part * regime.summary_ratio))
-                main_r = Rates.for_model(st.model, ttl=st.ttl, on=st.on)
-                overhead = ctx * main_r.cache_read / M
-                if regime.right_size:
-                    tier = cheapest_tier(tool_part, summary, p_fail=regime.p_fail,
-                                         overhead=overhead, on=st.on, models=models)
-                    sub_model = models[tier.name]
-                else:
-                    sub_model = regime.sub_model
-                redo = sub_run_cost(t2m, min(tool_part, context_window(t2m, tool_part)),
-                                    summary, st.on)
-                run = sub_run_cost(sub_model, tool_part, summary, st.on)
-                # The guard delegates only what is cheaper delegated, and so
-                # does this. Without the test, every result over the size
-                # floor went out, including the ones whose subagent opening and
-                # dispatch turn cost more than carrying them would have.
-                # A restart ends the carry, so under a split regime the horizon
-                # is the turns left before the next one, not in the session.
-                horizon = main_left[i]
-                if regime.split_turns:
-                    horizon = min(horizon, regime.split_turns - 1 - i % regime.split_turns)
-                # Carry priced the way this replay charges it, off the turn's
-                # own bill: its write cost per admitted token and its read cost
-                # per carried token. List rates here and recorded costs below
-                # disagree, and a gate that disagrees with the accounting it
-                # gates admits delegations the accounting then scores as losses.
-                w_tok = st.write_cost / st.adm if st.adm else main_r.cache_write / M
-                r_tok = ((st.read_cost + st.rebuild_cost) / st.real_ctx if st.real_ctx
-                         else main_r.cache_read / M)
-                per_token = w_tok + r_tok * horizon
-                cost_out = (run + overhead + summary * per_token
-                            + regime.p_fail * (redo + overhead))
-                gate = cost_out < tool_part * per_token
-            if gate:
-                if regime.right_size:
-                    res.by_tier[tier.name] = res.by_tier.get(tier.name, 0) + 1
-                res.sub_run += run
-                res.sub_escalation += regime.p_fail * (redo + overhead)
-                res.dispatch += overhead
-                res.delegated += 1
-                res.delegated_tokens += tool_part
-                kept = float(summary) + (raw - tool_part) * keep_out
-                out_mult = keep_out
-            else:
-                # Terseness and effort both attack assistant output and compose
-                # on it; tool discipline attacks the other half. Neither reaches
-                # the other's half, which is the whole reason the split is
-                # measured rather than assumed.
-                kept = raw * keep_adm
-                out_mult = keep_out
-
-            # Admit before pricing. `adm[i]` is the growth that happened
-            # *between* the previous turn and this one, so it is already in the
-            # context this turn has to read; charging it from the next turn
-            # onward under-prices every turn by one admission.
-            ctx += kept
-
-            # Price the input side off what this turn ACTUALLY cost, scaling
-            # each half by the thing that drives it.
-            #
-            # Rebuilding the input side from first principles -- context at the
-            # cache-read rate plus admissions at the write rate -- missed the
-            # measured total by 22%, because a real turn's uncached / read /
-            # written split is not recoverable from the context size alone. It
-            # does not have to be, as long as the recorded number is scaled by
-            # the right quantity: reads and uncached input by how much context
-            # the regime left this turn carrying, writes by how much of the
-            # admission it kept.
-            #
-            # Scaling both by context was wrong in a way that only showed up at
-            # the extremes, which is where the recommendations live. Splitting
-            # every 19 turns cuts carried context ~12x; it does not cut what the
-            # session writes at all, because the same content is still admitted,
-            # just into a shorter-lived context. Charging writes as if they had
-            # fallen 12x too made restarts look free a second time over.
-            scale = (ctx / st.real_ctx) if st.real_ctx else 1.0
-            kept_frac = (kept / raw) if raw else 1.0
-            in_cost = ((st.read_cost + st.rebuild_cost) * scale
-                       + st.write_cost * kept_frac)
-            out_cost = st.out_cost * out_mult
-
-            # Running the session on a cheaper model is a pure rate substitution
-            # on the recorded accounting -- no cache rebuild, because there was
-            # never a prefix on the expensive model to lose. It only applies to
-            # turns the cheaper model could actually have held.
-            # Main chain only: a subagent's turns run on the model its tier
-            # names, not the session's, and swapping them put Haiku subagent
-            # turns on Opus rates the moment the session model was Opus 5.5.
-            if (cheap and cheap != st.model and not st.side
-                    and st.inp > 0 and st.out_rate > 0
-                    and fits(cheap, int(max(ctx, st.real_ctx)))):
-                # Both rates strictly positive: the substitution below is a
-                # ratio, and a turn recorded on a free endpoint (the catalog
-                # carries sixteen) has a rate of zero on one or both sides.
-                cr = rate(cheap, st.on)
-                res.main_input += swapped_input(st, cheap, context_scale=scale,
-                                                kept_frac=kept_frac)
-                res.main_out += out_cost * (cr.out / st.out_rate)
-                res.session_rework += regime.session_rework * (in_cost + out_cost)
-                res.reprised += 1
-            else:
-                res.main_input += in_cost
-                res.main_out += out_cost
-    return res
+            session.turn(i, st)
+        session.settle()
+    return shared.res
 
 
 # The regimes the report walks through, each one adding a single lever to the
 # one above it. Cumulative on purpose: the levers are substitutes, so quoting
 # them independently and adding them up double-counts the same pool.
-def ladder(delegate_above: int = 5_000, split_turns: int = 300,
-           effort: str = "medium", session_model: str = "claude-sonnet-5",
+def ladder(delegate_above: int | None = 5_000, split_turns: int = 300,
+           effort: str = "medium", session_model: str = CURRENT["sonnet"],
            session_rework: float = 0.20,
            handoff_tokens: int = DEFAULT_HANDOFF,
-           prefix_tokens: int | None = None) -> list[Regime]:
+           prefix_tokens: int | None = None,
+           main_model: str = CURRENT["opus"],
+           subagent_model: str = CURRENT["sonnet"]) -> list[Regime]:
     steps = [Regime()]
     # Placement first, price second, and deliberately in that order: the first
     # row delegates to the model the session was already on, so it measures the
     # value of moving the read out of context with the model held fixed. Only
     # then does right-sizing get to claim what choosing the tier is worth.
-    steps.append(replace(steps[-1], label=f"delegate reads over {delegate_above:,} tok",
+    # None is `recommended_threshold` finding that delegating never pays.
+    what = ("delegate no reads: it never pays here" if delegate_above is None
+            else f"delegate reads over {delegate_above:,} tok")
+    steps.append(replace(steps[-1], label=what,
                          delegate_above=delegate_above, right_size=False,
-                         sub_model="claude-opus-5"))
+                         sub_model=main_model))
     steps.append(replace(steps[-1], label="+ right-size the subagent",
                          right_size=True))
     steps.append(replace(steps[-1], label=f"+ split sessions at {split_turns} turns",
@@ -654,12 +991,14 @@ def ladder(delegate_above: int = 5_000, split_turns: int = 300,
         steps.append(replace(steps[-1],
                              label=f"+ trim the loaded prefix to {prefix_tokens:,} tok",
                              prefix_tokens=prefix_tokens))
-    steps.append(replace(steps[-1], label=f"+ effort high -> {effort}", effort=effort))
+    steps.append(replace(steps[-1], label=f"+ effort down to {effort}", effort=effort))
     steps.append(replace(steps[-1], label="+ 30% terser, 40% less tool output",
                          terseness=0.30, tool_discipline=0.40))
     steps.append(replace(steps[-1],
                          label=f"+ start sessions on {session_model}",
                          session_model=session_model, session_rework=session_rework))
+    steps.append(replace(steps[-1], label=f"+ run subagents on {subagent_model}",
+                         subagent_model=subagent_model))
     return steps
 
 
@@ -677,7 +1016,7 @@ def frontier(delegate_above: int = 1_000, split_turns: int = 15) -> Regime:
         label="everything, at the end of its range",
         delegate_above=delegate_above, split_turns=split_turns, effort="low",
         terseness=0.50, tool_discipline=0.60, right_size=True,
-        session_model="claude-sonnet-5",
+        session_model=CURRENT["sonnet"], subagent_model=CURRENT["sonnet"],
     )
 
 
@@ -687,7 +1026,7 @@ def dominant_model(sessions) -> str:
     for s in sessions.values():
         for t in s.turns:
             spend[t.model] = spend.get(t.model, 0.0) + t.cost()
-    return max(spend, key=spend.get) if spend else "claude-opus-5"
+    return max(spend, key=spend.get) if spend else _settings.session_model()
 
 
 def recommended_cadence(sessions, *, handoff_tokens: int = DEFAULT_HANDOFF,
@@ -714,13 +1053,14 @@ def recommended_cadence(sessions, *, handoff_tokens: int = DEFAULT_HANDOFF,
     op = measure(sessions)
     c = Carry.measure(sessions)
     model = model or dominant_model(sessions)
+    mult = c.mult_for(model, on)
     k, _at_k, _never = cadence(op, model=model, growth=max(1.0, c.growth),
-                             read_mult=c.read_mult, handoff_tokens=handoff_tokens,
+                             read_mult=mult, handoff_tokens=handoff_tokens,
                              observed_turns=weighted_median_turns(sessions), on=on)
     basis = "measured" if op.measured else "prior (no openings to measure)"
     why = (f"{k:,} turns: k* = sqrt(2W/(m*r*g)) at a ${op.cost(model, handoff_tokens=handoff_tokens, on=on):,.4f} "
            f"restart [{basis}], {c.growth:,.0f} tok/turn of growth and a "
-           f"{c.read_mult:.3f}x re-read multiplier")
+           f"{mult:.3f}x re-read multiplier")
     return k, op, why
 
 
@@ -759,7 +1099,7 @@ def recommended_threshold(sessions, *, split_turns: int | None = None,
     horizon = max(1, turns // 2)
     # If a delegated step fails, the main session re-reads its context to redo
     # the work. Priced off the floor, which is the part a restart cannot avoid.
-    overhead = op.floor_tokens * c.read_mult * rate(model, on).inp / M
+    overhead = op.floor_tokens * c.mult_for(model, on) * rate(model, on).inp / M
     x, why = delegate_threshold(main_model=model,
                                 sub_model=sub_model or _settings.sub_model(),
                                 remaining_turns=horizon, carry=c, p_redo=p_fail,
@@ -773,12 +1113,13 @@ def recommended_threshold(sessions, *, split_turns: int | None = None,
 
 def report(root: Path | str = DEFAULT_ROOT, *, target: float = 10.0,
            delegate_above: int | None = None, split_turns: int | None = None,
-           effort: str = "medium", session_model: str = "claude-sonnet-5",
+           effort: str = "medium", session_model: str = CURRENT["sonnet"],
            session_rework: float = 0.20, handoff_tokens: int = DEFAULT_HANDOFF,
-           prefix_tokens: int | None = None, on: date | None = None) -> int:
+           prefix_tokens: int | None = None, on: date | None = None,
+           subagent_model: str = CURRENT["sonnet"]) -> int:
     from adder.measure.spend.debt import output_share_of_growth
 
-    sessions = load_sessions(root, use_cache=True)
+    sessions = load_named(root, use_cache=True)
     measured = sum(s.cost_on(on) for s in sessions.values())
     if not measured:
         from adder.core.trace import unread_count
@@ -789,7 +1130,9 @@ def report(root: Path | str = DEFAULT_ROOT, *, target: float = 10.0,
         return 1
 
     share = output_share_of_growth(sessions)
-    prepared = prepare(sessions, on)
+    recorded = prepare(sessions, on)
+    as_run = replay(recorded, Regime(), on=on).total
+    prepared = as_today(recorded, sessions)
     # The cadence is solved from this workload unless the caller names one.
     cadence_note = ""
     if split_turns is None:
@@ -800,15 +1143,18 @@ def report(root: Path | str = DEFAULT_ROOT, *, target: float = 10.0,
         delegate_above, threshold_note = recommended_threshold(
             sessions, split_turns=split_turns, on=on)
     steps = ladder(delegate_above, split_turns, effort, session_model,
-                   session_rework, handoff_tokens, prefix_tokens)
+                   session_rework, handoff_tokens, prefix_tokens,
+                   main_model=dominant_model(sessions), subagent_model=subagent_model)
     results = [replay(prepared, r, output_share=share, on=on) for r in steps]
     base = results[0]
 
-    residual = (base.total - measured) / measured if measured else 0.0
+    residual = (as_run - measured) / measured if measured else 0.0
     print(f"\n  Measured spend            ${measured:>10,.0f}   "
           f"{base.turns:,} turns, {len(sessions)} sessions")
-    print(f"  Replay of the same turns  ${base.total:>10,.0f}   "
-          f"residual {residual:+.1%} -- everything below is relative to this")
+    print(f"  Replay of the same turns  ${as_run:>10,.0f}   residual {residual:+.1%}")
+    print(f"  On today's Claude Code    ${base.total:>10,.0f}   compacting near 400K, as it "
+          "does by default now;")
+    print("  everything below is relative to this")
     if abs(residual) > 0.25:
         print("  ! the replay does not reproduce the measured total closely enough;")
         print("    treat the multiples below as illustrative, not as a quote")
@@ -829,7 +1175,8 @@ def report(root: Path | str = DEFAULT_ROOT, *, target: float = 10.0,
     for res in results:
         mult = base.total / res.total if res.total else float("inf")
         dele = f"{res.delegated_share:.0%}" if res.regime.delegate_above else "-"
-        print(f"  {res.regime.label:<42}${res.total:>10,.0f}{mult:>12.1f}x{dele:>12}")
+        label = "today's Claude Code" if res is base else res.regime.label
+        print(f"  {label:<42}${res.total:>10,.0f}{mult:>12.1f}x{dele:>12}")
 
     best = results[-1]
     if best.delegated_share > 0.75:
@@ -873,6 +1220,10 @@ def report(root: Path | str = DEFAULT_ROOT, *, target: float = 10.0,
         ("carrying the main context", best.main_input,
          "what is left of the pool after splitting and delegation"),
         ("main-session output", best.main_out, "generation, at the session model's rate"),
+        ("the subagents you already run", best.agent_run,
+         f"on {best.regime.subagent_model or 'the models they were recorded on'}"),
+        ("redoing what they get wrong", best.agent_rework,
+         f"at p_fail {best.regime.p_fail:.0%}, an assumption"),
         ("delegated steps", best.sub_run, "read once, on the tier that fits"),
         ("redoing the ones that fail", best.sub_escalation,
          f"at p_fail {best.regime.p_fail:.0%}"),
@@ -916,7 +1267,9 @@ GRID: dict[str, list[tuple[object, int]]] = {
                     (25, 8), (15, 10)],
     "effort": [(None, 0), ("medium", 1), ("low", 3)],
     "writing": [((0.0, 0.0), 0), ((0.20, 0.30), 1), ((0.30, 0.40), 2), ((0.50, 0.60), 4)],
-    "session_model": [(None, 0), ("claude-sonnet-5", 2)],
+    # (session, subagents). Subagents move first: nobody is talking to one.
+    "models": [((None, None), 0), ((None, CURRENT["sonnet"]), 1),
+               ((CURRENT["sonnet"], CURRENT["sonnet"]), 3)],
 }
 
 
@@ -927,14 +1280,34 @@ def _candidates() -> list[tuple[int, dict]]:
         for sp, ss in GRID["split_turns"]:
             for ef, se in GRID["effort"]:
                 for (te, td), sw in GRID["writing"]:
-                    for sm, sms in GRID["session_model"]:
+                    for (sm, am), sms in GRID["models"]:
                         out.append((sd + ss + se + sw + sms, {
                             "delegate_above": d, "split_turns": sp, "effort": ef,
                             "terseness": te, "tool_discipline": td,
-                            "session_model": sm,
+                            "session_model": sm, "subagent_model": am,
                         }))
     out.sort(key=lambda row: row[0])
     return out
+
+
+def _cheapest_at(sessions, split_turns, delegate_above, output_share: float,
+                 on: date | None) -> float:
+    """A total no grid point at this cadence and threshold can get under.
+
+    `replay(floor=True)`: writing cut hardest, every delegation free, every turn
+    on whichever model is cheaper, nothing redone. Every cost here only rises
+    with context, and that context is the smallest any setting leaves. Replaying
+    the strongest *regime* instead was not a floor: with nothing redone it
+    delegated steps that are cheaper kept. A target out of reach used to be
+    answered by replaying all of the grid: 24 minutes on 540K turns.
+    """
+    hard = GRID["writing"][-1][0]
+    sm, am = GRID["models"][-1][0]
+    return replay(sessions, Regime(
+        split_turns=split_turns, delegate_above=delegate_above,
+        effort=GRID["effort"][-1][0], terseness=hard[0], tool_discipline=hard[1],
+        session_model=sm, subagent_model=am),
+        output_share=output_share, on=on, floor=True).total
 
 
 def solve(sessions, *, target: float, baseline: float, output_share: float,
@@ -961,7 +1334,13 @@ def solve(sessions, *, target: float, baseline: float, output_share: float,
     need = baseline / target
     best: tuple[Regime, Result, int] | None = None
     current = None
+    reach: dict[tuple, float] = {}
     for severity, params in _candidates():
+        at = (params["split_turns"], params["delegate_above"])
+        if at not in reach:
+            reach[at] = _cheapest_at(sessions, *at, output_share, on)
+        if reach[at] > need * (1 + 1e-9):
+            continue
         if best is not None and severity > current:
             break                      # a harsher level cannot improve on a hit
         current = severity
@@ -1011,7 +1390,7 @@ def _target_verdict(sessions, base: Result, best: Result, share: float,
     if reg is None:
         edge = replay(sessions, frontier(), output_share=share, on=on)
         edge_mult = base.total / edge.total if edge.total else float("inf")
-        floor = edge.main_out + edge.sub_run
+        floor = edge.main_out + edge.sub_run + edge.agent_run
         print(f"  Nothing on the grid reaches it. The hardest setting of every "
               f"lever reaches {edge_mult:.1f}x")
         print(f"  (${edge.total:,.0f}), of which ${floor:,.0f} is work that has to "
@@ -1034,6 +1413,8 @@ def _describe(r: Regime) -> str:
     bits = []
     if r.session_model:
         bits.append(f"start sessions on {r.session_model}")
+    if r.subagent_model:
+        bits.append(f"run subagents on {r.subagent_model}")
     if r.delegate_above:
         bits.append(f"delegate anything over {r.delegate_above:,} tok")
     if r.split_turns:
@@ -1058,14 +1439,16 @@ def _json_report(a) -> int:
 
     from adder.measure.spend.debt import output_share_of_growth
 
-    sessions = load_sessions(a.root, use_cache=True)
+    sessions = load_named(a.root, use_cache=True)
     measured = sum(s.cost_on() for s in sessions.values())
     if not measured:
         print(json.dumps({"error": "no priced turns", "root": a.root}))
         return 1
     share = output_share_of_growth(sessions)
 
-    prepared = prepare(sessions)
+    recorded = prepare(sessions)
+    as_run = replay(recorded, Regime()).total
+    prepared = as_today(recorded, sessions)
     split_turns, cadence_note = a.split_turns, ""
     if split_turns is None:
         split_turns, _opening, cadence_note = recommended_cadence(
@@ -1076,7 +1459,8 @@ def _json_report(a) -> int:
             sessions, split_turns=split_turns)
 
     steps = ladder(delegate_above, split_turns, a.effort, a.session_model,
-                   a.session_rework, a.handoff, a.prefix)
+                   a.session_rework, a.handoff, a.prefix,
+                   main_model=dominant_model(sessions), subagent_model=a.subagent_model)
     results = [replay(prepared, r, output_share=share) for r in steps]
     base, result = results[0], results[-1]
     solved, solved_res, severity = solve(
@@ -1090,6 +1474,8 @@ def _json_report(a) -> int:
             "main_out": round(r.main_out, 4),
             "sub_run": round(r.sub_run, 4),
             "sub_escalation": round(r.sub_escalation, 4),
+            "agent_run": round(r.agent_run, 4),
+            "agent_rework": round(r.agent_rework, 4),
             "dispatch": round(r.dispatch, 4),
             "session_rework": round(r.session_rework, 4),
             "restart": round(r.restart, 4),
@@ -1101,8 +1487,9 @@ def _json_report(a) -> int:
 
     print(json.dumps({
         "measured": round(measured, 4),
-        "replay_residual": (round((base.total - measured) / measured, 5)
+        "replay_residual": (round((as_run - measured) / measured, 5)
                             if measured else None),
+        "as_run": round(as_run, 4),
         "output_share_of_growth": round(share, 5),
         "target": a.target,
         "delegate_above": delegate_above,
@@ -1146,8 +1533,10 @@ def main(argv: list[str] | None = None) -> int:
                     help=f"tokens a restarted session has to be told "
                          f"(default: {DEFAULT_HANDOFF})")
     ap.add_argument("--effort", default="medium", choices=sorted(EFFORT_OUTPUT_MULT))
-    ap.add_argument("--session-model", default="claude-sonnet-5",
-                    help="model to start sessions on (default: claude-sonnet-5)")
+    ap.add_argument("--session-model", default=CURRENT["sonnet"],
+                    help="model to start sessions on (default: %(default)s)")
+    ap.add_argument("--subagent-model", default=CURRENT["sonnet"],
+                    help="model to run the recorded subagents on (default: %(default)s)")
     ap.add_argument("--session-rework", type=float, default=0.20, metavar="F",
                     help="modelled share of the session redone on the original "
                          "model (default: 0.20)")
@@ -1168,7 +1557,7 @@ def main(argv: list[str] | None = None) -> int:
                 split_turns=a.split_turns, effort=a.effort,
                 handoff_tokens=a.handoff,
                 session_model=a.session_model, session_rework=a.session_rework,
-                prefix_tokens=a.prefix)
+                prefix_tokens=a.prefix, subagent_model=a.subagent_model)
     print()
     return rc
 

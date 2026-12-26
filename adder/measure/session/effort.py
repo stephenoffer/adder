@@ -34,6 +34,7 @@ output is "no fit available, priors retained", and that is what it prints.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -85,6 +86,8 @@ class Level:
 class Fit:
     levels: dict[str, Level] = field(default_factory=dict)
     unlabelled: int = 0
+    model: str = ""         # the one model the levels were compared on
+    others: int = 0         # labelled turns on any other
 
     @property
     def base(self) -> Level | None:
@@ -118,6 +121,20 @@ class Fit:
             out[name] = self.levels[name].mean_out / base.mean_out
         return out
 
+    def keep(self, level: str, to: str) -> float:
+        """Share of a `level` turn's output that would still be written at `to`.
+
+        The larger of the prior's answer and this history's, so the saving is the
+        smaller of the two. 1.0 where `to` is no lower.
+        """
+        prior = EFFORT_OUTPUT_MULT
+        if level not in prior or prior[to] >= prior[level]:
+            return 1.0
+        was, now = self.levels.get(level), self.levels.get(to)
+        seen = (now.mean_out / was.mean_out
+                if was and now and was.enough and now.enough and was.mean_out else 0.0)
+        return min(1.0, max(prior[to] / prior[level], seen))
+
     def drift(self) -> dict[str, tuple[float, float]]:
         """`{level: (prior, measured)}` for every level that was actually fitted."""
         fitted = self.multipliers()
@@ -135,12 +152,24 @@ def fit(sessions: dict[str, Session], on: date | None = None) -> Fit:
     of a model ratio, and the module's own worry about confounding is exactly
     this kind of thing. Sidechain turns are counted nowhere rather than counted
     wrongly.
+
+    And one model only, the most used of those that ran at two levels. Pooled, `medium`
+    here was mostly smaller models and `xhigh` all Opus, and the gap between the
+    models was read as the effort's: 41% less output, where Opus 5.5 writes 7%
+    less at medium than it does at xhigh.
     """
-    f = Fit()
-    for s in sessions.values():
-        for t in s.main_turns:
-            if not t.effort:
-                f.unlabelled += 1
+    # Not `main_turns`, which for a session holding nothing but subagents is them.
+    turns = [t for s in sessions.values() for t in s.turns if not t.sidechain]
+    labelled = Counter(t.model for t in turns if t.effort)
+    f = Fit(unlabelled=sum(not t.effort for t in turns))
+    if labelled:
+        # One with two levels to compare, before one with more turns at a single level.
+        by = Counter((t.model, t.effort) for t in turns if t.effort)
+        levels = Counter(m for (m, _), c in by.items() if c >= MIN_TURNS)
+        f.model, n = max(labelled.items(), key=lambda kv: (levels[kv[0]] > 1, kv[1]))
+        f.others = labelled.total() - n
+        for t in turns:
+            if not t.effort or t.model != f.model:
                 continue
             lv = f.levels.get(t.effort)
             if lv is None:
@@ -160,8 +189,11 @@ def report(f: Fit, *, sessions: dict[str, Session] | None = None,
     model = model or _settings.session_model()
     labelled = sum(lv.turns for lv in f.levels.values())
     lines = ["  Reasoning effort: priors vs what was measured", ""]
-    lines.append(f"  {labelled:,} turns carry an effort label; "
+    lines.append(f"  {labelled + f.others:,} turns carry an effort label; "
                  f"{f.unlabelled:,} do not.")
+    if f.others:
+        lines.append(f"  Compared on {f.model} alone ({labelled:,} turns), so a gap "
+                     "between models is not read as effort's.")
     if not f.levels:
         lines.append("")
         lines.append("  No transcript here records an effort level, so the priors in")
@@ -237,10 +269,15 @@ def report(f: Fit, *, sessions: dict[str, Session] | None = None,
                                      to_effort=lo, remaining_turns=remaining,
                                      mult=table_mult, on=on)
             basis = "measured" if {hi, lo} <= fitted else "MODELLED (prior)"
+            # Lower effort does not make a turn write more. Harder work or too few turns
+            # does, and this printed that as what the step costs.
+            if table_mult[lo] >= table_mult[hi]:
+                rows.append([f"{hi} → {lo}", "—", f"none seen: `{lo}` wrote more here"])
+                continue
             rows.append([f"{hi} → {lo}", money(total), basis])
         lines += table(rows, ["step", "$/turn", "multiplier"], align="<><")
         lines.append(f"  At {tokens(out_per_turn)} output per turn, the measured mean.")
-        if any(r[2] != "measured" for r in rows):
+        if any(r[2].startswith("MODELLED") for r in rows):
             lines.append("  MODELLED rows use a cost.EFFORT_OUTPUT_MULT prior for at least")
             lines.append(f"  one end of the step: that level has under {MIN_TURNS} turns here.")
     return "\n".join(lines)

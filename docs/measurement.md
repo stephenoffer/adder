@@ -49,14 +49,14 @@ Re-derived on deduplicated records, context growth splits roughly in half:
 
 | source | share | basis | lever |
 |---|---|---|---|
-| assistant output | **50%** | billed | terseness, effort |
-| tool results | ~26% | estimated | delegation, bounded reads |
-| user messages | ~5% | estimated | — |
+| assistant output | **49%** | billed | terseness, effort |
+| tool results | ~25% | estimated | delegation, bounded reads |
+| user messages | ~7% | estimated | — |
 
 *(The remaining ~19% is tool-result estimation error and injected context:
 read content, not written.)*
 
-`Bash` alone accounts for ~4.1M tokens of admitted context, more than every
+`Bash` alone put ~95M tokens into main contexts here, more than every
 other tool combined. **No writing-style instruction can reach it.** That is why
 the agents carry explicit output-bounding rules (`head`, `wc -l`, `grep -n -m`)
 alongside the terseness rules.

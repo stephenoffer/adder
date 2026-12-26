@@ -15,7 +15,7 @@ Three decisions, each of which is a test:
   `outcomes record` or `export`, which write files; not `models refresh`, the
   one command that opens a socket. A server that could be talked into
   `auto on --yes` would be a second write path, and CLAUDE.md allows one.
-* **Each call is a fresh process.** A tool runs `python -m adder <command>`
+* **Each call is a fresh process.** A tool runs `python -P -m adder <command>`
   with stdin closed and its output captured. In process would be wrong in a
   way no single call shows: `native._latest_model` is memoised for the life of
   the process, so a server started on Monday would go on pricing Tuesday's
@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from adder import __version__
+from adder.util.launch import module_args
 
 # Newest first. A client asking for one of these gets it back; anything else
 # gets the newest, which is what the spec says a server should answer with.
@@ -139,13 +140,13 @@ def run_tool(tool: Tool, args: dict[str, Any], *, timeout: float = TIMEOUT_S) ->
     if bad or missing:
         return (f'invalid arguments: unknown or non-string {sorted(set(bad))}, '
                 f'missing {missing}'), True
-    cmd = [sys.executable, '-m', 'adder', tool.command, *tool.argv(args)]
+    cmd = [sys.executable, *module_args('adder'), tool.command, *tool.argv(args)]
     # The child imports the package this server was imported from, not
     # whichever one its working directory happens to find: from a clone that
     # is the only way it imports at all.
     env = dict(os.environ)
     here = str(Path(__file__).resolve().parents[2])
-    env['PYTHONPATH'] = os.pathsep.join(filter(None, (here, env.get('PYTHONPATH'))))
+    env['PYTHONPATH'] = here      # replaced: an empty entry is the working directory
     try:
         done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, timeout=timeout, check=False, env=env)
@@ -153,13 +154,19 @@ def run_tool(tool: Tool, args: dict[str, Any], *, timeout: float = TIMEOUT_S) ->
         return f'adder {tool.command} took longer than {timeout:.0f}s and was stopped', True
     except OSError as e:
         return f'adder {tool.command} could not start: {e}', True
-    text = done.stdout
+    text, notes = done.stdout, []
     if done.returncode:
         text = ((text + done.stderr).strip()
                 or f'adder {tool.command} exited {done.returncode}')
+    else:
+        # What the total leaves out is part of the answer, and this caller has
+        # no terminal to have seen it on. After the cut, so it survives one.
+        notes = [x for x in done.stderr.splitlines() if x.startswith('adder: ')]
     if len(text) > MAX_CHARS:
         text = (text[:MAX_CHARS] + f'\n\n[cut at {MAX_CHARS:,} characters; narrow it '
                 'with since or project]')
+    if notes:
+        text = '\n'.join([text.rstrip(), '', *notes])
     return text, bool(done.returncode)
 
 
@@ -237,6 +244,21 @@ def _checkout_launcher() -> str | None:
     return str(launcher) if launcher.is_file() else None
 
 
+# Clients with a command that registers a server. It edits their own file, so nothing
+# here has to know where that is or how it is laid out this month.
+# Each form was run against that client's released version: Qwen Code reads a `--` as
+# the command, and Cline without `--yes` opens a wizard.
+_ADD = {
+    'claude': 'claude mcp add adder --',
+    'cline': 'cline mcp add adder --yes --',
+    'copilot': 'copilot mcp add adder --',
+    'kilo': 'kilo mcp add adder --',
+    'opencode': 'opencode mcp add adder --',
+    'qwen': 'qwen mcp add adder',
+}
+CLIENTS = (*_ADD, 'codex', 'crush', 'cursor', 'gemini', 'goose', 'vscode', 'zed')
+
+
 def config_snippet(agent: str, exe: str | None = None) -> str:
     """What to paste into one agent's MCP configuration. Printed, never written."""
     import shutil
@@ -246,17 +268,29 @@ def config_snippet(agent: str, exe: str | None = None) -> str:
     # Absolute, because an agent launching a server does not promise the PATH
     # of the shell that installed it. Without a console script or a checkout
     # launcher, the interpreter running this is the one known to import it.
-    command, args = (exe, ['mcp']) if exe else (sys.executable, ['-m', 'adder', 'mcp'])
-    blob = json.dumps({'mcpServers': {'adder': {'command': command, 'args': args}}},
-                      indent=2)
+    command, args = (exe, ['mcp']) if exe else (
+        sys.executable, [*module_args('adder'), 'mcp'])
+    if agent in _ADD:
+        return f'{_ADD[agent]} {shlex.join([command, *args])}\n'
     if agent == 'codex':
         return ('# ~/.codex/config.toml\n[mcp_servers.adder]\n'
                 f'command = {json.dumps(command)}\nargs = {json.dumps(args)}\n')
-    if agent == 'gemini':
-        return f'// ~/.gemini/settings.json\n{blob}\n'
-    if agent == 'cursor':
-        return f'// ~/.cursor/mcp.json\n{blob}\n'
-    return f"claude mcp add adder -- {shlex.join([command, *args])}\n"
+    if agent == 'goose':
+        # YAML reads a JSON string and a JSON list as they are.
+        return ('# ~/.config/goose/config.yaml\nextensions:\n  adder:\n    name: adder\n'
+                f'    type: stdio\n    enabled: true\n    cmd: {json.dumps(command)}\n'
+                f'    args: {json.dumps(args)}\n    timeout: 300\n')
+    if agent == 'vscode':
+        entry = {'name': 'adder', 'type': 'stdio', 'command': command, 'args': args}
+        return f'code --add-mcp {shlex.quote(json.dumps(entry))}\n'
+    where, key, entry = {
+        'gemini': ('~/.gemini/settings.json', 'mcpServers', {}),
+        'cursor': ('~/.cursor/mcp.json', 'mcpServers', {}),
+        'zed': ("Zed's settings.json (zed: open settings file)", 'context_servers', {}),
+        'crush': ('~/.config/crush/crush.json', 'mcp', {'type': 'stdio'}),
+    }[agent]
+    entry |= {'command': command, 'args': args}
+    return f'// {where}\n{json.dumps({key: {"adder": entry}}, indent=2)}\n'
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -267,9 +301,9 @@ def main(argv: list[str] | None = None) -> int:
         description='Serve the read-only reports as MCP tools over stdio. Your agent '
                     'starts this; you register it once with --print-config.')
     ap.add_argument('--print-config', metavar='AGENT',
-                    choices=('codex', 'gemini', 'cursor', 'claude'),
-                    help='print the config snippet for codex, gemini, cursor or claude, '
-                         'and exit (writes nothing)')
+                    choices=sorted(CLIENTS),
+                    help='print the snippet or command that registers the server with '
+                         f'{", ".join(sorted(CLIENTS))}, and exit (writes nothing)')
     ap.add_argument('--list', action='store_true', help='list the tools served, and exit')
     a = ap.parse_args(argv)
     if a.print_config:

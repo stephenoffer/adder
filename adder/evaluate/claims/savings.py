@@ -32,16 +32,18 @@ Confidence tiers:
 from __future__ import annotations
 
 import textwrap
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 
 from adder.core import settings as _settings
+from adder.core.filters import load_named
 from adder.core.filters import root_of as _root_of
-from adder.core.trace import DEFAULT_ROOT, load_sessions
+from adder.core.trace import DEFAULT_ROOT
+from adder.measure.session.effort import fit
 from adder.measure.spend.agents import runs
 from adder.measure.spend.debt import decompose_read_cost, output_share_of_growth, verbosity_saving
-from adder.pricing.cost import EFFORT_OUTPUT_MULT, turn_cost
+from adder.pricing.cost import EFFORT_OUTPUT_MULT, Rates
 from adder.pricing.registry import fits, rate
 
 M = 1_000_000.0
@@ -56,6 +58,9 @@ class Estimate:
     assumptions: str = ""
     pool_fraction: float = 0.0   # share of the accumulated pool it removes
     generation_saving: float = 0.0
+    pool_overlap: float = 0.0    # dollars of `saving` that come out of that pool too
+    main_only: bool = False      # reaches the main conversation's part of the pool alone
+    subagents: bool = False      # that overlap is with what subagents re-read
 
     def line(self, total: float) -> str:
         pct = f"{100 * self.saving / total:.1f}%" if total else "-"
@@ -133,8 +138,8 @@ def duplicate_reads(sessions, root: Path | str = DEFAULT_ROOT, *,
         f"Skip re-reads of content already in context ({n:,} results)",
         saving,
         "ATTRIBUTED",
-        "per admission: identical results, plus files re-read after the "
-        "session already held them, at the measured carry multiplier",
+        "per admission: identical results, plus lines of a file the same "
+        "context already held, at the measured carry multiplier",
         "result sizes are estimated from characters, and an edit by a peer "
         "process or by `sed -i` is invisible, so this is an upper bound",
         pool_fraction=min(1.0, saving / acc) if acc else 0.0,
@@ -149,14 +154,17 @@ def delegation(sessions, *, delegable_turns: float = 0.25,
     The only lever that reaches BOTH halves of the pool: a subagent's own output
     and everything it reads stay in a context that is discarded. Only the
     summary is admitted.
+
+    Of the main conversation's turns only. Taken over every turn, it moved a quarter of
+    the subagents' own work into subagents again, and that was a third of the pool.
     """
     sub_model = sub_model or _settings.sub_model()
     _, _, accumulated = decompose_read_cost(sessions, on)
-    kept = accumulated * delegable_turns * (1 - summary_ratio)
+    kept = decompose_read_cost(sessions, on, main_only=True)[2] * delegable_turns * (1 - summary_ratio)
 
     gen = 0.0
     for s in sessions.values():
-        for t in s.turns:
+        for t in (t for t in s.turns if not t.sidechain):
             # `t.pricing_date(on)`, not `on`. `t.rates(on)` resolves the turn's
             # own date; pricing the counterfactual at `on` -- which is None,
             # meaning *today* -- compares a recorded turn against a rate that
@@ -176,8 +184,9 @@ def delegation(sessions, *, delegable_turns: float = 0.25,
         "measured accumulated read cost, re-priced with delegated turns excluded",
         f"assumes {delegable_turns:.0%} of turns are delegable and compress to "
         f"{summary_ratio:.0%}; both are estimates",
-        pool_fraction=delegable_turns * (1 - summary_ratio),
+        pool_fraction=kept / accumulated if accumulated else 0.0,
         generation_saving=gen,
+        main_only=True,
     )
 
 
@@ -218,7 +227,7 @@ def splitting(sessions, *, max_turns: int = 300, on: date | None = None) -> Esti
         n = len(main)
         actual = sum(t.context * t.rates(on).cache_read for t in main) / M
         floor = s.base_context
-        slope = max(0.0, (s.peak_context - floor) / max(1, n))
+        slope = max(0.0, (max(t.context for t in main) - floor) / max(1, n))
         # Each simulated turn keeps the rate of the turn it stands in for, so a
         # session that changed model mid-way is not re-priced at one of them.
         simulated = sum(
@@ -234,45 +243,50 @@ def splitting(sessions, *, max_turns: int = 300, on: date | None = None) -> Esti
         "re-simulates context growth with periodic resets to measured baseline",
         "assumes work is separable at turn boundaries; real handoffs cost more",
         pool_fraction=min(1.0, saving / acc) if acc else 0.0,
+        main_only=True,
     )
 
 
-def effort_reduction(sessions, *, from_effort: str = "high",
-                     to_effort: str = "medium", on: date | None = None) -> Estimate:
-    """MODELLED: lower reasoning effort one notch.
+def effort_reduction(sessions, *, to_effort: str = "medium",
+                     on: date | None = None) -> Estimate:
+    """MODELLED: run every turn that was above `to_effort` at it.
 
     The only output-side lever that does NOT invalidate the prompt cache: same
     model, same prefix, fewer tokens. A model downgrade rebuilds the whole
     context at up to 12.5x the cached read price; an effort change costs nothing
     to apply mid-session.
+
+    It counted turns at exactly `high`, 2% of the output here, and left out the
+    73% written at `xhigh`. Each turn is now cut from the level it ran at, by the
+    smaller of the prior and what `adder effort` measures on this history.
     """
-    mult = EFFORT_OUTPUT_MULT
-    if from_effort not in mult or to_effort not in mult:
-        raise ValueError(f"unknown effort level; known: {sorted(mult)}")
-    frac = max(0.0, (mult[from_effort] - mult[to_effort]) / mult[from_effort])
+    if to_effort not in EFFORT_OUTPUT_MULT:
+        raise ValueError(f"unknown effort level; known: {sorted(EFFORT_OUTPUT_MULT)}")
+    fitted = fit(sessions)
+    # A turn with no recorded effort predates the field and is taken to have run
+    # at what was then the default.
+    rank = EFFORT_OUTPUT_MULT
+    cut = {lv: 1.0 - fitted.keep(lv, to_effort) for lv in EFFORT_OUTPUT_MULT}
+    turns = [t for s in sessions.values() for t in s.turns]
+    gen = less = above = 0.0
+    for t in turns:
+        above += t.out * (rank.get(t.effort or "high", 0.0) > rank[to_effort])
+        if c := cut.get(t.effort or "high", 0.0):
+            less += t.out * c
+            gen += t.out * c * t.rates(on).out / M
+    out_all = sum(t.out for t in turns)
+    frac = less / out_all if out_all else 0.0
     share = output_share_of_growth(sessions)
     _, _, accumulated = decompose_read_cost(sessions, on)
-
-    # Only turns that ran at `from_effort` can be moved off it. A third of the
-    # turns here were already at medium and were being credited the cut again.
-    # A turn with no recorded effort predates the field and is taken to have
-    # run at the default, which is `from_effort`'s job to name.
-    turns = [t for s in sessions.values() for t in s.turns]
-    eligible = [t for t in turns if (t.effort or from_effort) == from_effort]
-    out_all = sum(t.out for t in turns)
-    reach = sum(t.out for t in eligible) / out_all if out_all else 0.0
-    gen = sum(t.out * frac * t.rates(on).out / M for t in eligible)
-    reread = accumulated * share * frac * reach
     return Estimate(
-        f"Drop effort {from_effort} -> {to_effort} (~{frac:.0%} less output)",
-        gen + reread,
+        f"Drop effort to {to_effort} (~{frac:.0%} less output)",
+        gen + accumulated * share * frac,
         "MODELLED",
-        "effort-to-output priors x measured output share x accumulated read cost",
-        f"assumes {to_effort} effort produces ~{frac:.0%} less output than "
-        f"{from_effort} AND does not reduce task success; the token ratio is a "
-        f"prior, not measured here; applies to the {reach:.0%} of output produced "
-        f"at {from_effort}",
-        pool_fraction=frac * share * reach,
+        "smaller of the prior and the measured output ratio x output above that effort",
+        f"assumes {to_effort} effort does not reduce task success. "
+        f"{above / out_all if out_all else 0:.0%} of output was written above it; how much "
+        "less it would have been is the smaller of a prior and an uncontrolled measurement",
+        pool_fraction=frac * share,
         generation_saving=gen,
     )
 
@@ -282,8 +296,9 @@ def cache_discipline(sessions, on: date | None = None) -> Estimate:
 
     Attributed per-rebuild by cause in `adder.measure.window.cache`; only causes with an
     actual fix (a mid-session model switch, an idle gap a longer TTL covers)
-    are counted. Rebuilds after compaction, or after gaps longer than the
-    maximum 1h TTL, are excluded because nothing recovers them.
+    are counted, less what the longer TTL adds to every other write. Rebuilds
+    after compaction, or after gaps longer than the maximum 1h TTL, are excluded
+    because nothing recovers them.
     """
     from adder.measure.window.cache import analyse
 
@@ -292,7 +307,7 @@ def cache_discipline(sessions, on: date | None = None) -> Estimate:
         f"Avoid recoverable cache rebuilds ({len(rep.misses):,} large rebuilds seen)",
         rep.recoverable,
         "MEASURED",
-        "per-rebuild waste = (write_mult - 0.10) x input rate x rebuilt tokens",
+        "what those rebuilds cost over a cache read, less the 1h write premium",
         "",
     )
 
@@ -319,6 +334,7 @@ def compaction_discipline(sessions, on: date | None = None) -> Estimate:
         "assumes nothing dropped had to be re-derived; a compaction that loses "
         "a needed detail is paid for twice (`adder reread`)",
         pool_fraction=min(1.0, saving / acc) if acc else 0.0,
+        main_only=True,
     )
 
 
@@ -352,14 +368,19 @@ def memory_trim(sessions, repo=None, on: date | None = None) -> Estimate:
 
 
 def model_routing(sessions, on: date | None = None) -> Estimate:
-    """MODELLED: per-turn downgrade where the cache gate permits. The original ask."""
+    """MODELLED: per-turn downgrade where the cache gate permits. The original ask.
+
+    Of the conversation's own turns. It took in the subagents' as well, which
+    `explore_on_haiku` prices whole, so 97,255 turns were in both rows and this one
+    read 6.8% of spend where it is 2.2%.
+    """
     from adder.pricing.cost import switch_is_profitable
 
     sub = _settings.sub_model()
-    saving = 0.0
+    saving = overlap = 0.0
     eligible = 0
     for s in sessions.values():
-        for t in s.turns:
+        for t in (t for t in s.turns if not t.sidechain):
             # The turn's OWN model is what a downgrade moves away from. Pricing
             # every non-Haiku turn as though it had run on Opus overstated the
             # saving by the Opus/Sonnet rate ratio on any workload that is not
@@ -372,6 +393,9 @@ def model_routing(sessions, on: date | None = None) -> Estimate:
             if d:
                 saving += d.saving
                 eligible += 1
+                there = Rates.for_model(sub, on=t.pricing_date(on), prompt=t.context)
+                overlap += max(0, t.context - s.base_context) * max(
+                    0.0, t.rates(on).cache_read - there.inp) / M
     return Estimate(
         f"Per-turn model downgrade where the cache gate permits ({eligible:,} turns)",
         saving,
@@ -379,12 +403,16 @@ def model_routing(sessions, on: date | None = None) -> Estimate:
         "cache-gated, context-limit-gated switch applied per recorded turn",
         "assumes a cheaper model would have sufficed on those turns "
         "(not verifiable from transcripts)",
+        pool_overlap=overlap,
     )
 
 
 def explore_on_haiku(sessions, cheap: str | None = None,
                      on: date | None = None) -> Estimate:
-    """MEASURED: rerun existing subagent runs at the cheap tier's rates.
+    """MODELLED: rerun existing subagent runs at the cheap tier's rates.
+
+    It was labelled MEASURED, which this module defines as needing no assumptions, and
+    it needs the largest one here: that the cheap model gets the same work right.
 
     `cheap` defaults to the configured T0 rung rather than to Haiku. The old
     default named one vendor's model in the lever's own title, so a Codex or
@@ -399,23 +427,26 @@ def explore_on_haiku(sessions, cheap: str | None = None,
     counts as not fitting.
     """
     cheap = cheap or _settings.sub_model()
-    actual = saved = 0.0
+    actual = saved = overlap = 0.0
     n = n_runs = too_big = 0
     for r in runs(sessions):
         todo = [t for t in r.turns if t.rates(on).inp > rate(cheap, t.pricing_date(on)).inp]
-        if not todo:
+        if not todo or r.is_fork:         # a fork runs on its parent's model
             continue
         if not fits(cheap, r.peak_context):
             too_big += 1
             continue
-        for t in todo:
-            actual += t.cost(on)
-            # Both legs on the turn's own date. `on=on` priced the recorded turn
-            # at the day it ran and the counterfactual at today, so the
-            # difference moved when a rate expired.
-            saved += turn_cost(cheap, uncached_in=t.uncached_in, cache_read=t.cache_read,
-                               cache_write=t.cache_write, out=t.out, ttl=t.ttl,
-                               on=t.pricing_date(on))
+        # `cost_as` keeps each turn's own date, residency and write split, and is
+        # what `adder agents` prices, so the two reports cannot disagree.
+        some = replace(r, turns=todo)
+        actual += some.cost(on)
+        saved += some.cost_as(cheap, on)
+        # What it re-read past its own opening, as `decompose_read_cost` splits it.
+        read = sum(t.cache_read for t in todo)
+        past = max(0.0, 1 - min(t.context for t in todo) * len(todo) / read) if read else 0.0
+        overlap += past * sum(
+            t.cache_read * max(0.0, t.rates(on).cache_read - Rates.for_model(
+                cheap, on=t.pricing_date(on), prompt=t.context).cache_read) / M for t in todo)
         n += len(todo)
         n_runs += 1
     skipped = f"; {too_big:,} runs excluded, their context does not fit {cheap}" \
@@ -423,14 +454,18 @@ def explore_on_haiku(sessions, cheap: str | None = None,
     return Estimate(
         f"Run subagents on {cheap} ({n:,} turns in {n_runs:,} runs that fit)",
         actual - saved,
-        "MEASURED",
+        "MODELLED",
         f"recomputed {n:,} recorded subagent turns at {cheap} rates{skipped}",
-        "",
+        f"the prices are measured, the work is not: assumes {cheap} takes the same "
+        "turns and gets them right. In `adder trial`'s runs Haiku 4.5 took about "
+        "twice the turns",
+        pool_overlap=overlap,
+        subagents=True,
     )
 
 
 def combine(pool: float, levers: list[Estimate], separate: list[Estimate],
-            *, total: float | None = None) -> tuple[float, float]:
+            *, total: float | None = None, main_share: float = 1.0) -> tuple[float, float]:
     """Combine substitute levers multiplicatively on the residual pool.
 
     They are substitutes, so their savings do not add: applying terseness leaves
@@ -444,12 +479,25 @@ def combine(pool: float, levers: list[Estimate], separate: list[Estimate],
     spend on one workload. Given `total`, they compose multiplicatively on what
     the pool levers leave, so the combined figure cannot exceed the bill.
     Without it the sum is returned, for a caller that has no total to bound by.
+
+    A cheaper model saves on the re-reads too, and only on those still there: each
+    separate lever gives up its `pool_overlap` in the share the pool levers removed.
+    Counted whole, one mix came to 100% of a bill where doing both saved 88%.
+
+    `main_share` is the main conversation's part of the pool. Splitting, compacting and
+    delegating reach that part alone, so what they removed is nothing a cheaper subagent
+    would have saved: taken from both, $43.64 of separate savings came to $38.05.
     """
-    residual = 1.0
+    main = side = 1.0           # what is left of each part of the pool
     for e in levers:
-        residual *= max(0.0, 1.0 - min(1.0, e.pool_fraction))
-    pool_saving = pool * (1.0 - residual)
-    parts = [e.generation_saving for e in levers] + [e.saving for e in separate]
+        if e.main_only:
+            main *= 1.0 - min(1.0, e.pool_fraction / main_share if main_share else 0.0)
+        else:
+            left = max(0.0, 1.0 - e.pool_fraction)
+            main, side = main * left, side * left
+    pool_saving = pool * (1.0 - main_share * main - (1.0 - main_share) * side)
+    parts = [e.generation_saving for e in levers] + [
+        e.saving - e.pool_overlap * (1.0 - (side if e.subagents else main)) for e in separate]
     if total is None:
         return pool_saving, sum(parts)
     rest = max(0.0, total - pool_saving)
@@ -457,6 +505,12 @@ def combine(pool: float, levers: list[Estimate], separate: list[Estimate],
     for x in parts:
         left *= max(0.0, 1.0 - min(1.0, max(0.0, x) / rest)) if rest else 0.0
     return pool_saving, rest * (1.0 - left)
+
+
+def _main_share(sessions, accumulated: float) -> float:
+    """How much of the accumulated pool the main conversations re-read."""
+    main = decompose_read_cost(sessions, main_only=True)[2]
+    return min(1.0, main / accumulated) if accumulated else 1.0
 
 
 def levers(sessions, root: Path | str = DEFAULT_ROOT, *, max_turns: int = 300,
@@ -484,11 +538,10 @@ def levers(sessions, root: Path | str = DEFAULT_ROOT, *, max_turns: int = 300,
 def _duplicate_reconciliation(pool: list[Estimate]) -> None:
     """Say, inline, why `adder bench` prices this lever at a fraction of it.
 
-    The two numbers were about 4x apart on the corpus this was written against
-    -- $23 here, about $6 there -- and both were correct. This one is the pool:
-    every token admitted to a context that already held it. `bench` prices the
-    guard, which is a hook with a memory, a budget and a rule against refusing
-    twice. Two correct numbers in two reports with nothing between them leave
+    The two numbers are about 4x apart -- $30 here, $8 there, in December 2026.
+    This one is the pool: every line admitted to a context that already held it.
+    `bench` counts only results that brought nothing new, the ones a refusal can
+    prevent. Two correct numbers in two reports with nothing between them leave
     the reader to assume they are the same quantity, and for a measurement tool
     that is the same failure as one wrong number.
     """
@@ -506,21 +559,22 @@ def _duplicate_reconciliation(pool: list[Estimate]) -> None:
 
     print()
     block(f"The ${dup.saving:,.0f} above is the whole pool of duplicate "
-          f"admissions. `adder bench` prices a fraction of it, because it "
-          f"prices the guard rather than the pool — and the guard is a hook, "
-          f"at `guard_enforce={cfg.enforce}`, with:")
+          f"admissions. `adder bench` prices a fraction of it: only the "
+          f"results that brought nothing new, because refusing any other loses "
+          f"something. The guard collects less than that too. At "
+          f"`guard_enforce={cfg.enforce}` it works to these limits:")
     print()
     for reason in capture_gap(cfg):
         block(reason, bullet=True)
     print()
     block("Neither number is the other's error bar. This one is what the "
-          "lever is worth; bench's is what installing the tool and changing "
-          "nothing collects of it.")
+          "lever is worth; bench's is the most installing the tool and changing "
+          "nothing can collect of it.")
 
 
 def report(root: Path | str = DEFAULT_ROOT, *, max_turns: int = 300,
            on: date | None = None) -> None:
-    sessions = load_sessions(root, use_cache=True)
+    sessions = load_named(root, use_cache=True)
     total = sum(s.cost_on(on) for s in sessions.values())
     if not total:
         from adder.core.trace import unread_count
@@ -550,20 +604,21 @@ def report(root: Path | str = DEFAULT_ROOT, *, max_turns: int = 300,
 
     _duplicate_reconciliation(pool)
 
-    print("\n  SEPARATE LEVERS (additive with the above)")
+    print("\n  SEPARATE LEVERS (outside that pool)")
     for e in sorted(separate, key=lambda e: -e.saving):
         print("  " + e.line(total))
 
-    pool_saving, gen = combine(accumulated, pool, separate, total=total)
+    pool_saving, gen = combine(accumulated, pool, separate, total=total,
+                                   main_share=_main_share(sessions, accumulated))
     realistic = pool_saving + gen
     print("\n  COMBINED (substitutes compose multiplicatively on the residual):")
     print(f"    pool removed      ${pool_saving:>9,.0f} of ${accumulated:,.0f}")
     print(f"    generation + separate ${gen:>5,.0f}")
     print(f"    TOTAL             ${realistic:>9,.0f}   ({100*realistic/total:.0f}% of measured spend)")
 
-    print("\n  Assumptions behind modelled figures:")
+    print("\n  Assumptions behind these figures:")
     for e in pool + separate:
-        if e.confidence != "MEASURED" and e.assumptions:
+        if e.assumptions:
             print(f"    - {e.lever.split('(')[0].strip()}: {e.assumptions}")
     print("\n  Every one of these trades tokens for something. Run `adder quality`")
     print("  before and after to check the agent did not get worse.")
@@ -589,11 +644,12 @@ def main(argv: list[str] | None = None) -> int:
     if a.json:
         import json
 
-        sessions = load_sessions(a.root, use_cache=True)
+        sessions = load_named(a.root, use_cache=True)
         total = sum(s.cost_on() for s in sessions.values())
         _, _, accumulated = decompose_read_cost(sessions)
         pool, separate = levers(sessions, a.root, max_turns=a.max_turns)
-        pool_saving, gen = combine(accumulated, pool, separate, total=total)
+        pool_saving, gen = combine(accumulated, pool, separate, total=total,
+                                   main_share=_main_share(sessions, accumulated))
         print(json.dumps({
             "total": round(total, 4),
             "addressable_pool": round(accumulated, 4),

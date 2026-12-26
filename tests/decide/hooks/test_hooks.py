@@ -107,6 +107,22 @@ def _wire(monkeypatch, remaining, turns=200):
                         lambda s, **k: _Report(remaining))
 
 
+def test_a_second_read_is_refused_on_a_model_with_no_price(
+        guard, monkeypatch, capsys, tmp_path):
+    """Pricing the first read raised before it was remembered, so there was never a
+    second one."""
+    monkeypatch.setenv("ADDER_MODEL", "nope-model")
+    monkeypatch.setenv("ADDER_GUARD_ENFORCE", "certain")
+    monkeypatch.setattr("adder.measure.session.live.current_session", lambda *a, **k: None)
+    f = tmp_path / "big.py"
+    f.write_text("x = 1  # a line of ordinary length\n" * 800)
+    call = {"session_id": "s", "tool_name": "Read", "cwd": str(tmp_path),
+            "tool_input": {"file_path": str(f)}}
+    assert _run(guard, call, monkeypatch, capsys) is None
+    again = _run(guard, call, monkeypatch, capsys)
+    assert again["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
 class TestTheInstallContract:
     """A hook that names one set of tools in its docs and handles another is a
     hook that looks installed and does nothing for half its matcher."""
@@ -731,6 +747,9 @@ class TestTheRestartVerdictReachesThePerson:
         next_turn_cost, debt_multiple, model = 0.1, 9.0, "claude-opus-5"
         carry_turns, context_pressure, ttl = 400, 0.5, "5m"
 
+        def admit_cost(self, tokens):
+            return tokens * 1e-4
+
         def compaction_net(self):
             return 20.0
 
@@ -763,3 +782,23 @@ class TestTheRestartVerdictReachesThePerson:
         out = self._run_with(monkeypatch, tmp_path, capsys,
                              "Context is not yet worth resetting.")
         assert "systemMessage" not in out
+
+
+def test_the_sessions_multiple_is_re_based_on_its_own_model(guard, monkeypatch, capsys,
+                                                           tmp_path):
+    """Opus 5.6 publishes 0.05x. A session realising 0.10x on it is paying 0.05x
+    of input for cache misses, which a model publishing 0.10x pays on top of
+    its own rate. That needs the hook to say which model it measured."""
+    from adder.decide import guard as g
+
+    monkeypatch.setattr("adder.measure.session.live.current_session", lambda *a, **k: _Sess(200))
+    monkeypatch.setattr("adder.measure.session.live.analyse",
+                        lambda s, **k: _Report(300, "claude-opus-5-6", 0.10))
+    got = {}
+    monkeypatch.setattr(g, "decide", lambda *a, **k: got.update(k) or g.Verdict(False, "x"))
+    big = tmp_path / "big.txt"
+    big.write_text("x" * 400_000)
+    _run(guard, {"tool_name": "Read", "tool_input": {"file_path": str(big)}},
+         monkeypatch, capsys)
+    assert got["carry"].mult_for("claude-opus-5-6") == pytest.approx(0.10)
+    assert got["carry"].mult_for("claude-opus-5") == pytest.approx(0.15)

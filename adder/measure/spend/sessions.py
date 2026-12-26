@@ -68,11 +68,7 @@ class Row:
         were quoted at different rates whenever an introductory price had
         expired between the session and the report.
         """
-        from adder.pricing.cost import cache_miss_cost
-
-        return sum(cache_miss_cost(t.cache_write, t.model, t.ttl,
-                                   t.pricing_date())
-                   for t in self.session.cache_misses())
+        return sum(t.rewrite_waste() for t in self.session.cache_misses())
 
     @property
     def when(self):

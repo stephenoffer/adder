@@ -51,32 +51,104 @@ Not ready to let a hook refuse a tool call? `adder auto on --shadow` runs the
 whole decision, records what it would have refused, and refuses nothing.
 [Getting started](docs/getting-started.md) walks through the first run.
 
-**Not on Claude Code?** Codex CLI, Gemini CLI and OpenCode transcripts are
-found where those agents keep them, so `adder doctor` needs no setup there
-either; `adder trace codex` picks one. Aider, an OpenTelemetry export or any
+**Not on Claude Code?** Codex CLI, Gemini CLI, Qwen Code, OpenCode, GitHub Copilot CLI,
+Cline, Goose, Kilo Code and Pi sessions are found where those agents keep them, so `adder doctor` needs no setup there
+either; `adder trace codex` picks one. Aider, an OpenTelemetry or Arize Phoenix trace, or any
 log carrying token counts works too — point it at the file. To ask adder from
 inside one of those agents, register its MCP server:
-`adder mcp --print-config codex` (or `gemini`, `cursor`) prints the snippet.
-Enforcement is the part that needs a hook able to refuse a tool call, so
-`adder auto on` declines rather than installing something inert.
+`adder mcp --print-config codex` prints the snippet, for thirteen clients.
+`adder auto on` is Claude Code only. `adder hook --print-config codex` (or
+`gemini`, `qwen`) prints a smaller guard to paste there: it refuses a re-read of
+a file already in the context. On the Codex history it was checked against that
+saved nothing; there the money is in shorter sessions (`adder savings codex`).
+On Codex and Qwen Code, adding `--check "pytest -q" --worker MODEL` prints a cheap worker that
+cannot finish while your tests fail, on any model you name. It has been run in both, with a
+stand-in for the model, so what it saves there is unmeasured.
 [agents.md](docs/agents.md) has the split.
 
 ## What it is worth
 
-Replaying 46,687 recorded turns across 103 real sessions (September 2026):
+Replaying 539,837 recorded turns across 9,233 real sessions (December 2026):
 
 | | spend | |
 |---|---|---|
-| as it actually ran | $8,757 | |
-| after `adder auto on --full` | $7,897 | 1.11x cheaper, hands off |
-| if you also restart when it says to | **$3,131** | 2.8x cheaper |
+| as it actually ran | $50,817 | |
+| the same turns on today's Claude Code | $42,506 | the baseline |
+| after installing adder, guard at `certain` | $41,649 | 1.02x cheaper, hands off |
+| if you also restart when it says to | **$35,883** | 1.18x cheaper |
 
-The middle row asks nothing of you, and it is worth about a tenth of the bill:
-refused re-reads of files the context already holds, and large tool results
-sent to a subagent where that is cheaper than carrying them. The third row is
-where the money is. It needs one thing from you, a restart every few dozen
-turns, and the tool says when. At the pessimistic corner of the three inputs no
-transcript can settle, 2.8x becomes 2.4x.
+The baseline is not the bill as it ran. Claude Code now compacts a conversation
+near 400K tokens by itself; older versions let one run to 967K. That is worth 1.20x
+on this history, and none of it is adder's.
+
+**Installing it and changing nothing saves about 2% here**, and nearly all of that
+is the agent files choosing a cheaper model for a delegated step. Refusing repeated
+reads saves almost nothing, because agents here seldom read the same thing twice.
+That is below the 1.05x `adder validate` asks for, so the claim that adder pays for
+itself hands off fails on this history. The last row needs one thing from you, a
+restart every few dozen turns, and the tool says when. At the pessimistic corner of
+the three inputs no transcript can settle, 1.18x becomes 1.12x.
+
+**These options do more.** Each trades something, so none is on unless you ask:
+
+| `adder auto on` with | vs today's Claude Code | what it trades |
+|---|---|---|
+| `--compact-sooner` | 1.05x | compacts near 250K tokens, not 367K: about three times as many compactions, and each can drop detail |
+| `--sonnet-subagents` | 1.17x, or 1.09x | subagents that name no model run on Sonnet 5.6; the two figures assume 15% and 30% of their work is redone |
+| both | 1.20x, or 1.12x | both |
+| `--pause-cold` | 1.05x | holds your first prompt, once, when a conversation over 100K tokens has sat for an hour and lost its cache; counts only if you then start fresh |
+| all three | **1.23x**, or 1.14x | all of it |
+| `--haiku-subagents`, in place of Sonnet | 1.36x, 1.26x, or 1.15x | those subagents run on Haiku 5.5, with 15%, 30% or 50% of their work redone |
+| Haiku and the other two | **1.44x**, 1.33x, or 1.21x | all of it, on the least capable model |
+
+The first two are hands off. `--pause-cold` asks: going on would write the whole
+conversation again, over $3 each time here, so it shows that price beside what
+starting fresh is worth, and sending the prompt again goes on. It would have asked
+about 340 times in 109 days of this history. Claude Code can compact an idle conversation
+itself, but only if the computer stays awake for the hour, and that is not in the
+baseline, so expect less from this one on a machine that never sleeps.
+
+How much work has to be redone is an assumption, and Haiku is the bigger guess: wrong
+work is only redone if somebody notices, and nothing here checks those subagents.
+`--check`, below, covers its own worker and no other. `auto off` takes every option back.
+
+**A cheap worker that your tests check.** Run this at the top of a project, with the
+command that tests it:
+
+```bash
+adder auto on --check "pytest -q"
+```
+
+Your main model still plans, and hands a code change to a worker on Haiku 5.5. The
+worker cannot finish while the command fails. After three failures it is let go and
+your main model takes over. In a small trial of real sessions, building three modules from
+a written specification, it cost **5.4x less than Opus 5.5 alone, and got less right: 6 runs of 9
+against 8**. It passed two of the modules every time and the third never, with every test it
+could see passing. Per run that came out right it is 4.0x, before the cost of
+finding the others. On shorter work it
+ranged from 4.9x cheaper to 1.5x **dearer**, on many small edits.
+
+Add `--worker sonnet` where a mistake your tests miss would be costly. On the same three modules
+that passed 9 of 9 and cost **2.4x less than Opus alone**. Running the whole session on Sonnet
+passed 9 of 9 too and cost 2.8x less, so the worker is for when you want Opus to plan.
+This is the saving on work
+you hand over, not on your whole bill, and no replay figure on this page includes it. It is only
+as good as your tests ([benchmark.md](docs/benchmark.md#harder-tasks-where-haiku-starts-to-fail)).
+
+**What is left after that is yours to choose.** `adder bench` prices each on your own
+history. On this one, on top of all three options: effort at `medium` where it ran
+higher makes it 1.26x, a fresh session every 50 turns 1.33x, and every main session on
+Sonnet 1.44x, if a fifth of its work has to be redone. All of them at once, with the
+fixed opening cut to 21K tokens as well, come to 1.69x, which is short of 2x. These
+assume 15% of subagents' work redone and 20,000 tokens carried into each fresh session.
+
+This page used to say 2.8x, then 1.4x. The first replay also restarted subagents,
+which nobody can do, and both counted what Claude Code now does by itself
+([benchmark.md](docs/benchmark.md)). The saving depends on the history, so
+run `adder bench` for your own number before relying on either. In real
+side-by-side sessions on short coding tasks, where most of the gain is a cheaper session model, it was 2.0x to 2.3x with every hidden test still
+passing. A second trial, on newer models, is in the same place
+([benchmark.md](docs/benchmark.md#measured-in-real-sessions)).
 
 These are re-priced replays of turns that really happened, not projections.
 Replayed with nothing changed, they reproduce the measured bill to +0.0%, which
@@ -110,6 +182,7 @@ point of the tool.
 | Where has all my money gone? | `adder trace` · `adder savings` |
 | Do this here or delegate it, and to what? | `adder policy "<task>"` |
 | What model should run it, across every vendor? | `adder pick "<task>"` |
+| Which provider should serve this open model, direct or through OpenRouter? | `adder hosts <model>` |
 | Did last week's change actually work? | `adder verify --since DATE` |
 
 Run `adder` on its own for a short version of this list, `adder help <command>`
@@ -153,7 +226,8 @@ it.
 
 A full adder has two outputs: the sum, and the carry — the bit that doesn't fit
 in this column and has to be paid in the next one. Every cost tool reports the
-sum. This one reports the carry, which on the history above was 5.4x the sum.
+sum. This one reports the carry, which was 5.4x the sum on a September 2026
+history and 1.1x on the December one above.
 It's also a snake, the entry fee for a Python project.
 ([naming.md](docs/naming.md))
 

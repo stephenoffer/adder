@@ -1,11 +1,12 @@
 """Browse the catalog, refresh it, and check the hardcoded ladder against it.
 
-`adder models` is the answer to "what can this thing route to today". Four views:
+`adder models` is the answer to "what can this thing route to today". Five views:
 
     adder models                what is in the catalog, by value
     adder models refresh        pull the public sources (the only networked command)
     adder models show <name>    everything known about one model
     adder models ladder         the hardcoded tier ladder vs what the data says
+    adder models local <name>   a price for a model you serve yourself
 
 `ladder` is the one that matters over time. adder ships a three-rung
 ladder -- Haiku, Sonnet, Opus -- written into `classify.py` as constants. Those
@@ -19,11 +20,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+from dataclasses import replace
 from pathlib import Path
 
 from adder.core.harness import LADDER_BANDS
 from adder.decide.route.select import Need, cost_of
-from adder.pricing.catalog import Catalog, Entry, load, user_cache
+from adder.pricing.catalog import Catalog, Entry, claude_drift, load, user_cache
 
 _PURPOSE = {
     "T0": "lookups, searches, read-only triage",
@@ -97,6 +100,9 @@ def cmd_show(cat: Catalog, a: argparse.Namespace) -> int:
     print(f"  price      ${e.inp}/M in, ${e.out}/M out"
           + (f", ${e.cache_read}/M cached read" if e.cache_read is not None
              else ", cache rates not published"))
+    for t in e.tiers:
+        print(f"  over {t.over:,} tok of prompt: ${t.inp if t.inp is not None else e.inp}/M in, "
+              f"${t.out if t.out is not None else e.out}/M out, on the whole request")
     print(f"  context    {e.context:,} tok" if e.context else "  context    unknown")
     if e.max_output:
         print(f"  max out    {e.max_output:,} tok")
@@ -112,6 +118,11 @@ def cmd_show(cat: Catalog, a: argparse.Namespace) -> int:
             print(f"  rated as   {e.rating_variant}"
                   + ("   (a reasoning-effort variant; the price above is the "
                      "model's default)" if not e.rating_variant.endswith(e.key) else ""))
+    if e.agent:
+        wrote = (f", {e.agent.out_tokens:,.0f} output tokens a task"
+                 if e.agent.out_tokens else "")
+        print(f"  agent      {e.agent.score:+.2f}  95% [{e.agent.lo:+.2f}, {e.agent.hi:+.2f}]"
+              f"  (as {e.agent.variant}{wrote})")
     for label, v in (("intelligence", e.intelligence), ("coding", e.coding),
                      ("agentic", e.agentic)):
         if v is not None:
@@ -182,6 +193,11 @@ def cmd_ladder(cat: Catalog, a: argparse.Namespace) -> int:
         # cheapest: the band already bought the saving.
         cands.sort(key=lambda e: -(e.rating() or 0))
         best = cands[0] if cands else None
+        # One model has several ids: `gpt-6.2-sol` to Codex, `openai/gpt-6.2-sol`
+        # to a gateway. Compared as strings they read as drift.
+        now = cat.get(current) if current else None
+        if best is not None and now is not None and now.key == best.key:
+            best = replace(best, id=current)
         rows.append((rung, purpose, ceiling, current, best))
 
     if a.json:
@@ -245,6 +261,9 @@ def cmd_refresh(a: argparse.Namespace) -> int:
         print(f"catalog is {'missing' if age is None else f'{age:.0f}d old'}; "
               "refreshing")
 
+    if a.hosts:
+        return _refresh_hosts(a)
+
     offline = {}
     for spec in a.from_files:
         name, _, path = spec.partition("=")
@@ -252,6 +271,14 @@ def cmd_refresh(a: argparse.Namespace) -> int:
             print(f"bad --from {spec!r}; expected NAME=PATH")
             return 2
         offline[name] = Path(path)
+
+    # Before the catalog, and reported beside it: a failure here leaves the
+    # previous provider prices standing.
+    offered = _refresh_offers(offline, a.timeout) if not a.out else None
+    offline = {k: v for k, v in offline.items() if k not in ("modelsdev", "litellm")}
+    if a.from_files and not offline:
+        print(offered or "")
+        return 0 if offered and offered.lstrip().startswith("ok") else 1
 
     cat, results = refresh(offline_files=offline, timeout=a.timeout)
     if not any(r.ok for r in results):
@@ -269,12 +296,101 @@ def cmd_refresh(a: argparse.Namespace) -> int:
     for r in results:
         print(f"  {'ok ' if r.ok else 'FAIL'} {r.name:<12} "
               f"{f'{r.count} models  {r.origin}' if r.ok else r.error}")
+    if offered:
+        print(offered)
     both = len([e for e in cat if e.priced and e.rating() is not None])
     print(f"\n{len(cat)} models -> {out}")
     print(f"  {len([e for e in cat if e.priced])} priced, "
           f"{len([e for e in cat if e.rating() is not None])} rated, {both} both")
     print("  prices from an aggregator are unverified; first-party Claude rates "
           "still come from prices.py")
+    if not a.out:
+        for line in claude_drift():
+            print(f"  ! {line}")
+    return 0
+
+
+def _refresh_offers(saved: dict[str, Path], timeout: int) -> str | None:
+    """Update what each provider charges direct. Returns the line to print.
+
+    Skipped when captures were passed and this one was not among them: a replay
+    is how somebody runs this without a network.
+    """
+    from adder.pricing.hosts import BUNDLED_OFFERS, save_offers
+    from adder.pricing.sources import FetchFailedError, OfflineError, fetch_offers
+
+    if saved and "modelsdev" not in saved:
+        return None
+    try:
+        rows, stamp = fetch_offers(saved or None, timeout=timeout)
+    except (FetchFailedError, OfflineError, OSError, ValueError) as e:
+        return f"  FAIL {'models.dev':<12} {e}"
+    # A live answer that lost half the list is a bad download, and saving it
+    # would outrank the good one for being newer.
+    had = json.loads(BUNDLED_OFFERS.read_text(encoding="utf-8"))["providers"]
+    if not saved and sum(map(len, rows.values())) < sum(map(len, had.values())) / 2:
+        return f"  FAIL {'models.dev':<12} less than half the known prices; list left unchanged"
+    path = save_offers(rows, stamp)
+    return (f"  ok  {'models.dev':<12} {sum(map(len, rows.values()))} prices from "
+            f"{len(rows)} providers  {path}")
+
+
+def _refresh_hosts(a: argparse.Namespace) -> int:
+    """Fetch who sells each named model, and leave the catalog alone."""
+    from adder.decide.route.hosts import _slug
+    from adder.pricing import hosts
+    from adder.pricing.sources import FetchFailedError, OfflineError, _now, fetch_hosts
+
+    failed = 0
+    for name in a.hosts:
+        slug = _slug(name)
+        try:
+            if slug is None:
+                raise FetchFailedError("not in the catalog; use its OpenRouter id, vendor/model")
+            mid, got = fetch_hosts(slug, timeout=a.timeout)
+        except (FetchFailedError, OfflineError, ValueError) as e:
+            print(f"  FAIL {name}: {e}")
+            failed += 1
+            continue
+        # Saved under the id that was asked for: `adder hosts` looks it up the
+        # same way, and the endpoint may answer with a canonical spelling.
+        path = hosts.save(slug, got, _now())
+        print(f"  ok   {mid}: {len(got)} host{'' if len(got) == 1 else 's'} -> {path}")
+    return 1 if failed else 0
+
+
+def _tps(v: str) -> float:
+    n = float(v)
+    if not 0 < n < float("inf"):
+        raise argparse.ArgumentTypeError("must be a positive number")
+    return n
+
+
+def cmd_local(a: argparse.Namespace) -> int:
+    """Print a price for a model served on hardware the user pays for by the hour.
+
+    Tokens on your own GPU have no list price, and there are two wrong answers
+    on offer: zero, and what an API charges for the same weights. The hourly
+    cost divided by the throughput you sustain is the right one. It is printed,
+    not saved: the file it belongs in is the user's to edit.
+    """
+    from adder.pricing.catalog import local_key
+
+    def per_m(tps: float) -> float:
+        return round(a.per_hour / 3600.0 / tps * 1_000_000, 6)
+
+    entry = {"key": local_key(a.name), "id": a.name, "org": "self-hosted",
+             "license": "open weights", "inp": per_m(a.input_tps),
+             "out": per_m(a.output_tps), "context": a.context, "params": ["tools"],
+             "sources": ["self-hosted"]}
+    if a.cached_tps:
+        entry["cache_read"] = per_m(a.cached_tps)
+    print(json.dumps({"schema": 1, "models": [entry]}, indent=1))
+    print("\nSave that as .adder/catalog.json here, or add the model to the one you have.\n"
+          "Use the throughput you sustain, not the peak: an idle GPU bills the same hour."
+          + ("" if a.cached_tps else
+             "\nNo --cached-tps, so every re-read is priced as a full prefill."),
+          file=sys.stderr)
     return 0
 
 
@@ -308,12 +424,29 @@ def main(argv: list[str] | None = None) -> int:
     p_lad.add_argument("--read-tokens", type=int, default=40_000)
     p_lad.add_argument("--json", action="store_true")
 
+    p_loc = sub.add_parser("local", help="price a model you serve yourself, from what "
+                                         "the hardware costs an hour")
+    p_loc.add_argument("name", help="the id your agent logs, e.g. ollama/qwen3-coder:30b")
+    p_loc.add_argument("--per-hour", type=_tps, required=True, metavar="USD",
+                       help="what the machine costs an hour, running this")
+    p_loc.add_argument("--input-tps", type=_tps, required=True,
+                       help="prompt tokens a second it sustains")
+    p_loc.add_argument("--output-tps", type=_tps, required=True,
+                       help="output tokens a second it sustains, across all requests")
+    p_loc.add_argument("--cached-tps", type=_tps, default=None,
+                       help="prompt tokens a second on a prefix-cache hit")
+    p_loc.add_argument("--context", type=int, required=True, help="context window")
+
     p_ref = sub.add_parser("refresh",
                            help="pull public sources (the only networked command)")
     p_ref.add_argument("--from", dest="from_files", action="append", default=[],
                        metavar="NAME=PATH",
                        help="replay a saved capture instead of fetching "
-                            "(lmarena=page.html, openrouter=models.json)")
+                            "(lmarena=arena.json, openrouter=models.json, "
+                            "modelsdev=api.json, litellm=prices.json)")
+    p_ref.add_argument("--hosts", action="append", default=[], metavar="MODEL",
+                       help="fetch who sells this model and at what price, for "
+                            "`adder hosts`, instead of the catalog")
     p_ref.add_argument("--out", type=Path, default=None)
     p_ref.add_argument("--timeout", type=int, default=30)
     p_ref.add_argument("--json", action="store_true")
@@ -325,6 +458,8 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     if a.cmd == "refresh":
         return cmd_refresh(a)
+    if a.cmd == "local":
+        return cmd_local(a)
     cat = load()
     if a.cmd == "show":
         return cmd_show(cat, a)

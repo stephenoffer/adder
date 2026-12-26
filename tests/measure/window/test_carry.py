@@ -86,6 +86,42 @@ class TestCarryModel:
     def test_too_little_data_falls_back_to_the_prior(self):
         assert not Carry.measure({"s": _warm_session("s", 0)}).measured
 
+    @pytest.mark.parametrize('model,limit', [
+        ("claude-opus-5-6", 367_000), ("claude-opus-4-6", 967_000),
+        ("claude-haiku-4-5", 167_000)])
+    def test_today_compacts_where_claude_code_does(self, model, limit):
+        c = Carry.today(model, growth=1_000)
+        assert c.context_limit == limit and not c.measured
+        assert c.expected_reads(10_000) < limit / 1_000 * 1.5
+        assert c.mult_for(model) == pytest.approx(Carry().mult_for(model))
+        assert Carry.today(model, read_mult=0.4).read_mult == 0.4
+        slow = Carry.today(model, growth=100)            # it takes longer to fill
+        assert slow.expected_reads(10_000) > 5 * c.expected_reads(10_000)
+
+    @pytest.mark.parametrize('model,limit', [("deepseek-v3", 0), ("gpt-4", 4_096)])
+    def test_a_window_unknown_or_tiny_is_not_a_compaction_every_turn(self, model, limit):
+        """0 less the margin came out negative, and every read as nearly free."""
+        c = Carry.today(model)
+        assert c.context_limit == limit
+        assert c.expected_reads(830) == (830 if not limit else pytest.approx(5, abs=3))
+
+    def test_a_window_the_user_set_is_the_one_used(self):
+        limit = "claude-opus-5-6"
+        assert Carry.today(limit, window=280_000).context_limit == 247_000
+        assert Carry.today(limit, window=5_000_000).context_limit == 967_000
+        # Too big for 280K, so that is not in force; it still fits the default.
+        assert Carry.today(limit, window=280_000, context_tokens=300_000).context_limit == 367_000
+        assert Carry.today(limit, window=280_000, context_tokens=260_000).context_limit == 247_000
+        assert Carry.today(limit, context_tokens=600_000).context_limit == 967_000
+
+    @pytest.mark.parametrize('floor', [366_000, 380_000])
+    def test_a_floor_at_the_limit_is_not_compacted_every_turn(self, floor):
+        """$1,582 over 830 turns, where reading the context alone is $61."""
+        m = "claude-opus-5-6"
+        c = Carry.today(m, read_mult=0.05)
+        reads = c.path_cost(floor, 830, m, growth=0)
+        assert reads < c.path_cost(floor, 830, m, growth=900, floor=floor) < 2 * reads
+
     def test_expected_reads_without_compaction_is_the_horizon(self):
         assert Carry.default().expected_reads(400) == 400
 
@@ -194,3 +230,63 @@ class TestCarrySaysWhyItIsThePrior:
         out = capsys.readouterr().out
         assert "0 sessions on record" not in out
         assert "too few sessions (n=0 of 2, need >=5 of >=5 turns)" in out
+
+
+def test_with_no_history_it_is_the_models_published_rate():
+    """The 0.10x prior charged twice the published read rate on Opus 5.6."""
+    c = Carry.default()
+    assert c.mult_for("claude-opus-5-6") == pytest.approx(0.05)
+    assert c.mult_for("claude-opus-5") == pytest.approx(0.10)
+    assert c.mult_for("claude-fable-5-2") == pytest.approx(0.025)
+
+
+def test_the_measured_excess_is_what_carries_over():
+    c = Carry(read_mult=0.18, baseline_read_mult=0.10, source="measured")
+    assert c.mult_for("claude-opus-5") == pytest.approx(0.18)
+    assert c.mult_for("claude-opus-5-6") == pytest.approx(0.13)
+
+
+def test_a_fit_on_a_single_model_is_unchanged_for_it(make_sessions):
+    sessions = make_sessions(4, 60, model="claude-opus-5-6", write=3_000)
+    c = Carry.measure(sessions)
+    assert c.measured
+    assert c.baseline_read_mult == pytest.approx(0.05)
+    assert c.mult_for("claude-opus-5-6") == pytest.approx(c.read_mult)
+
+
+def test_admitting_a_token_uses_it():
+    cost = Carry.default().token_cost(10_000, "claude-opus-5-6", 100, ttl="5m")
+    assert cost == pytest.approx(10_000 * (5.0 + 0.20 * 100) / 1e6)
+
+
+class TestMeanContext:
+    def test_it_is_the_average_of_the_sawtooth(self):
+        from adder.measure.window.carry import mean_context
+
+        ctx, seen = 50_000.0, []
+        for _ in range(50_000):
+            ctx = ctx + 100 if ctx + 100 <= 300_000 else 60_000.0
+            seen.append(ctx)
+        got = mean_context(50_000, floor=50_000, growth=100, limit=300_000, survival=0.2)
+        assert got == pytest.approx(sum(seen) / len(seen), rel=0.01)
+
+    def test_the_first_climb_starts_at_the_floor(self):
+        from adder.measure.window.carry import mean_context
+
+        # Nine turns averaging 550, then nine averaging 750.
+        assert mean_context(18, floor=100, growth=100, limit=1_000, survival=0.5) == 650
+
+    def test_with_no_compaction_it_is_the_line(self):
+        from adder.measure.window.carry import mean_context
+
+        for limit in (0, 10_000_000):
+            assert mean_context(100, floor=10, growth=2, limit=limit, survival=0.2) == 111
+
+    def test_the_split_saving_uses_it(self):
+        from dataclasses import replace
+
+        c = Carry.default()
+        saved = [optimal_split(model=OPUS, floor_tokens=FLOOR, observed_turns=1_000, growth=1_000,
+                               carry=replace(c, context_limit=n, survival=0.2))[:2]
+                 for n in (0, 300_000)]
+        assert saved[0][0] == saved[1][0] and saved[1][1] < 0.5 * saved[0][1]

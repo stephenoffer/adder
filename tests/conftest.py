@@ -262,3 +262,16 @@ def scheduled_intro(monkeypatch):
     registry.reset_cache()
     yield
     registry.reset_cache()
+
+
+@pytest.fixture
+def pinned_ladder(monkeypatch):
+    """The Opus 5 / Sonnet 5 / Haiku 4.5 ladder, set the way a user would set it.
+
+    For tests whose subject needs those models' properties -- a T0 that holds
+    200K tokens and costs a fifth of T2 -- rather than whatever ships today.
+    `prices.CURRENT` moves with every launch, and a test of the feasibility
+    gate should not stop testing it because the cheap tier grew a 1M window.
+    """
+    monkeypatch.setenv("ADDER_LADDER", f"T0={HAIKU},T1={SONNET},T2={OPUS},T3={OPUS}")
+    monkeypatch.setenv("ADDER_MODEL", OPUS)

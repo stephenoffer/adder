@@ -11,12 +11,14 @@ disable-model-invocation: true
 1. Check for silent overrides that would defeat routing:
 
    ```
-   !`env | grep -E 'CLAUDE_CODE_SUBAGENT_MODEL|ANTHROPIC_MODEL' || echo "none set (good)"`
+   !`env | grep CLAUDE_CODE_SUBAGENT_MODEL || echo "none set (good)"`
    ```
 
-   `CLAUDE_CODE_SUBAGENT_MODEL` outranks both the per-invocation model parameter
-   and agent frontmatter. If it is set, say so and stop — routing cannot work
-   until it is unset.
+   `CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1` outranks both the per-invocation model
+   parameter and agent frontmatter. If it is set, say so and stop — routing
+   cannot work until it is unset. `CLAUDE_CODE_SUBAGENT_MODEL` without it is only
+   the default for agents that name no model (before Claude Code v2.1.251 it
+   outranked them too).
 
 2. Show the user what each change is worth before making it. Run
    `adder savings` and quote the top two levers.

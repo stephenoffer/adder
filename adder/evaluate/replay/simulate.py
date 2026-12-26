@@ -10,7 +10,10 @@ session's context trajectory under each intervention and measures the actual
 combined saving, so the approximation can be validated or replaced.
 
 Simulation model (each step grounded in a measured claim):
-  * context_i = baseline + cumulative admitted content
+  * context_i = baseline + cumulative admitted content, less what a compaction dropped.
+    It was never taken away, so a history whose whole bill was $51,000 simulated to
+    $176,127 of reads, and every prediction checked against it looked safely low.
+    A compaction is taken to fall where it did and to leave no more than it left.
   * terseness t   -> every turn admits (1 - t*s) as much, where s is the
     measured share of growth that is assistant output
     (`debt.output_share_of_growth`). It used to cut every admission by t, on
@@ -26,6 +29,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
+from itertools import pairwise
 
 M_TOK = 1_000_000.0
 
@@ -66,31 +70,43 @@ def admissions(sess) -> tuple[int, list[float]]:
     # Main chain only: the climb back out of a delegated run is not an
     # admission to this context. See `plan._admissions`.
     ctxs = [t.context for t in sess.main_turns]
-    baseline = min(ctxs)
+    baseline = sess.base_context
     adm: list[float] = []
-    prev = ctxs[0]
-    for i, c in enumerate(ctxs):
-        adm.append(0.0 if i == 0 else float(max(0, c - prev)))
+    prev = sess.opened.context if sess.opened else ctxs[0]
+    for c in ctxs:
+        adm.append(float(max(0, c - prev)))
         prev = c
     return baseline, adm
 
 
+def _left(sess) -> list[float | None]:
+    """What each turn's context still held above the baseline, where it had shrunk."""
+    ctxs = [t.context for t in sess.main_turns]
+    return [None, *(float(max(0, c - sess.base_context)) if c < was else None
+                    for was, c in pairwise(ctxs))]
+
+
 def simulate(sess, iv: Intervention, on: date | None = None) -> float:
     """Total context-read cost for this session under `iv`."""
-    if not sess.turns:
-        return 0.0
+    if all(t.sidechain for t in sess.turns):
+        return 0.0              # subagents only: there is no conversation to replay
     baseline, adm = admissions(sess)
-    r = sess.main_turns[0].rates(on).cache_read
-
     keep = 1 - iv.pool_fraction
 
     total = 0.0
-    cum = 0.0
-    for i, a in enumerate(adm):
+    # What the conversation opened with above its smallest context, which a later
+    # compaction can put below the opening.
+    # Less than that where a fork kept only part of what its parent opened with.
+    first = sess.main_turns[0].context
+    cum = max(0.0, min(first, sess.opened.context if sess.opened else first) - baseline) * keep
+    # Each turn at its own rate: one that changed model was priced whole at its first.
+    for i, (t, a, left) in enumerate(zip(sess.main_turns, adm, _left(sess), strict=True)):
+        if left is not None:
+            cum = min(cum, left * keep)
         if iv.split_turns and i and i % iv.split_turns == 0:
             cum = 0.0                       # fresh session: context back to baseline
         cum += a * keep
-        total += (baseline + cum) * r / M_TOK
+        total += (baseline + cum) * t.rates(on).cache_read / M_TOK
     return total
 
 
@@ -107,9 +123,10 @@ def evaluate(sessions, interventions: list[Intervention],
     for iv in interventions:
         iv = dataclasses.replace(iv, output_share=share)
         sim = base - sum(simulate(s, iv, on) for s in sessions.values())
-        # Multiplicative prediction, applied to the same addressable pool.
+        # Multiplicative prediction, applied to the same addressable pool: the main
+        # conversations, which are all `simulate` replays.
         from adder.measure.spend.debt import decompose_read_cost
-        _, _, pool = decompose_read_cost(sessions, on)
+        _, _, pool = decompose_read_cost(sessions, on, main_only=True)
         pred = pool * iv.pool_fraction
         if iv.split_turns:
             split_only = base - sum(
@@ -149,7 +166,7 @@ def report(sessions, on: date | None = None) -> str:
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
-    from adder.core.trace import load_sessions
+    from adder.core.filters import load_named
 
     ap = argparse.ArgumentParser(prog="adder simulate")
     ap.add_argument("root", nargs="?", default=None,
@@ -162,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     # setting. Resolved here so two commands cannot disagree
     # about which transcript directory `adder config` names.
     a.root = str(_root_of(a))
-    sessions = load_sessions(a.root)
+    sessions = load_named(a.root)
     if a.json:
         import json
 

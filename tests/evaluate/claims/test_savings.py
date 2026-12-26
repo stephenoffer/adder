@@ -6,6 +6,8 @@ import pytest
 
 from adder.core.trace import Session, Turn
 from adder.evaluate.claims.savings import (
+    Estimate,
+    _main_share,
     combine,
     delegation,
     explore_on_haiku,
@@ -90,6 +92,37 @@ class TestComposition:
         pool_saving, gen = combine(50.0, big, sep, total=100.0)
         assert pool_saving + gen <= 100.0
 
+    def test_a_cheaper_model_saves_only_on_the_reads_still_there(self):
+        """Against doing both to the records: cut the re-reads, then move what is left."""
+        s = {"a": _sess(150, sidechain=True)}
+        total = s["a"].cost
+        _, _, pool = decompose_read_cost(s)
+        cut = Estimate("cut", 0.4 * pool, "MODELLED", "", pool_fraction=0.4)
+        said = sum(combine(pool, [cut], [explore_on_haiku(s)], total=total))
+
+        floor = min(t.context for t in s["a"].turns)
+        for t in s["a"].turns:
+            t.cache_read = int(t.cache_read - 0.4 * max(0, t.context - floor))
+        done = total - (s["a"].cost - explore_on_haiku(s).saving)
+        whole = 0.4 * pool + explore_on_haiku({"a": _sess(150, sidechain=True)}).saving
+        assert said <= done * 1.01
+        assert whole > done * 1.05          # what counting both in full would say
+
+    def test_splitting_the_conversation_leaves_the_subagents_saving_alone(self):
+        """They share no dollars, so doing both saves what each does."""
+        s = {"a": _sess(400, ctx_step=1_000)}
+        s["a"].turns += _sess(150, sidechain=True).turns
+        _, _, pool = decompose_read_cost(s)
+        split, haiku = splitting(s), explore_on_haiku(s)
+        share = _main_share(s, pool)
+        assert split.saving > 0 and haiku.pool_overlap > 0 and 0 < share < 1
+        got = sum(combine(pool, [split], [haiku], total=s["a"].cost, main_share=share))
+        assert got == pytest.approx(split.saving + haiku.saving)
+
+    def test_what_reaches_only_the_conversation_cannot_remove_more_than_it(self):
+        only = Estimate("split", 0.0, "MODELLED", "", pool_fraction=0.9, main_only=True)
+        assert combine(100.0, [only, only], [], main_share=0.5)[0] == pytest.approx(50.0)
+
     def test_composing_them_is_less_than_adding_them(self):
         from adder.evaluate.claims.savings import Estimate
 
@@ -112,7 +145,27 @@ class TestEffortOnlyReachesTurnsAtThatEffort:
         assert effort_reduction({"a": s}).saving == 0.0
         assert full.saving > 0.0
 
+    def test_no_saving_still_says_how_much_ran_above_it(self):
+        from adder.evaluate.claims.savings import effort_reduction
 
+        s = _sess(200)
+        for i, t in enumerate(s.turns):
+            t.effort, t.out = ("medium", 1100) if i % 2 else ("xhigh", 1000)
+        e = effort_reduction({"a": s})
+        assert e.saving == 0.0 and "48% of output" in e.assumptions
+
+    def test_every_level_above_it_counts(self):
+        """Only `high` did, which was 2% of the output; 73% was at `xhigh`."""
+        from adder.evaluate.claims.savings import effort_reduction
+
+        s = _sess(200)
+        high = effort_reduction({"a": s}).generation_saving
+        for t in s.turns:
+            t.effort = "xhigh"
+        assert effort_reduction({"a": s}).generation_saving == pytest.approx(high * 0.6 / 0.4)
+
+
+@pytest.mark.usefixtures("pinned_ladder")
 class TestSeparateLevers:
     def test_model_routing_is_small_on_warm_contexts(self):
         """The original ask, quantified as the smallest lever."""
@@ -120,12 +173,35 @@ class TestSeparateLevers:
         _, _, pool = decompose_read_cost(sessions)
         assert model_routing(sessions).saving < pool * 0.05
 
+    def test_delegating_does_not_move_a_subagents_own_work(self):
+        """It priced a quarter of the subagents' turns as moved to subagents again."""
+        s = _sess(200)
+        alone = delegation({"a": s})
+        side = _sess(200, sidechain=True)
+        for t in side.turns:
+            t.agent_id = "x"
+        s.turns += side.turns
+        both = delegation({"a": s})
+        assert alone.saving > 0
+        assert both.saving == pytest.approx(alone.saving)
+        assert 0 < both.pool_fraction < alone.pool_fraction
+
+    def test_no_turn_is_in_both_model_rows(self):
+        """Subagents' turns were priced as downgraded here and moved to Haiku there."""
+        s = _sess(200, out=20_000, ctx_step=0)
+        alone = model_routing({"a": s})
+        side = _sess(200, out=20_000, ctx_step=0, sidechain=True)
+        assert alone.saving > 0 and explore_on_haiku({"a": side}).saving > 0
+        assert model_routing({"a": side}).saving == 0
+        s.turns += side.turns
+        assert model_routing({"a": s}).saving == pytest.approx(alone.saving)
+
     def test_explore_savings_need_subagents(self):
         assert explore_on_haiku({"a": _sess(50)}).saving == pytest.approx(0.0)
 
-    def test_explore_savings_measured_when_subagents_exist(self):
+    def test_explore_savings_when_subagents_exist(self):
         e = explore_on_haiku({"a": _sess(50, ctx_step=1_000, sidechain=True)})
-        assert e.saving > 0 and e.confidence == "MEASURED"
+        assert e.saving > 0 and e.confidence == "MODELLED"
 
     def test_a_subagent_the_cheap_tier_cannot_hold_is_not_counted(self):
         """Context gates feasibility before price: 270K does not fit in 200K."""
@@ -152,7 +228,9 @@ class TestSeparateLevers:
 class TestConfidenceLabelling:
     def test_tiers_are_distinguished(self):
         sessions = {"a": _sess(100, sidechain=True)}
-        assert explore_on_haiku(sessions).confidence == "MEASURED"
+        # It assumes the cheap model gets the work right, so it is not a measurement.
+        assert explore_on_haiku(sessions).confidence == "MODELLED"
+        assert "same turns" in explore_on_haiku(sessions).assumptions
         assert terseness(sessions).confidence == "ATTRIBUTED"
         assert delegation(sessions).confidence == "MODELLED"
 

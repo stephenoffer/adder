@@ -70,7 +70,7 @@ MAX_STATE_ENTRIES = 500
 ADVICE_TAKEN = _setting("guard_advice_taken", float, 0.5)
 
 
-def _seen(session: str, level: int) -> bool:
+def _seen(session: str, level: float) -> bool:
     try:
         state = json.loads(STATE.read_text(encoding="utf-8"))
         if not isinstance(state, dict):
@@ -120,7 +120,8 @@ def _context_verdict(r, sess, cwd, transcript=None) -> str:
         from adder.decide.handoff import budget, items_from
         from adder.measure.session.live import current_transcript
 
-        b = budget(sess, remaining=r.carry_turns, read_mult=r.read_mult)
+        b = budget(sess, remaining=r.carry_turns, read_mult=r.read_mult,
+                   limit=r.brief_limit())
         alt = r.compaction_net() if verdict == "restart" else r.restart_net()
         line = (f"[context] {verdict} now: worth ~${worth:,.2f} over the "
                 f"~{r.carry_turns:,.0f} turns expected to remain "
@@ -140,6 +141,84 @@ def _context_verdict(r, sess, cwd, transcript=None) -> str:
                 "session is the largest single saving.")
 
 
+def _moved_on(transcript, msg_id: str) -> bool:
+    """Has anything happened to the conversation since the reply `msg_id`?
+
+    Claude Code compacts a conversation left idle, and then the size of that reply's
+    context is not what the next prompt sends. A later reply on a model with no price
+    is missing from `sess`, which made a busy conversation look idle for hours.
+    Unreadable counts as yes: the cost of a wrong yes is a question not asked.
+    """
+    try:
+        with open(transcript, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - 8_000_000))
+            lines = fh.read().splitlines()
+    except (OSError, TypeError):
+        return True
+    for raw in reversed(lines):
+        if b'"assistant"' not in raw and b'"compact_boundary"' not in raw:
+            continue
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(d, dict) or d.get("isSidechain"):
+            continue
+        if d.get("subtype") == "compact_boundary":
+            return True
+        # Claude Code writes some replies itself, with no usage behind them.
+        msg = d.get("message")
+        if (d.get("type") == "assistant" and isinstance(msg, dict)
+                and msg.get("model") != "<synthetic>"):
+            # The same fallbacks `trace` names a turn by.
+            return str(msg.get("id") or d.get("requestId") or d.get("uuid") or "") != msg_id
+    return True
+
+
+def _cold_pause(payload: dict, sess, r, now=None) -> str:
+    """Why this prompt is being held, or "" to let it go.
+
+    The one moment a restart costs least: the cache has expired, so going on pays
+    to write the whole context again, and a person coming back after an hour is
+    already at a break. Said alongside the prompt it would be too late, because
+    the prompt is what pays. So it is held, once, and sending it again goes ahead.
+    """
+    from datetime import datetime, timezone
+
+    from adder.core.trace import INTERACTIVE, is_typed
+    from adder.measure.window.carry import COLD_AFTER, COLD_MIN_TOKENS, COLD_MIN_WORTH
+
+    if (not _setting("pause_cold", bool, False)
+            or _setting("guard_enforce", str, "off") == "shadow"     # which changes nothing
+            # A prompt held under `claude -p` is a job that silently did nothing.
+            or os.environ.get("CLAUDE_CODE_ENTRYPOINT") not in INTERACTIVE
+            # Commands, and what Claude Code sends itself: nobody would resend those.
+            or not is_typed(payload.get("prompt"))
+            or r.context < COLD_MIN_TOKENS):
+        return ""
+    reply = sess.main_turns[-1]
+    last = reply.when
+    idle = ((now or datetime.now(timezone.utc)) - last).total_seconds() if last else 0.0
+    if idle < COLD_AFTER or _moved_on(payload.get("transcript_path"), reply.msg_id):
+        return ""
+    rebuild = r.rebuild_cost()
+    worth = r.restart_net() + rebuild
+    if worth < COLD_MIN_WORTH:
+        return ""
+    # Asked once for each time it went cold. If that cannot be written down the
+    # prompt goes through: a hold nobody can get past is worse than any bill.
+    key, stamp = f"{sess.id}:cold", last.timestamp()
+    if _seen(key, stamp) or not _seen(key, stamp):
+        return ""
+    return (f"[adder] Held once: this conversation was idle for {idle / 3600:.1f} hours and its "
+            f"prompt cache has expired. Going on writes all {r.context:,} tokens again, about "
+            f"${rebuild:,.2f} before any reply. Starting fresh is worth about ${worth:,.2f}.\n"
+            "  To start fresh: run `adder handoff` in a terminal for what to carry over, then "
+            "/clear, and send your prompt with it.\n"
+            "  To go on here: send the prompt again.")
+
+
 def main() -> int:
     try:
         payload = json.load(sys.stdin)
@@ -151,7 +230,6 @@ def main() -> int:
 
     try:
         from adder.measure.session.live import analyse, current_session
-        from adder.pricing.cost import admitted_token_cost
     except ImportError:
         return 0
 
@@ -159,12 +237,23 @@ def main() -> int:
         # The transcript the harness names, not the newest one in the repo:
         # with two sessions open here, that was the other one's bill.
         sess = current_session(payload.get("cwd"), transcript=transcript)
-        if sess is None or sess.n_turns < 20:
+        if sess is None:
             return 0
         r = analyse(sess)
     except Exception:
         return 0  # a hook must never break the turn
 
+    try:
+        held = _cold_pause(payload, sess, r)
+    except Exception:
+        held = ""
+    if held:
+        # The reason is shown to the person and is not added to the context.
+        json.dump({"decision": "block", "reason": held}, sys.stdout)
+        return 0
+
+    if sess.n_turns < 20:
+        return 0
     level = 2 if (r.spent >= WARN_SPEND * 2 or r.context >= 800_000) else 1
     if r.spent < WARN_SPEND and r.context < WARN_CONTEXT:
         return 0
@@ -179,7 +268,7 @@ def main() -> int:
     except Exception:
         worth = None
 
-    per10k = admitted_token_cost(10_000, r.model, r.carry_turns)
+    per10k = r.admit_cost(10_000)
     parts = [
         f"[session cost] {r.turns:,} turns, {r.context:,} tokens in context, "
         f"${r.spent:,.2f} spent (${r.per_turn:.3f}/turn). "
@@ -230,7 +319,7 @@ def main() -> int:
     try:
         from adder.util.text import est_tokens
 
-        overhead = admitted_token_cost(est_tokens(message), r.model, r.carry_turns)
+        overhead = r.admit_cost(est_tokens(message))
         if worth is not None and worth * ADVICE_TAKEN <= overhead:
             return 0
     except Exception:

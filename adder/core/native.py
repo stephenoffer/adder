@@ -14,8 +14,9 @@ the usage and the model sit in different records:
   is `token_count`. Neither record is priceable without the other.
 * Gemini CLI writes one JSON document per session under
   `~/.gemini/tmp/<project-hash>/chats/`, with per-message `tokens`.
-* OpenCode writes one JSON file per message under
-  `~/.local/share/opencode/storage/message/<session-id>/`.
+* OpenCode writes one row per message to `~/.local/share/opencode/opencode.db`,
+  and before version 1.2 wrote one JSON file per message.
+* Qwen Code writes JSONL per session under `~/.qwen/projects/<cwd>/chats/`.
 
 So these readers work per file, carrying state from one record to the next,
 and `ingest.iter_turns` hands a file to them before it tries the per-record
@@ -37,11 +38,12 @@ it is taken as written.
 
 What is not known, and is therefore labelled rather than guessed
 ----------------------------------------------------------------
-OpenCode stores `tokens.reasoning` beside `tokens.output`. Whether `output`
-already includes it depends on which provider SDK filled the record in, and the
-file does not say. This reader bills `output` alone and keeps `reasoning` on
-the side in `thinking`, so the error, where there is one, is an under-count --
-the direction a cost tool can afford.
+OpenCode stores `tokens.reasoning` beside `tokens.output`. Version 2 writes
+`output` without it (`SessionUsage.tokens` in its source), and late version 1
+records a `total` that shows which way it was, so there it is added. An older
+record says nothing: `output` alone is billed and `reasoning` stays on the side
+in `thinking`, so the error, where there is one, is an under-count -- the
+direction a cost tool can afford.
 
 How the module is laid out
 --------------------------
@@ -50,122 +52,41 @@ that agent: where it keeps transcripts, the names a person types for it, the
 harness it implies, how to recognise one of its files from the first few
 kilobytes, and how to read one into `ingest.Usage` -- the same normalized
 record the per-record API adapters produce, so both paths share one
-conversion into `Turn`. Adding an agent is one subclass and one entry in
-`AGENTS`; nothing else in the tree lists agents.
+conversion into `Turn`. The class and the helpers are in `core/agents/base.py`, and
+the newer readers each have a file beside it. Adding an agent is one subclass, one
+entry in `AGENTS` and one profile in `harness`.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, ClassVar
 
-from adder.core.ingest import Usage, admit, count, iter_records
+from adder.core.agents.base import (
+    Agent,
+    iso_ms,
+    load_json,
+    model_id,
+    open_db,
+    slug,
+    text,
+)
+from adder.core.agents.cline import Cline
+from adder.core.agents.copilot import Copilot
+from adder.core.agents.goose import Goose
+from adder.core.agents.pi import Pi
+from adder.core.ingest import GEMINI, Usage, admit, count, iter_records, usage_from
 from adder.core.trace import Turn
 from adder.pricing.registry import is_known
 
 # ---------------------------------------------------------------------------
-# Shared helpers
+# The agents
 # ---------------------------------------------------------------------------
-
-
-def _slug(cwd: Any) -> str:
-    """A project label in Claude Code's own encoding, so `project_name` applies.
-
-    Claude Code names a project directory by its path with `/` turned into
-    `-`. Reusing that spelling means every report that groups or prints by
-    project treats a Codex session in `~/app` and a Claude session in `~/app` as
-    the same project, which they are.
-    """
-    if not isinstance(cwd, str) or not cwd:
-        return ""
-    return cwd.replace("\\", "/").rstrip("/").replace("/", "-")
-
-
-def _iso_ms(v: Any) -> str | None:
-    """Epoch milliseconds to ISO-8601, or None."""
-    if not isinstance(v, (int, float)) or v <= 0:
-        return None
-    try:
-        return datetime.fromtimestamp(float(v) / 1000.0, tz=timezone.utc).isoformat()
-    except (OverflowError, OSError, ValueError):
-        return None
-
-
-def _str(v: Any) -> str | None:
-    return v if isinstance(v, str) and v else None
-
-
-def _model(raw: Any, provider: Any = "") -> str:
-    """A model id the registry can price, trying the provider-qualified form too."""
-    if not isinstance(raw, str) or not raw:
-        return ""
-    if is_known(raw) or not isinstance(provider, str) or not provider:
-        return raw
-    qualified = f"{provider}/{raw}"
-    return qualified if is_known(qualified) else raw
-
-
-def _load_json(path: Path) -> Any:
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
-    except (OSError, ValueError):
-        return None
-
-
-# ---------------------------------------------------------------------------
-# The base class
-# ---------------------------------------------------------------------------
-
-
-class Agent:
-    """One agent CLI, described by where it writes and how to read what it wrote.
-
-    Subclasses set the class attributes and implement `claims` and `usages`.
-    The base supplies everything derived from those: the transcript directory
-    under a home, the turns a file holds, and the deduplication every native
-    format needs because every one of them can repeat a call.
-    """
-
-    name: ClassVar[str] = ""
-    # The harness this agent runs as. Usually its own name; kept separate so an
-    # agent and a harness can be renamed independently.
-    harness: ClassVar[str] = ""
-    # Transcript directory, relative to the home directory. Resolved when
-    # asked for, never at import, so a test that moves HOME moves it too.
-    root: ClassVar[tuple[str, ...]] = ()
-    aliases: ClassVar[tuple[str, ...]] = ()
-
-    def root_in(self, home: Path | None = None) -> Path:
-        return (home or Path.home()).joinpath(*self.root)
-
-    def claims(self, path: Path, head: str) -> bool:
-        """Is `path`, whose first few kilobytes are `head`, one of this agent's files?"""
-        return False
-
-    def usages(self, path: Path) -> Iterator[tuple[Usage, str, str]]:
-        """Every priced call in `path`, as (usage, session, project)."""
-        return iter(())
-
-    def turns(self, path: Path) -> Iterator[Turn]:
-        """`usages` converted to turns, each call counted once.
-
-        The id check is here rather than in each reader because the hazard is
-        common to all of them: a resumed Codex rollout replays its events into
-        a new file, and a Gemini CLI chat file is rewritten whole on every
-        message.
-        """
-        seen: set[str] = set()
-        for u, session, project in self.usages(Path(path)):
-            t = u.to_turn(session=session, project=project)
-            if t.msg_id and t.msg_id in seen:
-                continue
-            seen.add(t.msg_id)
-            yield t
 
 
 class ClaudeCode(Agent):
@@ -178,6 +99,11 @@ class ClaudeCode(Agent):
     name = harness = "claude-code"
     root = (".claude", "projects")
     aliases = ("claude", "cc", "claude-cli")
+
+
+# Codex's built-in provider ids that are spelled differently in the price lists.
+_CODEX_PROVIDERS = {"oss": "ollama", "amazon-bedrock-runtime": "amazon-bedrock",
+                    "gcp": "google-vertex"}
 
 
 class Codex(Agent):
@@ -202,7 +128,7 @@ class Codex(Agent):
             '"type":"session_meta"' in first or '"type":"turn_context"' in first)
 
     def usages(self, path: Path) -> Iterator[tuple[Usage, str, str]]:
-        session, project, model, effort = path.stem, "", "", ""
+        session, project, model, effort, provider = path.stem, "", "", "", ""
         last_total: tuple[int, ...] | None = None
         pending: list[str] = []
         for d in iter_records(path):
@@ -210,10 +136,14 @@ class Codex(Agent):
             p = d.get("payload") if isinstance(d.get("payload"), dict) else {}
             if kind == "session_meta":
                 session = str(p.get("id") or session)
-                project = _slug(p.get("cwd")) or project
+                project = slug(p.get("cwd")) or project
+                # Who served it: a model run in LM Studio here has its host's
+                # name nowhere else. `oss` is what `--oss` was called first.
+                provider = str(p.get("model_provider") or "")
+                provider = _CODEX_PROVIDERS.get(provider, provider)
             elif kind == "turn_context":
-                model = str(p.get("model") or model)
-                project = project or _slug(p.get("cwd"))
+                model = model_id(p.get("model"), provider) or model
+                project = project or slug(p.get("cwd"))
                 mode = p.get("collaboration_mode")
                 chosen = mode.get("settings") if isinstance(mode, dict) else None
                 effort = str(p.get("effort") or (chosen or {}).get("reasoning_effort")
@@ -233,14 +163,19 @@ class Codex(Agent):
                 last_total = key
                 inp = count(last.get("input_tokens"))
                 cached = min(count(last.get("cached_input_tokens")), inp)
+                # Zero on all 5,152 calls this was checked against, so whether it
+                # sits inside the input total is not observed. Taken as inside,
+                # like the reads, and capped so it can never add a token.
+                written = min(count(last.get("cache_write_input_tokens")), inp - cached)
                 out = count(last.get("output_tokens"))
                 tools, pending = tuple(pending), []
                 if not model or not (inp or out):
                     continue
                 yield Usage(
-                    uncached_in=inp - cached, cache_read=cached, cache_write=0,
+                    uncached_in=inp - cached - written, cache_read=cached,
+                    cache_write=written,
                     out=out, thinking=count(last.get("reasoning_output_tokens")),
-                    model=model, ts=_str(d.get("timestamp")), effort=effort,
+                    model=model, ts=text(d.get("timestamp")), effort=effort,
                     tools=tools,
                     # The cumulative total is unique per call within a session
                     # and survives a resumed rollout replaying the same events.
@@ -264,15 +199,18 @@ class GeminiCli(Agent):
 
     def claims(self, path: Path, head: str) -> bool:
         flat = head.replace(" ", "").replace("\n", "")
-        return flat.startswith("{") and '"sessionId"' in flat and '"messages"' in flat
+        # Cline's `<session>.messages.json` opens with the same two keys.
+        return (flat.startswith("{") and '"sessionId"' in flat and '"messages"' in flat
+                and not Path(path).name.endswith(".messages.json"))
 
     def usages(self, path: Path) -> Iterator[tuple[Usage, str, str]]:
-        doc = _load_json(path)
+        doc = load_json(path)
         if not isinstance(doc, dict):
             return
         session = str(doc.get("sessionId") or path.stem)
         project = str(doc.get("projectHash") or path.parent.parent.name)
-        for i, m in enumerate(doc.get("messages") or ()):
+        messages = doc.get("messages")
+        for i, m in enumerate(messages if isinstance(messages, list) else ()):
             if not isinstance(m, dict) or m.get("type") != "gemini":
                 continue
             tok = m.get("tokens")
@@ -282,66 +220,211 @@ class GeminiCli(Agent):
             cached = min(count(tok.get("cached")), prompt)
             think = count(tok.get("thoughts"))
             out = count(tok.get("output")) + think
-            model = _model(m.get("model") or doc.get("model"))
+            model = model_id(m.get("model") or doc.get("model"))
             if not model or not (prompt or out):
                 continue
             yield Usage(
                 uncached_in=prompt - cached + count(tok.get("tool")),
                 cache_read=cached, cache_write=0, out=out, thinking=think,
-                model=model, ts=_str(m.get("timestamp")),
-                tools=[str(c["name"]) for c in (m.get("toolCalls") or ())
+                model=model, ts=text(m.get("timestamp")),
+                tools=[str(c["name"]) for c in (m["toolCalls"] if isinstance(
+                           m.get("toolCalls"), list) else ())
                        if isinstance(c, dict) and c.get("name")],
                 msg_id=f"gemini:{session}:{m.get('id') or i}",
             ), session, project
 
 
-class OpenCode(Agent):
-    """OpenCode messages: one JSON file each under `storage/message/<session>/`.
+class QwenCode(Agent):
+    """Qwen Code chats: `~/.qwen/projects/<cwd>/chats/<session>.jsonl`.
 
-    Input is stored net of the cache, with reads and writes beside it, which is
-    already the convention `Turn` uses. See the module docstring for why
-    `reasoning` is not added to `output`.
+    A Gemini CLI fork that kept Google's usage record and changed the file: one
+    JSON record a line, with the counts under `usageMetadata`. The prompt count
+    includes the cached part, as Google's does. The output count does not follow
+    Google: for every OpenAI-compatible endpoint Qwen Code copies in a total that
+    already holds the reasoning. The record's own total says which it is, and
+    with no total the reasoning is taken as inside, which can only under-count.
     """
+
+    name = harness = "qwen-code"
+    root = (".qwen", "projects")
+    aliases = ("qwen", "qwen-cli")
+
+    def claims(self, path: Path, head: str) -> bool:
+        flat = head.replace(" ", "")
+        return (flat.startswith("{") and Path(path).parent.name == "chats"
+                and '"sessionId"' in flat and '"uuid"' in flat)
+
+    def usages(self, path: Path) -> Iterator[tuple[Usage, str, str]]:
+        # The directory is the working directory with every punctuation mark
+        # turned into a dash, which is Claude Code's spelling too.
+        project = Path(path).parent.parent.name
+        for i, d in enumerate(iter_records(path)):
+            if d.get("type") != "assistant" or not isinstance(d.get("usageMetadata"), dict):
+                continue
+            u = usage_from({"usageMetadata": d["usageMetadata"], "model": d.get("model"),
+                            "timestamp": d.get("timestamp")}, fmt=GEMINI)
+            if u is None:
+                continue
+            meta = d["usageMetadata"]
+            said = count(meta.get("candidatesTokenCount"))
+            if count(meta.get("totalTokenCount")) != (
+                    count(meta.get("promptTokenCount")) + said + (u.thinking or 0)):
+                u.out = said
+            session = str(d.get("sessionId") or path.stem)
+            u.msg_id = f"qwen:{session}:{d.get('uuid') or i}"
+            yield u, session, project
+
+
+class OpenCode(Agent):
+    """OpenCode messages, from its database or the files it replaced.
+
+    Since 1.2 every message is a row in `~/.local/share/opencode/opencode.db`;
+    before that each was a JSON file under `storage/message/<session>/`. The
+    JSON is the same in both. Input is stored net of the cache, with reads and
+    writes beside it, which is already the convention `Turn` uses. See the module
+    docstring for why `reasoning` is not added to `output`.
+
+    Version 2 copies version 1's sessions into new tables and leaves the old
+    rows where they were. Reading both counts every imported session twice, so
+    an old row is used only when its session was never imported.
+    """
+
+    db = "opencode.db"
+    model_needs_reader = True
+
+    def root_in(self, home: Path | None = None) -> Path:
+        """The database when there is one. It holds everything the files did."""
+        db = (home or Path.home()).joinpath(*self.root[:-2], self.db)
+        return db if db.is_file() else (home or Path.home()).joinpath(*self.root)
 
     name = harness = "opencode"
     root = (".local", "share", "opencode", "storage", "message")
     aliases = ("open-code",)
 
     def claims(self, path: Path, head: str) -> bool:
+        if head.startswith("SQLite format 3"):
+            return Path(path).name.startswith(Path(self.db).stem)
         flat = head.replace(" ", "").replace("\n", "")
         return (flat.startswith("{") and Path(path).name.startswith("msg_")
                 and '"sessionID"' in flat and '"role"' in flat)
 
     def usages(self, path: Path) -> Iterator[tuple[Usage, str, str]]:
-        m = _load_json(path)
-        if not isinstance(m, dict) or m.get("role") != "assistant":
+        if Path(path).suffix == ".db":
+            # Forking a session clones its messages under new ids. Two calls do
+            # not start in the same millisecond with the same counts, so a
+            # repeat of both is the clone.
+            seen: set[str] = set()
+            for mid, session, where, m, net in _opencode_rows(path):
+                when = m.get("time") if isinstance(m.get("time"), dict) else {}
+                if when.get("created"):
+                    call = json.dumps([when["created"], m.get("tokens")], sort_keys=True)
+                    if call in seen:
+                        continue
+                    seen.add(call)
+                yield from self._usage(m, mid, session, where, net)
             return
+        m = load_json(path)
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            yield from self._usage(m, path.stem, path.parent.name, "")
+
+    def _usage(self, m: dict, mid: str, session: str, directory: str,
+               net: bool = False) -> Iterator[tuple[Usage, str, str]]:
         tok = m.get("tokens")
         if not isinstance(tok, dict):
             return
         cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
-        model = _model(m.get("modelID"), m.get("providerID"))
+        # Version 2 nests the pair; version 1 has it at the top.
+        named = m.get("model") if isinstance(m.get("model"), dict) else m
+        model = model_id(named.get("modelID") or named.get("id") if named is not m
+                       else m.get("modelID") or m.get("model"), named.get("providerID"))
         inp, out = count(tok.get("input")), count(tok.get("output"))
         read, write = count(cache.get("read")), count(cache.get("write"))
+        think = count(tok.get("reasoning"))
+        if net or (think and count(tok.get("total")) == inp + out + read + write + think):
+            out += think
         if not model or not (inp or out or read or write):
             return
         where = m.get("path") if isinstance(m.get("path"), dict) else {}
         time = m.get("time") if isinstance(m.get("time"), dict) else {}
         yield Usage(
             uncached_in=inp, cache_read=read, cache_write=write, out=out,
-            thinking=count(tok.get("reasoning")), model=model,
-            ts=_iso_ms(time.get("created")),
-            msg_id=f"opencode:{m.get('id') or path.stem}",
-        ), str(m.get("sessionID") or path.parent.name), _slug(
-            where.get("root") or where.get("cwd"))
+            thinking=think, model=model,
+            ts=iso_ms(time.get("created")),
+            msg_id=f"{self.name}:{m.get('id') or mid}",
+        ), str(m.get("sessionID") or session), slug(
+            where.get("root") or where.get("cwd") or directory)
+
+
+class KiloCode(OpenCode):
+    """Kilo Code: an OpenCode fork with the same rows in a database of its own name.
+
+    Its output leaves the reasoning out and its `total` says so, which is how
+    `OpenCode` tells.
+    """
+
+    db = "kilo.db"
+    name = harness = "kilo-code"
+    root = (".local", "share", "kilo", "storage", "message")
+    aliases = ("kilo", "kilocode")
+
+
+def _opencode_rows(path: Path) -> Iterator[tuple[str, str, str, dict, bool]]:
+    """(message id, session id, directory, message, net) for each model call.
+
+    `net`: written by version 2, whose output leaves the reasoning out. Not
+    claimed for a session version 1 also holds: its rows were copied as they were.
+
+    Kilo Code has a `session_message` table and no `session_v2`. Its calls are all in
+    `message`, so the new table is read only where version 2's sessions are.
+    """
+    queries = {
+        "session_message": (
+            "SELECT m.id, m.session_id, s.directory, m.data FROM session_message m "
+            "LEFT JOIN session_v2 s ON s.id = m.session_id "
+            "WHERE m.type IN ('assistant', 'compaction') ORDER BY m.session_id, m.seq"),
+        "message": (
+            "SELECT m.id, m.session_id, s.directory, m.data FROM message m "
+            "LEFT JOIN session s ON s.id = m.session_id "
+            "ORDER BY m.session_id, m.time_created"),
+    }
+    imported: set[str] = set()
+    old: set[str] = set()
+    try:
+        with closing(open_db(path)) as db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master")}
+            if "session_v2" in tables:
+                imported = {r[0] for r in db.execute("SELECT id FROM session_v2")}
+            if "session" in tables:
+                old = {r[0] for r in db.execute("SELECT id FROM session")}
+            for table, sql in queries.items():
+                if table not in tables or (table == "session_message"
+                                           and "session_v2" not in tables):
+                    continue
+                for mid, session, directory, data in db.execute(sql):
+                    if table == "message" and session in imported:
+                        continue
+                    try:
+                        m = json.loads(data)
+                    except (TypeError, ValueError, RecursionError):
+                        continue
+                    # Version 1 keeps the user's messages in the same table.
+                    if isinstance(m, dict) and (table != "message"
+                                                or m.get("role") == "assistant"):
+                        yield (str(mid), str(session), str(directory or ""), m,
+                               table != "message" and session not in old)
+    except sqlite3.Error:
+        # A schema this has not seen, or a locked file. No rows, and `adder
+        # doctor` names the file as one it could not read.
+        return
 
 
 # Claude Code first: when its directory has sessions it is the default root.
-AGENTS: tuple[Agent, ...] = (ClaudeCode(), Codex(), GeminiCli(), OpenCode())
+AGENTS: tuple[Agent, ...] = (ClaudeCode(), Codex(), GeminiCli(), OpenCode(), QwenCode(),
+                             Copilot(), Cline(), Goose(), KiloCode(), Pi())
 BY_NAME: dict[str, Agent] = {a.name: a for a in AGENTS}
 _ALIASES: dict[str, Agent] = {k: a for a in AGENTS for k in (a.name, *a.aliases)}
 
-CLAUDE_CODE, CODEX, GEMINI_CLI, OPENCODE = (a.name for a in AGENTS)
+CLAUDE_CODE, CODEX, GEMINI_CLI, OPENCODE, QWEN_CODE = (a.name for a in AGENTS[:5])
 
 
 # ---------------------------------------------------------------------------
@@ -382,7 +465,7 @@ def discover(home: Path | None = None) -> dict[str, Path]:
     "found it but could not read it" gets said, and it needs this list to say
     it about.
     """
-    return {a.name: a.root_in(home) for a in AGENTS if a.root_in(home).is_dir()}
+    return {a.name: r for a in AGENTS if (r := a.root_in(home)).exists()}
 
 
 # Roots already seen to hold a session. Only the positive answer is kept: a
@@ -400,7 +483,7 @@ def has_sessions(root: Path) -> bool:
     67-session replay into one that did not finish in fifteen minutes.
     """
     key = str(Path(root).expanduser())
-    if key in _HAS_SESSIONS:
+    if key in _HAS_SESSIONS or (Path(root).suffix == ".db" and Path(root).is_file()):
         return True
     try:
         for pattern in ("*.jsonl", "*.json"):
@@ -424,6 +507,8 @@ def agent_of_root(root: Path | str) -> str | None:
         return named.name
     parts = Path(root).expanduser().parts
     for a in AGENTS:
+        if (parts and a.db and parts[-1] == a.db) or (a.folder and a.folder in parts):
+            return a.name
         n = len(a.root)
         if any(tuple(parts[i:i + n]) == a.root for i in range(len(parts) - n + 1)):
             return a.name
@@ -443,6 +528,13 @@ _TAIL = 256 * 1024
 
 
 def _models_near_end(path: Path) -> list[str]:
+    a = owner(path)
+    if a is not None and a.model_needs_reader:
+        # Through the reader, which joins the provider on. The bare id of a model
+        # served by vLLM here is also the id of the hosted one.
+        used = sorted(((u.ts or "", u.model) for u, _, _ in a.usages(path)),
+                      key=lambda x: x[0])
+        return [m for _, m in used]
     try:
         with Path(path).open("rb") as fh:
             fh.seek(0, 2)

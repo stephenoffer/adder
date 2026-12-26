@@ -69,8 +69,8 @@ instead of a guess (`p_fail` starts at a cautious 0.5 prior and converges as
 history accumulates):
 
 ```bash
-adder outcomes record --tier T1 --model claude-sonnet-5 --project <name>
-adder outcomes record --tier T0 --model claude-haiku-4-5 --project <name> --escalated
+adder outcomes record --tier T1 --model claude-sonnet-5-6 --project <name>
+adder outcomes record --tier T0 --model claude-haiku-5-5 --project <name> --escalated
 ```
 
 Pass `--escalated` if that tier replied `ESCALATE`; leave it off if the tier
@@ -94,6 +94,6 @@ needs and what failure rate it has to beat.
 ## Verify
 
 After dispatch, confirm the model that actually ran. An organisation
-`availableModels` allowlist, or a `CLAUDE_CODE_SUBAGENT_MODEL` environment
-variable, silently substitutes a different model — so treat the agent's own claim
+`availableModels` allowlist, or `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` in the
+environment, silently substitutes a different model — so treat the agent's own claim
 about which model it is as unreliable.

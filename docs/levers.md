@@ -9,7 +9,7 @@
 | Write 30% less (leverage 4.7x) | $880 | attributed |
 | Compact sessions that ran full and never did | $719 | modelled |
 | *(separate)* per-turn model downgrade | $26 | modelled |
-| *(separate)* Explore/subagents on Haiku | $22 | **measured** |
+| *(separate)* Explore/subagents on Haiku | $22 | modelled |
 | *(separate)* delete duplicated resident memory | $0 | attributed |
 | *(separate)* recoverable cache rebuilds | $0 | **measured** |
 | Skip re-reads of content already in context | *not in this run* | attributed |
@@ -124,16 +124,19 @@ It is missing from the table for a structural reason, not an oversight. The
 pooled levers are substitutes that drain one pool, and this one is not. It
 changes the *price* of whatever is left in the pool after the others, so it multiplies
 rather than competes. Composing it into that table would be wrong twice over.
-`adder plan` handles it instead, as the last row of a cumulative regime.
+`adder plan` handles it instead, near the end of a cumulative regime.
 
-Measured on the same transcripts, and the reason the distinction matters:
+Measured on the December 2026 transcripts, and the reason the distinction
+matters:
 
 ```
-  + 30% terser, 40% less tool output        $     2,434         3.5x
-  + start sessions on claude-sonnet-5       $     1,488         5.8x
+  + 30% terser, 40% less tool output        $    22,219         1.9x
+  + start sessions on claude-sonnet-5-6     $    19,209         2.2x
+  + run subagents on claude-sonnet-5-6      $    15,409         2.8x
 ```
 
-One row, and it cuts what four levers had left by 39%. It is also the least
+Two rows, and they cut what the other levers had left by 31%. The second is the
+larger here because subagents were 46% of the bill. This is also the least
 certain number in this repo: it is a rate substitution, so it says what the same
 tokens would have cost and not that the cheaper model would have produced them.
 `adder plan --session-rework` is the knob for that doubt, and the default of 20%
@@ -190,7 +193,7 @@ still resident and is served at 0.10x. Only the session's own tail is written.
 Because the optimum goes as `sqrt(W)`, pricing the restart correctly moved the
 cadence from 33 turns to 19 on the 84-session history this page's first tables
 come from, and per-turn input cost fell **6.1x** against the 536-turn sessions
-that workload ran. On the current 78 sessions the solved cadence is 34 turns:
+that workload ran. On the December 2026 history the solved cadence is 27 turns:
 
 ```
   on the assumed rebuild       33 turns   $ 0.0346 per turn
@@ -198,16 +201,17 @@ that workload ran. On the current 78 sessions the solved cadence is 34 turns:
   as run (536 turns)                      $ 0.1647 per turn
 ```
 
-That is the single largest lever in `adder plan`: on its own it takes the
-ladder from 1.0x to 2.5x, and every row after it multiplies a smaller bill.
+It takes the `adder plan` ladder from 1.02x to 1.18x. It was quoted as 2.5x while
+the replay restarted subagents along with the conversation, which nobody can do
+([benchmark.md](benchmark.md)).
 Note that the table at the top of this page still prices splitting at a 300-turn cadence, because `adder savings` prices
 each lever in isolation against the read pool and has no restart term to solve.
 `adder plan` is where the cadence is solved and the restart is charged. Two caveats travel with it:
 
 - The handoff is modelled, and it is now the softest input in the tool. A
-  restart every 34 turns only works if 2,000 tokens is enough to carry the
+  restart every 27 turns only works if 2,000 tokens is enough to carry the
   thread. `adder plan --handoff` sweeps it: at 50,000 tokens the cadence
-  stretches to 56 turns and the multiple falls from 5.8x to 4.2x. The direction survives
+  stretches to 50 turns and the multiple falls from 2.8x to 2.5x. The direction survives
   the sweep; the magnitude does not.
 - Warmth is only relied on inside the TTL. Openings here measure warm even
   after gaps of days, which no TTL explains, so that observation is excluded
@@ -228,35 +232,40 @@ adder plan --target 10
 ```
 
 ```
-  Measured spend            $     8,634   45,891 turns, 78 sessions
-  Replay of the same turns  $     8,637   residual +0.0% -- everything below is relative to this
-  Restart cadence, solved rather than assumed: 34 turns: k* = sqrt(2W/(m*r*g)) at a
-  $0.2865 restart [measured], 924 tok/turn of growth and a 0.106x re-read multiplier.
-  A restart is charged what an opening actually costs -- 48% of it is a cache read.
-  Delegation threshold, likewise: delegate reads over ~6,134 tok: below that the
-  subagent's 34,600-token opening, the turn that dispatches it and the summary cost
-  more than the 17 re-reads they avoid.
+  Measured spend            $    50,854   540,143 turns, 9234 sessions
+  Replay of the same turns  $    50,854   residual +0.0%
+  On today's Claude Code    $    42,541   compacting near 400K, as it does by default now;
+  everything below is relative to this
+  Context growth is ~49% assistant output, ~51% tool output and user input.
+  Restart cadence, solved rather than assumed: 27 turns: k* = sqrt(2W/(m*r*g)) at a $0.1494 restart [measured], 1,321 tok/turn of growth and a 0.079x re-read multiplier.
+  A restart is charged what an opening actually costs -- 45% of it is a cache read.
+  Delegation threshold, likewise: delegate reads over ~1,724 tok: below that the subagent's 34,600-token opening, the turn that dispatches it and the summary cost more than the 13 re-reads they avoid.
+
+  Each row adds ONE lever to the row above it. They are substitutes:
+  quoting them separately and adding up double-counts the same pool.
 
   regime                                          total  vs baseline  tok deleg.
   -----------------------------------------------------------------------------
-  as run                                    $     8,637         1.0x           -
-  delegate reads over 6,100 tok             $     8,434         1.0x          2%
-  + right-size the subagent                 $     8,388         1.0x          3%
-  + split sessions at 34 turns              $     3,494         2.5x          2%
-  + effort high -> medium                   $     2,924         3.0x          2%
-  + 30% terser, 40% less tool output        $     2,434         3.5x          2%
-  + start sessions on claude-sonnet-5       $     1,488         5.8x          2%
+  today's Claude Code                       $    42,541         1.0x           -
+  delegate reads over 1,700 tok             $    42,580         1.0x          1%
+  + right-size the subagent                 $    41,654         1.0x          7%
+  + split sessions at 27 turns              $    35,916         1.2x          6%
+  + effort down to medium                   $    35,123         1.2x          6%
+  + 30% terser, 40% less tool output        $    27,039         1.6x          6%
+  + start sessions on claude-sonnet-5-6     $    23,711         1.8x          6%
+  + run subagents on claude-sonnet-5-6      $    18,740         2.3x          6%
 
-  Target 10x means getting $8,637 down to $864.
-  The regime above reaches 5.8x, short by $624.
-  Nothing on the grid reaches it. The hardest setting of every lever reaches 6.6x
-  ($1,316), of which $55 is work that has to happen somewhere at somebody's
+  Target 10x means getting $42,541 down to $4,254.
+  The regime above reaches 2.3x, short by $14,486.
+  Searching the grid for the mildest configuration that does...
+  Nothing on the grid reaches it. The hardest setting of every lever reaches 3.6x
+  ($11,725), of which $5,312 is work that has to happen somewhere at somebody's
   rate. Getting past that needs a different lever, not a harder setting on these ones.
 ```
 
 ### Both thresholds are solved, not chosen
 
-`34 turns` used to be a round `300`, and the delegation threshold used to be
+`27 turns` used to be a round `300`, and the delegation threshold used to be
 a round `5,000`. Both are set by the prompt cache, and both were being guessed.
 The arithmetic is in the two sections above.
 
@@ -265,9 +274,9 @@ properly. Priced as a 400-token brief and one uncached pass, a subagent looked
 nearly free and the threshold solved to ~300 tokens, delegating 99% of what
 the session admitted. A real subagent opens on a median 34.6K tokens of its
 own system prompt, tools and memory, and the turn that dispatches it re-reads
-the whole main context. Charged both, delegation pays only past ~6,000 tokens
-and touches 2% of admitted tokens. On this history it is a small lever, and
-session length is the large one.
+the whole main context. Charged both, delegation pays only past ~1,700 tokens
+on this history and touches 1-7% of admitted tokens. It is a small lever;
+session length, output and the subagents' own model are the large ones.
 
 Three things make this different from the savings table.
 
@@ -294,7 +303,7 @@ Every earlier estimate here used "assume 25% of turns are delegable", which is
 a guess with a percent sign on it and is not a rule anyone can follow. The
 regime triggers on something the transcript records exactly, which is how many
 tokens a step would pull into context. So "delegate anything over 5,000 tokens"
-is checkable, followable, and the share it matches, 2% of admitted tokens
+is checkable, followable, and the share it matches, 8% of admitted tokens
 at the threshold above, is a measurement.
 
 When no configuration on the grid meets the target, the report says so and names

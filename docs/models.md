@@ -14,7 +14,10 @@ knew.
 `adder models refresh` builds a catalog from two public sources:
 
 **LMArena** publishes head-to-head Elo per model, per board, with vote counts
-and licences. It is the only cross-vendor quality signal that updates within
+and licences, as a daily dataset on Hugging Face. Boards have separate scales, so
+adder compares two models only on a board that rates both. Its Agent Arena board
+adds how much output each model writes per task, which `adder pick` uses to scale
+cost: a cheap model that writes four times as much is not four times cheaper. It is the only cross-vendor quality signal that updates within
 days of a launch and is not self-reported by the vendor.
 
 **OpenRouter's model index** publishes price, context window, cache rates,
@@ -38,10 +41,16 @@ Everything is layered:
 bundled snapshot  <  ~/.claude/adder/catalog.json  <  ./.adder/catalog.json  <  prices.py
 ```
 
-Later layers win **field by field**, not wholesale. A refresh that fails to
+The first two are ordered by date, so a refresh older than the installed version of
+adder does not override its prices. Later layers win **field by field**, not wholesale. A refresh that fails to
 price one model does not blank the price already on disk, and a project that
 pins a single rate does not erase everything else known about that model.
 First-party Claude rates sit on top and are the only entries marked `verified`.
+
+That top layer is kept by hand, so it goes stale when Anthropic ships something.
+`adder doctor` and `adder models refresh` compare it with the last refresh and name
+every Claude model or price it is missing or has wrong. It is not corrected from
+the refresh: update adder for that.
 
 `ADDER_CATALOG=<path>` replaces the whole stack with one file. A
 recommendation that depends on whatever happened to be cached on the machine
@@ -168,6 +177,46 @@ The `carry` term is why a model 5x cheaper per token that pulls 3x more into
 the main context is the expensive choice by turn forty, and `switch` is why
 moving a warm 300K conversation to a cheaper vendor usually loses money before
 it saves any.
+
+## Who serves an open-weight model
+
+Many companies sell the same open weights, at different prices, windows and
+precisions. The lowest list price is often not the cheapest place to run an
+agent, because an agent re-reads its whole context every turn and some hosts
+give no discount for that.
+
+```bash
+adder models refresh --hosts moonshotai/kimi-k3   # fetches the list
+adder hosts moonshotai/kimi-k3                    # ranks it for this session, offline
+```
+
+`adder hosts` prices the rest of your session on each host: the first turn
+uncached, then the old prompt at that host's cached rate and the new tokens at
+its input rate. It prints the cost again with no cache hits at all, the hit rate
+at which the winner changes, and the OpenRouter `provider` block that keeps the
+session on it. The hit rate is an assumption (98%), since no host publishes one.
+`--min-bits 8` leaves out lower-precision and undeclared hosts.
+
+The report also ranks providers that sell the model direct, such as Groq,
+Together, Bedrock and Vertex, and prints a LiteLLM proxy config that uses the cheapest and falls back to another
+company. Those come
+from a bundled list, so they show up without a fetch. They carry no quantization
+or uptime, because the source does not publish either. Spot and flex offers are
+left out: they are cheap because the provider can interrupt them.
+
+## A model on your own machine
+
+`ollama/`, `vllm/` and similar ids are never given the hosted model's price, and
+neither is a named build such as `glm-5.3-nvfp4` that no host in the catalog sells.
+Turn what the machine costs into one:
+
+```bash
+adder models local ollama/qwen3-coder:30b --per-hour 1.20 \
+  --input-tps 2500 --output-tps 60 --context 65536
+```
+
+It prints an entry to put in `.adder/catalog.json`. The price is only as good as
+the throughput you give it, and it assumes the machine is busy.
 
 ## Combinations
 

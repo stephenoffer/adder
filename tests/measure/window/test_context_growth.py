@@ -281,3 +281,48 @@ class TestOverAttribution:
         assert "Accounted for by the sources above: 1000%" in out
         assert "shortfall" not in out
         assert "over-attributed" in out
+
+
+class TestOnePopulation:
+    """What subagents and unpriced sessions read was set against the main context's
+    growth, so the sources explained 183% of it and the advice came out backwards."""
+
+    def _root(self, write_jsonl):
+        def rows(sid, uid, n, side=False):
+            return [
+                {"type": "assistant", "sessionId": sid, "isSidechain": side,
+                 "message": {"id": "m" + uid, "content": [
+                     {"type": "text", "text": "z" * 40},
+                     {"type": "tool_use", "id": uid, "name": "Bash", "input": {}}]}},
+                {"type": "user", "sessionId": sid, "isSidechain": side, "uuid": "r" + uid,
+                 "message": {"content": [
+                     {"type": "tool_result", "tool_use_id": uid, "content": "x" * 4 * n},
+                     {"type": "text", "text": "y" * 40}]}},
+                {"type": "user", "sessionId": sid, "isSidechain": side, "uuid": "p" + uid,
+                 "message": {"content": "w" * 40}}]
+        return write_jsonl(rows("s", "a", 100) + rows("s", "b", 5_000, side=True)
+                           + rows("unpriced", "c", 7_000))
+
+    def test_only_the_main_context_of_the_sessions_measured(self, write_jsonl):
+        root = self._root(write_jsonl)
+        g = scan(root, sessions={"s": _sess([0, 1_000], [0, 900])})
+        assert (g.tool_results, g.user_messages, g.assistant_text) == (100, 20, 10)
+        assert dict(g.by_tool) == {"Bash": 100} and dict(g.tool_calls) == {"Bash": 1}
+        assert g.subagent_results == 5_000 and g.big_results == []
+        assert scan(root).tool_results == 7_100
+
+    def test_the_advice_follows_it(self, write_jsonl):
+        from adder.measure.window.context import report
+
+        out = report(self._root(write_jsonl), {"s": _sess([0, 1_020], [0, 900])})
+        assert "Accounted for by the sources above: 100%" in out
+        assert "Most growth is WRITTEN" in out and "Subagents read 5,000 tok more" in out
+
+    def test_the_tools_report_uses_the_same_one(self, write_jsonl):
+        from adder.measure.window import tools
+
+        root, sessions = self._root(write_jsonl), {"s": _sess([0, 1_000], [0, 900])}
+        rep, g = tools.scan(root, sessions=sessions), scan(root, sessions=sessions)
+        assert rep.by_tool["Bash"].main_result_tokens == g.tool_results == 100
+        assert rep.growth(900) == g.tool_results + g.user_messages + 900
+        assert rep.total_result_tokens == 12_100       # what the tool returned, anywhere

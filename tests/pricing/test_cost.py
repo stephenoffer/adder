@@ -35,8 +35,8 @@ class TestPricing:
         assert rate("claude-haiku-4-5-20251001") == (1, 5)
 
     def test_aliases(self):
-        assert rate("opus") == (5, 25)
-        assert rate("haiku") == (1, 5)
+        assert rate("opus") == (4, 20)
+        assert rate("haiku") == (0.10, 0.50)
 
 
 class TestTheInversion:

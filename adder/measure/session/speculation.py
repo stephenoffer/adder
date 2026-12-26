@@ -28,9 +28,9 @@ can measure off local disk, and each one is a lever with a dollar sign:
 
 Why redundancy is the number to look at first
 ---------------------------------------------
-Redundancy is high, it is measurable exactly (two probes with the same tool and
-the same target are the same probe), and unlike the other three it has no
-upside. Exploration that repeats itself has already paid for the answer once.
+It is measurable exactly (two probes with the same tool, the same target and the
+same result are the same probe), and unlike the other three it has no upside:
+that answer had already been paid for once.
 
 The dollars attached to it use the same rule as `adder tools`: the measured
 accumulated re-read pool from `debt.decompose_read_cost`, apportioned by share
@@ -42,7 +42,7 @@ What this does not measure
 Whether a probe was *useful*. A read that returns nothing surprising still had
 to happen; an agent cannot know the file was irrelevant until it looks. Nothing
 here should be read as "this probe was waste" except in the redundancy section,
-where the same probe was made twice and the second one certainly was.
+where the second probe brought back what the first one had.
 
 Steerability is observational, not an experiment. It compares probe volume
 before and after a human turn in sessions that had one. Sessions where a human
@@ -56,13 +56,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
 
 from adder.core.filters import root_of as _root_of
-from adder.core.trace import DEFAULT_ROOT, load_sessions, transcripts
+from adder.core.scan import COPY, Reader, read_records
+from adder.core.shapes import segments
+from adder.core.trace import DEFAULT_ROOT, as_prompt, load_sessions, queued_by, typed_record
 from adder.measure.argtypes import positive_int
 from adder.util import render
 from adder.util.records import mapping
@@ -76,7 +80,8 @@ from adder.util.text import est_tokens, flatten_text
 EXPLORE = "explore"
 FORMULATE = "formulate"
 VALIDATE = "validate"
-PHASES = (EXPLORE, FORMULATE, VALIDATE)
+OTHER = "other commands"
+PHASES = (EXPLORE, FORMULATE, VALIDATE, OTHER)
 
 PHASE_OF: dict[str, str] = {
     "Read": EXPLORE,
@@ -93,26 +98,113 @@ PHASE_OF: dict[str, str] = {
 }
 
 # A `Bash` call is the ambiguous one: it is validation when it runs tests and
-# exploration when it lists a directory. Classified by what it runs rather than
-# by its name, because the two have very different meanings for the phase mix.
-_VALIDATE_CMDS = (
-    "pytest", "test", "npm t", "yarn t", "go test", "cargo test", "make check",
-    "make test", "ruff", "lint", "mypy", "tsc", "build", "make lint",
-)
-_EXPLORE_CMDS = ("ls", "cat", "head", "tail", "find", "grep", "rg", "git log",
-                 "git status", "git diff", "wc", "tree", "pwd", "which")
+# exploration when it lists a directory. Classified by the programs it runs. This looked
+# for `test` or `build` anywhere in the text, a path included, and called whatever it did
+# not know validation: 67% of all calls, on a history where it is 4%.
+_CHECKERS = frozenset({"pytest", "ruff", "mypy", "pyright", "tsc", "tox", "eslint", "jest",
+                       "vitest", "shellcheck", "unittest"})
+_TARGETS = frozenset({"test", "tests", "t", "check", "lint", "build", "typecheck", "verify",
+                      "vet", "clippy", "compile"})
+_BUILDERS = frozenset({"npm", "yarn", "pnpm", "bun", "go", "cargo", "make", "just", "mvn", "mvnw",
+                       "gradle", "gradlew", "swift", "dotnet"})
+# These run the program named after them.
+_LAUNCHERS = frozenset({"uv", "uvx", "poetry", "npx", "bunx", "timeout", "nice", "env",
+                        "coverage"})
+_TEST_FILE = re.compile(r"(?:.*/)?(?:test_[^/]*|[^/]*_test|run_tests?)\.py")
+_LOOKERS = frozenset({"ls", "cat", "head", "tail", "find", "grep", "rg", "wc", "tree", "pwd",
+                      "which", "sed", "awk", "jq", "stat", "du", "diff"})
+_GIT_LOOKS = frozenset({"log", "status", "diff", "show", "blame", "branch", "ls-files"})
+_QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
+_TO_FILE = re.compile(r"(?:[^0-9>&=-]|[^\s0-9>][0-9]+|(?:^|\s)[1&]|^)>{1,2}\s*(?!/dev/null|[&>])\S")
+_VALUED = frozenset({"-C", "-c", "-f", "-n", "-p", "--prefix", "--with", "--directory",
+                     "--project", "--cwd", "--extra", "--group",
+                     "--source"})
+_BRANCH_LISTS = ("--list", "-l", "--merged", "--no-merged", "--contains", "--no-contains",
+                  "--sort", "--format")
+
+
+def _bare(args: list[str]) -> list[str]:
+    """`args` from the subcommand on: `-C dir` and other options before it dropped."""
+    while args and args[0].startswith(("-", "+")):
+        args = args[2 if args[0] in _VALUED else 1:]
+    return args
+
+
+def _launched(prog: str, args: list[str]) -> tuple[str, list[str]]:
+    """The program a launcher such as `uv run` or `timeout 60` runs, or this one."""
+    while prog in _LAUNCHERS or prog[:1].isdigit() or "=" in prog:
+        while prog == "timeout" and args[:1] in (
+                ["-s"], ["-k"], ["--signal"], ["--kill-after"]):
+            args = args[2:]
+        args = _bare(args)
+        args = _bare(args[1:]) if args[:1] == ["run"] else args
+        if not args:
+            return "", []
+        prog, args = args[0].rsplit("/", 1)[-1], args[1:]
+    return prog, args
+
+
+def _checks(prog: str, args: list[str]) -> bool:
+    """Does this program check work?"""
+    if re.fullmatch(r"python[\d.]*", prog):
+        if _TEST_FILE.fullmatch("".join(_bare(args)[:1])) and "-m" not in args:
+            return True
+        at = args.index("-m") if "-m" in args else 0
+        # Not one after a script's name or `-c`, which is that program's own.
+        return (at or args[:1] == ["-m"]) and args[0].startswith("-") and (
+            "-c" not in args[:at] and "".join(args[at + 1:at + 2]) in _CHECKERS)
+    if prog in _BUILDERS:
+        args = _bare(args)
+        if prog in ("make", "just", "mvn", "mvnw", "gradle", "gradlew"):
+            named = args
+        else:
+            named = args[1:2] if args[:1] in (["run"], ["exec"]) else args[:1]
+        return any(re.split("[:-]", a)[0] in _TARGETS or a in _CHECKERS for a in named)
+    return prog in _CHECKERS or (prog == "node" and args[:1] == ["--test"])
+
+
+def _looks(prog: str, args: list[str]) -> bool:
+    if _TO_FILE.search(_QUOTED.sub("_", " ".join(args))):
+        return False
+    if prog == "git":
+        args = _bare(args)
+        # `git branch NAME`, and anything it is told to delete or rename, is a change.
+        return args[:1] != [] and args[0] in _GIT_LOOKS and (args[0] != "branch" or all(
+            a in ("-a", "-r", "-v", "-vv", "--all", "--show-current") for a in args[1:])
+            or (any(a.startswith(_BRANCH_LISTS) for a in args[1:])
+                and not any(re.match(r"-[dDmMcCf]|--(delete|move|copy|force)", a)
+                            for a in args[1:])))
+    if prog == "sed":
+        return not any(re.match(r"-[nErsuz]*i|--in-place", a) for a in args)
+    if prog == "find":
+        return "-delete" not in args and all(
+            run in _LOOKERS for a, run in pairwise(args) if a in ("-exec", "-execdir"))
+    return prog in _LOOKERS
+
+
+def _phase_of_command(command: str) -> str:
+    found = OTHER
+    for prog, args in segments(command):
+        prog, args = _launched(prog.strip("()"), [a.rstrip(")") for a in args])
+        if _checks(prog, args):
+            return VALIDATE
+        found = EXPLORE if _looks(prog, args) else found
+    return found
 
 
 def phase_of(tool: str, target: str) -> str:
     """Which phase this probe belongs to. Unknown tools count as exploration."""
-    if tool == "Bash":
-        cmd = target.strip().lower()
-        if any(k in cmd for k in _VALIDATE_CMDS):
-            return VALIDATE
-        if any(cmd.startswith(k) for k in _EXPLORE_CMDS):
-            return EXPLORE
-        return VALIDATE if cmd else EXPLORE
-    return PHASE_OF.get(tool, EXPLORE)
+    return _phase_of_command(target) if tool == "Bash" else PHASE_OF.get(tool, EXPLORE)
+
+
+def _aim(inp: dict) -> str:
+    if isinstance(inp, dict):
+        for key in ("file_path", "notebook_path", "path", "url", "command",
+                    "pattern", "query", "description", "prompt"):
+            v = inp.get(key)
+            if isinstance(v, str) and v.strip():
+                return " ".join(v.split())
+    return ""
 
 
 def target_of(tool: str, inp: dict) -> str:
@@ -123,18 +215,11 @@ def target_of(tool: str, inp: dict) -> str:
     being re-read on every later turn -- happened both times. A `Bash` is
     identified by its whole command line: `pytest -x tests/test_a.py` and
     `pytest -x tests/test_b.py` are genuinely different probes.
+
+    This is the head of it, to show. `Probe.asked` tells two apart: commands that open
+    with the same long `cd` were taken for one, asked a thousand times.
     """
-    if not isinstance(inp, dict):
-        return ""
-    for key in ("file_path", "notebook_path", "path", "url", "command",
-                "pattern", "query", "description", "prompt"):
-        v = inp.get(key)
-        if isinstance(v, str) and v.strip():
-            text = " ".join(v.split())
-            # A prompt or command can be arbitrarily long; the head of it is
-            # identity enough and keeps the dedup map bounded.
-            return text[:200]
-    return ""
+    return _aim(inp)[:200]
 
 
 @dataclass
@@ -148,6 +233,8 @@ class Probe:
     turn_index: int
     sidechain: bool
     result_tokens: int = 0
+    asked: int = 0      # a hash of the whole question
+    answer: int = 0     # and of what came back
 
 
 @dataclass
@@ -156,10 +243,13 @@ class Scan:
 
     probes: list[Probe] = field(default_factory=list)
     files: int = 0
+    unsaid: int = 0     # messages sent mid-run with no record of who sent them
     # session -> sorted turn indices at which a human said something that was
     # not a tool result. The steer points.
     steers: dict[str, list[int]] = field(default_factory=lambda: defaultdict(list))
     assistant_turns: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    # The ordinals of the conversation's own turns, which share a count with its subagents'.
+    main_turns: dict[str, list[int]] = field(default_factory=lambda: defaultdict(list))
 
     @property
     def n(self) -> int:
@@ -168,27 +258,6 @@ class Scan:
     @property
     def result_tokens(self) -> int:
         return sum(p.result_tokens for p in self.probes)
-
-
-def _is_human_text(rec: dict) -> bool:
-    """A real human turn, not the transcript's echo of a tool result.
-
-    Claude Code writes tool results as `user` records. Counting those as human
-    input would put a "steer" between every single probe and make the
-    steerability number meaningless -- which is the bug this predicate exists
-    to prevent.
-    """
-    if rec.get("type") != "user":
-        return False
-    if rec.get("isMeta") or rec.get("isSidechain"):
-        return False
-    content = mapping(rec, "message").get("content")
-    if isinstance(content, str):
-        return bool(content.strip())
-    if not isinstance(content, list):
-        return False
-    kinds = {b.get("type") for b in content if isinstance(b, dict)}
-    return bool(kinds - {"tool_result"})
 
 
 def scan(root: Path | str = DEFAULT_ROOT, *, window=None) -> Scan:
@@ -216,93 +285,116 @@ def scan(root: Path | str = DEFAULT_ROOT, *, window=None) -> Scan:
     per session -- and both of those sets, and the pending map, live for the
     whole scan rather than per file, because a resumed session is two files and
     a sidechain answers a call issued in another one.
+
+    A **steer** is a prompt somebody typed. This had its own rule, which also took a
+    script's prompt, a notification and a compaction's summary for one.
     """
-    out = Scan()
-    pending: dict[str, Probe] = {}
-    seen_msg: set[tuple[str, str]] = set()
-    seen_probe: set[str] = set()
-    for path in transcripts(root):
-        out.files += 1
-        project = path.parent.name
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for line in text.splitlines():
-            if not line.strip():
-                continue
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(rec, dict):
-                continue
-            if window is not None and not window.keeps_record(rec, project):
-                continue
-            session = str(rec.get("sessionId") or path.stem)
-            if rec.get("type") == "assistant":
-                msg = mapping(rec, "message")
-                # One turn per message, however many records carry it. The
-                # ordinal is the session's running turn count, so every probe
-                # fired in the same message shares it and `max_in_one_turn`
-                # measures fan-out rather than record layout.
-                mid = str(msg.get("id") or "")
-                if not mid or (session, mid) not in seen_msg:
-                    out.assistant_turns[session] += 1
-                    if mid:
-                        seen_msg.add((session, mid))
-                turn = out.assistant_turns[session]
-                for block in (msg.get("content") if isinstance(msg.get("content"), list) else []):
-                    if not isinstance(block, dict) or block.get("type") != "tool_use":
-                        continue
-                    tool = str(block.get("name") or "")
-                    if not tool:
-                        continue
-                    uid = str(block.get("id") or "")
-                    if uid:
-                        if uid in seen_probe:
-                            continue     # a replay, not a second probe
-                        seen_probe.add(uid)
-                    target = target_of(tool, block.get("input") or {})
-                    probe = Probe(
-                        session=session,
-                        tool=tool,
-                        target=target,
-                        phase=phase_of(tool, target),
-                        turn_index=turn,
-                        sidechain=bool(rec.get("isSidechain")),
-                    )
-                    out.probes.append(probe)
-                    if uid:
-                        pending[uid] = probe
-            elif rec.get("type") == "user":
-                if _is_human_text(rec):
-                    # The turn this steer follows, in the same per-session
-                    # ordinal the probes carry.
-                    out.steers[session].append(out.assistant_turns.get(session, 0))
-                content = mapping(rec, "message").get("content")
-                if isinstance(content, list):
-                    for block in content:
-                        if not isinstance(block, dict):
-                            continue
-                        if block.get("type") != "tool_result":
-                            continue
-                        probe = pending.pop(str(block.get("tool_use_id") or ""), None)
-                        if probe is not None:
-                            probe.result_tokens = est_tokens(
-                                flatten_text(block.get("content")))
-    return out
+    return read_records(root, [_reader()], window=window)[0]
+
+
+def _reader() -> Reader:
+    sift = _Sift()
+    while (got := (yield False)) is not None:
+        path, rec = got
+        if rec is None:
+            sift.out.files += 1
+        elif not rec[COPY]:
+            if queued_by(rec) == "":
+                sift.unsaid.add(str(rec["attachment"].get("source_uuid") or rec.get("uuid") or ""))
+            sift.record(as_prompt(rec), path)
+    sift.out.unsaid = len(sift.unsaid - sift.on_record)
+    return sift.out
+
+
+class _Sift:
+    """The probes, turns and steers in the records, one at a time."""
+
+    def __init__(self) -> None:
+        self.out = Scan()
+        self.pending: dict[str, Probe] = {}
+        self.seen_msg: set[tuple[str, str]] = set()
+        self.seen_probe: set[str] = set()
+        self.said: set[str] = set()
+        self.on_record: set[str] = set()    # every `user` record, typed or not
+        self.unsaid: set[str] = set()       # messages sent mid-run, by nobody they name
+
+    def record(self, rec: dict, path: Path) -> None:
+        session = str(rec.get("sessionId") or path.stem)
+        msg = mapping(rec, "message")
+        content = msg.get("content")
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        if rec.get("type") == "assistant":
+            turn = self.turn(session, str(msg.get("id") or ""), bool(rec.get("isSidechain")))
+            for b in blocks:
+                if b.get("type") == "tool_use":
+                    self.probe(b, session, turn, bool(rec.get("isSidechain")))
+        elif rec.get("type") == "user":
+            uid = str(rec.get("uuid") or "")
+            self.on_record.add(uid)
+            if typed_record(rec, unlabelled=True) and not (uid and uid in self.said):
+                self.said.add(uid)
+                # The turn this steer follows, in the same per-session
+                # ordinal the probes carry.
+                self.out.steers[session].append(self.out.assistant_turns.get(session, 0))
+            for b in blocks:
+                if b.get("type") == "tool_result":
+                    self.answer(b)
+
+    def turn(self, session: str, mid: str, sidechain: bool) -> int:
+        """The ordinal of the turn this record belongs to.
+
+        One turn per message, however many records carry it. The ordinal is the
+        session's running turn count, so every probe fired in the same message shares it
+        and `max_in_one_turn` measures fan-out rather than record layout.
+        """
+        turns = self.out.assistant_turns
+        if not mid or (session, mid) not in self.seen_msg:
+            self.seen_msg.add((session, mid))
+            turns[session] += 1
+            if not sidechain:
+                self.out.main_turns[session].append(turns[session])
+        return turns[session]
+
+    def probe(self, b: dict, session: str, turn: int, sidechain: bool) -> None:
+        tool, uid = str(b.get("name") or ""), str(b.get("id") or "")
+        if not tool or (uid and uid in self.seen_probe):
+            return                      # a replay, not a second probe
+        self.seen_probe.add(uid)
+        inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+        probe = Probe(
+            session=session, tool=tool, target=target_of(tool, inp),
+            phase=phase_of(tool, str(inp.get("command") or "")),
+            turn_index=turn, sidechain=sidechain,
+            # Six edits of one file are six questions, and so are two patterns
+            # searched for in it. A `Bash` description is only a remark.
+            asked=hash(_aim(inp) if tool in ("Read", "Bash")
+                       else json.dumps(inp, sort_keys=True)))
+        self.out.probes.append(probe)
+        if uid:
+            self.pending[uid] = probe
+
+    def answer(self, b: dict) -> None:
+        probe = self.pending.pop(str(b.get("tool_use_id") or ""), None)
+        if probe is not None:
+            text = flatten_text(b.get("content"))
+            probe.result_tokens, probe.answer = est_tokens(text), hash(text)
 
 
 # --- the four properties ---------------------------------------------------
 
 @dataclass
 class Redundancy:
-    """Repeats, and what fraction of the re-read bill they account for."""
+    """Repeats, and what fraction of the re-read bill they account for.
+
+    `repeats` were asked before. `repeat_tokens` are only those that got an answer already
+    given: tests run again after an edit, or a file read again once it has changed, are
+    the same question and not a waste. Pricing every repeat put $2,425 on one history.
+    """
 
     probes: int = 0
     distinct: int = 0
     repeats: int = 0
+    same: int = 0                # of `repeats`, those with an answer already given
     repeat_tokens: int = 0
     total_tokens: int = 0
     worst: list[tuple[str, int, int]] = field(default_factory=list)
@@ -323,27 +415,33 @@ def redundancy(sc: Scan, *, top: int = 8) -> Redundancy:
     repeat -- the second session has its own context and genuinely has to look.
     Only a repeat *within* one context is paying twice for one answer.
     """
-    seen: set[tuple[str, str, str]] = set()
-    counts: Counter[tuple[str, str, str]] = Counter()
-    tokens: Counter[tuple[str, str, str]] = Counter()
+    seen: set[tuple[str, str, int]] = set()
+    given: set[tuple[str, str, int, int]] = set()
+    name: dict[tuple[str, str, int], str] = {}
+    counts: Counter[tuple[str, str, int]] = Counter()
+    tokens: Counter[tuple[str, str, int]] = Counter()
     rep = Redundancy(probes=sc.n, total_tokens=sc.result_tokens)
     for p in sc.probes:
         if not p.target:
             continue
-        key = (p.session, p.tool, p.target)
-        counts[key] += 1
-        tokens[key] += p.result_tokens
-        if key in seen:
-            rep.repeats += 1
-            rep.repeat_tokens += p.result_tokens
-        else:
-            seen.add(key)
+        key = (p.session, p.tool, p.asked)
+        # A command can hold terminal escapes, or half a character that will not print.
+        name[key] = "".join(c if c.isprintable() else " " for c in f"{p.tool} {p.target}")
+        rep.repeats += key in seen
+        seen.add(key)
+        if p.result_tokens:
+            if (*key, p.answer) in given:
+                rep.same += 1
+                rep.repeat_tokens += p.result_tokens
+                counts[key] += 1
+                tokens[key] += p.result_tokens
+            given.add((*key, p.answer))
     rep.distinct = len(seen)
     worst = sorted(
-        ((k, c, tokens[k]) for k, c in counts.items() if c > 1),
+        ((k, c, tokens[k]) for k, c in counts.items()),
         key=lambda kv: -kv[2],
     )[:top]
-    rep.worst = [(f"{k[1]} {k[2]}", c, t) for k, c, t in worst]
+    rep.worst = [(name[k], c, t) for k, c, t in worst]
     return rep
 
 
@@ -392,13 +490,21 @@ def fan_out(sc: Scan) -> dict[str, float]:
     }
 
 
+# Steers that did nothing were given an effect 11% of the time at ten sessions, 8% at
+# twenty and 4% at sixty, where a 95% interval should be wrong 5% of the time.
+MIN_STEERED = 30
+
+
 @dataclass
 class Steer:
     """Probe volume either side of a human interjection."""
 
     before: float = 0.0
     after: float = 0.0
+    usual: float = 0.0      # the fall in the same sessions where nobody spoke
+    net: float = 0.0        # the fall beyond that, a session counting once
     n: int = 0
+    sessions: int = 0
     ci: tuple[float, float] = (0.0, 0.0)
 
     @property
@@ -407,38 +513,59 @@ class Steer:
 
     @property
     def measured(self) -> bool:
-        """False when there were too few steers to say anything."""
-        return self.n >= 5
+        """False when there were too few steered sessions to say anything."""
+        return self.sessions >= MIN_STEERED
 
 
 def steerability(sc: Scan, *, span: int = 3) -> Steer:
     """Probes per turn in the `span` turns before a steer, versus after.
 
-    Paired per steer, so the interval is over steers rather than over turns:
-    two sessions with wildly different probe rates do not widen it, and one
-    session with forty steers does not pretend to be forty independent
-    observations of the same size as one session with one.
+    Only a prompt that came while the agent was working, with `span` of the
+    conversation's own turns on each side. Any other follows a turn that ended without a
+    call, or opens the session, so what came after it was always busier.
+
+    That condition makes a change by itself: the turn before is known to be busy, and the
+    one after is not. So each steer is set against the gaps around it that meet it with
+    no prompt in them, and `ci` is over what is left. Without that, probes drawn
+    at random came out as a steer cutting them.
+
+    `ci` is over sessions, since the steers in one share its comparison. Taken over
+    steers, eight that did nothing in one short session looked real one time in six.
     """
     by_session: dict[str, Counter[int]] = defaultdict(Counter)
     for p in sc.probes:
         by_session[p.session][p.turn_index] += 1
 
-    deltas: list[float] = []
     befores: list[float] = []
     afters: list[float] = []
+    usual: list[float] = []
+    net: list[float] = []
     for session, turns in sc.steers.items():
-        counts = by_session.get(session)
-        if not counts:
-            continue
-        for t in turns:
-            before = mean([counts.get(i, 0) for i in range(t - span, t)])
-            after = mean([counts.get(i, 0) for i in range(t + 1, t + 1 + span)])
-            befores.append(before)
-            afters.append(after)
-            deltas.append(before - after)
-    st = Steer(before=mean(befores), after=mean(afters), n=len(deltas))
-    if deltas:
-        st.ci = bootstrap_ci(deltas)
+        main = sc.main_turns.get(session, [])
+        n = [by_session[session][i] for i in main]
+        # Messages typed one after another, with no turn between, are one steer.
+        steered = {bisect_right(main, t) for t in turns}
+        gaps = {at: (mean(n[at - span:at]), mean(n[at:at + span]))
+                for at in range(span, len(n) - span + 1) if n[at - 1]}
+        alone = {at: was - then for at, (was, then) in gaps.items()
+                 if not any(abs(at - s) < span for s in steered)}
+        beyond: list[float] = []
+        for at in sorted(steered & gaps.keys()):
+            # Only the gaps nearby: an agent calls less, or more, as a session goes on.
+            near = [alone[i] for i in range(at - 5 * span, at + 5 * span + 1) if i in alone]
+            if not near:
+                continue
+            was, then = gaps[at]
+            befores.append(was)
+            afters.append(then)
+            usual.append(mean(near))
+            beyond.append(was - then - usual[-1])
+        if beyond:
+            net.append(mean(beyond))
+    st = Steer(before=mean(befores), after=mean(afters), usual=mean(usual), net=mean(net),
+               n=len(befores), sessions=len(net))
+    if net:
+        st.ci = bootstrap_ci(net)
     return st
 
 
@@ -518,16 +645,20 @@ def report(root: Path | str = DEFAULT_ROOT, *, window=None, sessions=None,
                          f"{rep.repeats:,} of {rep.probes:,}  "
                          f"({render.pct(rep.rate)})"))
     out.append(render.kv("distinct targets", f"{rep.distinct:,}"))
+    out.append(render.kv("same answer again", f"{rep.same:,} of those"))
     out.append(render.kv("duplicate volume",
                          f"{render.tokens(rep.repeat_tokens)} "
                          f"({render.pct(rep.token_rate)} of all results)"))
     if dollars > 0:
-        out.append(render.kv("cost of repeats", render.money(dollars)))
+        out.append(render.kv("cost of repeats", f"{render.money(dollars)}, estimated"))
+        out += render.wrap(
+            "Estimated by its share of what grew the context. It includes what a subagent asked again, and what was asked again after a "
+            "compaction dropped it. `adder savings` prices only what was still in context.")
     if rep.worst:
         out.append("")
         out += render.table(
             [[name[:56], f"{count}x", render.tokens(tok)] for name, count, tok in rep.worst],
-            ["probe", "times", "tokens"],
+            ["same answer again", "times", "tokens"],
             align="<>>",
         )
 
@@ -537,22 +668,28 @@ def report(root: Path | str = DEFAULT_ROOT, *, window=None, sessions=None,
         lo, hi = st.ci
         out.append(render.kv("probes/turn before", f"{st.before:.2f}"))
         out.append(render.kv("probes/turn after", f"{st.after:.2f}"))
-        out.append(render.kv("change", f"{st.before - st.after:+.2f} "
-                                       f"[{lo:+.2f}, {hi:+.2f}] over {st.n} steers"))
+        out.append(render.kv("fall with no steer", f"{st.usual:+.2f}"))
+        out.append(render.kv("fall beyond that", f"{st.net:+.2f} [{lo:+.2f}, {hi:+.2f}] over "
+                                                 f"{st.n} steers in {st.sessions} sessions"))
         if lo > 0:
             out += render.wrap(
                 "A human sentence measurably collapses the search. That is the "
                 "cheapest lever in this report and it needs no configuration.")
         else:
             out += render.wrap(
+                "Agents made more calls after a steer, not fewer." if hi < 0 else
                 "No measured change in probe volume around a steer: the "
                 "interval spans zero.")
     else:
-        out.append(f"  Only {st.n} steers in this window — too few to measure.")
+        out.append(f"  Only {st.n} steers, in {st.sessions} sessions — too few to measure.")
+    if sc.unsaid:
+        out.append(f"  Left out: {sc.unsaid:,} message{'s' * (sc.unsaid != 1)} sent mid-run "
+                   "with no record of who sent it.")
     out += render.wrap(
         "OBSERVATIONAL: people interrupt when an agent is visibly floundering, "
-        "which is when probe volume was likely to fall anyway. This is a "
-        "correlation. `adder ab` is the controlled version.")
+        "which is when probe volume was likely to fall anyway. Each is set against "
+        "the turns near it, which allows for a session slowing down, but only partly. "
+        "This is a correlation. `adder ab` is the controlled version.")
     return "\n".join(out)
 
 
@@ -574,6 +711,7 @@ def to_json(root: Path | str = DEFAULT_ROOT, *, window=None, sessions=None,
         },
         "redundancy": {
             "repeats": rep.repeats,
+            "same_answer": rep.same,
             "distinct": rep.distinct,
             "rate": rep.rate,
             "duplicate_tokens": rep.repeat_tokens,
@@ -583,7 +721,11 @@ def to_json(root: Path | str = DEFAULT_ROOT, *, window=None, sessions=None,
         "steerability": {
             "before": st.before,
             "after": st.after,
+            "fall_without_a_steer": st.usual,
+            "beyond_that": st.net,
             "steers": st.n,
+            "messages_of_unknown_sender": sc.unsaid,
+            "sessions": st.sessions,
             "ci95": list(st.ci),
             "measured": st.measured,
             "observational": True,

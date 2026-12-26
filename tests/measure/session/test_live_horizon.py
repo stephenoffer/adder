@@ -13,6 +13,9 @@ is quoting a number no session has. The two are now separate fields.
 """
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from adder.core.trace import Session, Turn
@@ -35,6 +38,43 @@ class TestTheTwoHorizonsAreKeptApart:
     def test_on_a_heavy_tail_they_are_not_the_same_number(self, make_session):
         r = analyse(make_session(10), horizon=_heavy_tail())
         assert r.expected_remaining > r.projected_remaining
+
+
+class TestACompactionEndsTheCarry:
+    def test_the_window_set_on_this_machine_is_read(self, make_session, monkeypatch):
+        home = Path.home() / ".claude"
+        home.mkdir()
+        far = analyse(make_session(10), horizon=_heavy_tail())
+        (home / "settings.json").write_text('{"autoCompactWindow": 150000}')
+        near = analyse(make_session(10), horizon=_heavy_tail())
+        assert near.window == 150_000 and near.rereads < far.rereads < far.carry_turns
+        model = near.model
+        for text, want in (
+                ('{bad', 0), ('[]', 0), ('{"autoCompactWindow": true}', 0),
+                ('{"autoCompactWindow": Infinity}', 0), ('{"modelSettings": 5}', 0),
+                ('{"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "280k"}}', 280_000),
+                (json.dumps({"autoCompactWindow": 150_000, "modelSettings": {
+                    f"{model}[1m]": {"autoCompactWindow": 200_000}}}), 200_000),
+                ('{"autoCompactWindow": 150000, "modelSettings": {"other": '
+                 '{"autoCompactWindow": 200000}}}', 150_000),
+                (json.dumps({"autoCompactWindow": 150_000, "modelSettings": {
+                    model: {"autoCompactWindow": "auto"}}}), 0)):
+            (home / "settings.json").write_text(text)
+            assert analyse(make_session(10)).window == want, text
+        monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "200")
+        assert analyse(make_session(10)).window == 100_000
+        monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "auto")
+        assert analyse(make_session(10)).window == 0
+
+    def test_growth_and_the_price_of_adding_tokens(self, make_session):
+        r = analyse(make_session(10, growth=2_000), horizon=_heavy_tail())
+        assert r.growth == pytest.approx(2_000)
+        assert 0 < r.admit_cost(10_000) < r.admit_cost(20_000)
+        r.expected_remaining = 400
+        short = r.admit_cost(10_000)
+        r.expected_remaining = 40_000
+        assert r.admit_cost(10_000) < 2 * short
+        assert r.read_cost(10_000)[0] == pytest.approx(r.admit_cost(10_000))
 
 
 class TestPricingUsesTheMean:

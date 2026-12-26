@@ -8,6 +8,8 @@ the shipped hook would actually use rather than a number picked to look good.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -353,3 +355,120 @@ class TestTheDuplicateRung:
                    Result(regime=Regime(), main_input=25.0)]
         b = Bench(cfgs, results, measured=100.0, sessions=1, corners=[])
         assert b.installed == 1.0
+
+
+class TestSonnetSubagents:
+    """`auto on --sonnet-subagents`, priced beside the ladder and in no headline."""
+
+    def _with(self, default):
+        s = _sessions()
+        for t in _sessions()["s0"].turns:
+            t.sidechain, t.agent_id, t.agent_default = True, "a", default
+            s["s0"].turns.append(t)
+        return s
+
+    def test_it_is_priced_apart_from_the_headline(self):
+        b, without = run(self._with(True)), run(self._with(False))
+        assert [pf for pf, _ in b.sonnet] == [0.15, 0.30]
+        assert (b.installed, b.followed) == (without.installed, without.followed)
+        light, heavy = (b.baseline / r.total for _, r in b.sonnet)
+        assert light > heavy >= b.installed
+
+    def test_compacting_sooner_is_priced_apart_too(self, make_session, monkeypatch, capsys):
+        s = {"s": make_session(300, model="claude-opus-5-6", base=50_000, growth=3_000)}
+        b = run(s)
+        assert b.sooner.total < b.baseline / b.installed and b.both == []
+        assert b.sooner.regime.compact_at == 247_000
+        assert all(c.regime.compact_at == 367_000 for c in b.configs)
+        assert run(s, corners=False).sooner is None
+        two = run(self._with(True))
+        assert [pf for pf, _ in two.both] == [0.15, 0.30]
+
+    def test_pausing_when_cold_is_priced_apart_too(self, make_session):
+        sess = make_session(300, model="claude-opus-5-6", base=50_000, growth=1_000)
+        for i, t in enumerate(sess.turns):
+            if i >= 200:
+                t.ts = (t.when + timedelta(hours=5)).isoformat()
+        t = sess.turns[200]
+        t.cache_read, t.cache_write, t.typed = 0, t.cache_read + t.cache_write, True
+        b = run({"s": sess})
+        assert [(ho, r.restarts) for ho, r in b.cold] == [(2_000, 1), (20_000, 1)]
+        assert b.cold[0][1].total < b.cold[1][1].total < b.baseline / b.installed
+        assert all(c.regime.restart_cold is None for c in b.configs) and b.every == []
+        three = run(self._with(True)).every
+        assert [pf for pf, _ in three] == [0.15, 0.30]
+        r = three[0][1].regime
+        assert (r.restart_cold, r.compact_at, r.handoff_tokens) == (100_000, 247_000, 20_000)
+        assert run({"s": sess}, corners=False).cold == []
+
+    def test_haiku_is_priced_with_half_its_work_redone_too(self):
+        b = run(self._with(True))
+        assert [pf for pf, _ in b.haiku] == [pf for pf, _ in b.haiku_every] == [0.15, 0.30, 0.50]
+        for mine, sonnet in ((b.haiku, b.sonnet), (b.haiku_every, b.every)):
+            for (_, r), (_, s) in zip(mine, sonnet, strict=False):
+                assert r.regime == replace(s.regime, subagent_model="claude-haiku-5-5")
+                assert r.total < s.total
+            assert mine[0][1].total < mine[1][1].total < mine[2][1].total
+        assert run(self._with(False)).haiku == run(self._with(True), corners=False).haiku == []
+
+    def test_what_is_left_starts_from_every_option(self):
+        b = run(self._with(True))
+        top = b.every[0][1].regime
+        got = [r.regime for _, r in b.yours]
+        assert got == [replace(top, effort="medium"), replace(top, prefix_tokens=21_000),
+                       replace(top, split_turns=50),
+                       replace(top, session_model="claude-sonnet-5-6"),
+                       replace(top, effort="medium", prefix_tokens=21_000, split_turns=50,
+                               session_model="claude-sonnet-5-6"),
+                       replace(top, effort="medium", prefix_tokens=21_000, split_turns=50,
+                               session_model="claude-sonnet-5-6", p_fail=0.30,
+                               subagent_model="claude-haiku-5-5")]
+        assert "20% of it redone" in b.yours[3][0]
+        # With no subagents to move it still starts from the other two options.
+        r = run(self._with(False)).yours[0][1].regime
+        assert (r.compact_at, r.restart_cold, r.effort) == (247_000, 100_000, "medium")
+        assert run(self._with(True), corners=False).yours == []
+
+    def test_a_history_it_cannot_change_has_no_row(self):
+        assert run(self._with(False)).sonnet == []
+
+    def test_a_subagent_with_a_named_model_does_not_move(self):
+        r = Regime(subagent_model="claude-sonnet-5-6")
+        s = self._with(False)
+        assert replay(s, r).agent_run < replay(s, Regime()).agent_run
+        assert replay(s, replace(r, subagent_default_only=True)).agent_run == pytest.approx(
+            replay(s, Regime()).agent_run)
+
+    @pytest.mark.parametrize("model", ["claude-haiku-5-5", "claude-sonnet-5"])
+    def test_a_run_the_default_makes_dearer_is_charged_for(self, model):
+        """The setting moves every such run, not only the ones that pay."""
+        s = _sessions(model=model)
+        for t in _sessions(model=model)["s0"].turns:
+            t.sidechain, t.agent_id, t.agent_default = True, "a", True
+            s["s0"].turns.append(t)
+        r = Regime(subagent_model="claude-sonnet-5-6", p_fail=0.9)
+        was = replay(s, Regime())
+        assert replay(s, r).total == pytest.approx(was.total)             # one by one: declined
+        assert replay(s, replace(r, subagent_default_only=True)).total > was.total
+
+    def test_a_run_on_another_model_than_its_parent_was_named_one(self):
+        """An agent file's own `model:` is not in the record beside the transcript."""
+        s = self._with(True)
+        for t in s["s0"].turns:
+            if t.sidechain:
+                t.model = "claude-opus-5-5"
+        assert not any(st.default for _, _, steps in prepare(s) for st in steps)
+
+
+@pytest.mark.parametrize("extra", [["--json"], ["--since", "2026-01-01"]])
+def test_a_history_that_cost_nothing_has_no_multiple(extra, write_jsonl, capsys, isolated_home):
+    from adder.evaluate.replay.bench import main
+
+    root = write_jsonl([{
+        "type": "assistant", "sessionId": "a", "timestamp": f"2026-12-01T10:0{i}:00Z",
+        "message": {"id": f"m{i}", "model": "claude-opus-5-5", "content": [], "usage": {
+            "input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0}}} for i in range(5)])
+    assert main([str(root), *extra]) == 1
+    out = capsys.readouterr().out
+    assert "inf" not in out and ("measured" in out or "cost anything" in out)

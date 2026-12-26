@@ -145,6 +145,7 @@ class TestShowSurfacesUncertainty:
         assert "rated as   peer-max" in out and "model's default" in out
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestLadder:
     def test_a_matching_ladder_reports_no_drift(self, tmp_path, monkeypatch, capsys):
         _cat(tmp_path, monkeypatch, [])          # first-party layer supplies the rungs
@@ -162,10 +163,12 @@ class TestLadder:
     def test_drift_is_reported_not_applied(self, tmp_path, monkeypatch, capsys):
         """The catalog reports; it never silently repoints dispatch."""
         from adder.decide.route.classify import LADDER, Tier
+        from adder.pricing.prices import CURRENT
 
         _cat(tmp_path, monkeypatch, [NEWER])
         main(["ladder"])
-        assert Tier.T0.model == LADDER["T0"] == "claude-haiku-4-5"
+        assert Tier.T0.model == "claude-haiku-4-5"
+        assert LADDER["T0"] == CURRENT["haiku"]
 
     def test_claude_code_harness_excludes_other_vendors_from_the_rungs(
             self, tmp_path, monkeypatch, capsys):
@@ -222,6 +225,16 @@ class TestRefresh:
         monkeypatch.setenv("ADDER_OFFLINE", "1")
         assert main(["refresh", "--from", "lmarena"]) == 2
 
+    def test_saved_provider_prices_refresh_without_a_network(self, tmp_path, capsys,
+                                                             monkeypatch):
+        monkeypatch.setenv("ADDER_HOME", str(tmp_path / "home"))
+        cap = tmp_path / "md.json"
+        cap.write_text(json.dumps({"groq": {"models": {"m": {
+            "tool_call": True, "cost": {"input": 1, "output": 2}}}}}))
+        assert main(["refresh", "--from", f"modelsdev={cap}"]) == 0
+        assert "1 prices from 1 providers" in capsys.readouterr().out
+        assert (tmp_path / "home" / "offers.json").exists()
+
     def test_refresh_is_the_only_networked_path(self):
         """`adder models list` must not be able to reach a socket, even indirectly."""
         import ast
@@ -240,3 +253,50 @@ def test_offline_commands_never_fetch(argv, tmp_path, monkeypatch):
     monkeypatch.setenv("ADDER_HOME", str(tmp_path / "empty"))
     monkeypatch.chdir(tmp_path)
     assert main(argv) == 0
+
+
+class TestLocal:
+    """`adder models local`: what your own hardware costs, as a price per token."""
+
+    ARGS = ("local", "ollama/acme:30b", "--per-hour", "3.6", "--input-tps", "1000",
+            "--output-tps", "50", "--context", "65536")
+
+    def test_the_arithmetic_and_that_adder_reads_it_back(self, isolated_home, monkeypatch,
+                                                         tmp_path, capsys):
+        import json as _json
+
+        from adder.decide.route.models import main as models_main
+        from adder.pricing import registry
+
+        monkeypatch.chdir(tmp_path)
+        assert models_main(list(self.ARGS)) == 0
+        out = capsys.readouterr().out
+        assert list(tmp_path.glob("**/catalog.json")) == []     # printed, not written
+        (tmp_path / ".adder").mkdir()
+        (tmp_path / ".adder" / "catalog.json").write_text(
+            _json.dumps(_json.JSONDecoder().raw_decode(out[out.index("{"):])[0]))
+        registry.reset_cache()
+        # $3.60 an hour is $0.001 a second: 1,000 tokens in, or 50 out.
+        spec = registry.resolve("ollama/acme:30b")
+        assert spec.inp == pytest.approx(1.0)
+        assert spec.out == pytest.approx(20.0)
+        registry.reset_cache()
+
+    def test_a_speed_of_zero_is_refused(self, capsys):
+        from adder.decide.route.models import main as models_main
+
+        with pytest.raises(SystemExit):
+            models_main(["local", "x", "--per-hour", "1", "--input-tps", "0",
+                         "--output-tps", "1", "--context", "1"])
+
+
+def test_one_model_under_two_ids_is_not_drift(isolated_home, monkeypatch, capsys):
+    """Codex says `gpt-x`, the catalog `openai/gpt-x`."""
+    import json as _json
+
+    from adder.decide.route.models import main as models_main
+
+    monkeypatch.setenv("ADDER_HARNESS", "codex")
+    assert models_main(["ladder", "--harness", "codex", "--json"]) == 0
+    rows = _json.loads(capsys.readouterr().out)
+    assert rows and not any(r["drift"] for r in rows if r["suggested"])

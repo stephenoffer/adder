@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from adder.measure.session.quality import QualityStats, regressions, scan
+from adder.measure.session.quality import QualityStats, regressions, report, scan
 
 OPUS = "claude-opus-5"
 
@@ -48,6 +48,35 @@ class TestScan:
                 {"type": "text", "text": "<command-name>/goal</command-name>"}]}},
         ])
         assert scan(root).user_prompts == 0
+
+    def test_only_what_a_person_typed_is_a_prompt(self, tmp_path):
+        """59,574 "human prompts" were counted for about 1,750 somebody typed."""
+        def said(text, uid, session="s", **more):
+            return {"type": "user", "uuid": uid, "sessionId": session, "entrypoint": "cli",
+                    "message": {"content": text}, **more}
+
+        def turn(mid, session="s"):
+            return {"type": "assistant", "sessionId": session,
+                    "message": {"id": mid, "model": OPUS, "content": []}}
+
+        q = scan(_write(tmp_path, [
+            said("add a test", "u1"), turn("m1"), turn("m2"),
+            said("still failing", "u2", isSidechain=True),
+            said("This session is being continued. undo", "u3", isCompactSummary=True),
+            said("Stop hook feedback: try again", "u4", isMeta=True),
+            said("<task-notification>revert", "u5"),
+            said("You are a grader. no, wrong", "u6", "bot", entrypoint="sdk-cli"),
+            turn("m3", "bot"), turn("m4", "bot")]))
+        assert (q.user_prompts, q.corrections, q.turns) == (1, 0, 4)
+        assert q.turns_per_prompt == 2 and q.unattended_turns == 2
+
+    def test_a_history_of_scripts_says_so(self, tmp_path):
+        from adder.measure.session.quality import report
+
+        root = _write(tmp_path, [
+            {"type": "user", "entrypoint": "sdk-cli", "message": {"content": "go"}},
+            {"type": "assistant", "message": {"id": "m", "model": OPUS, "content": []}}])
+        assert "Nobody typed a prompt here" in report(root)
 
     def test_rework_ratio_counts_repeat_edits(self, tmp_path):
         # Distinct block ids, because two edits are two calls. Reusing one id
@@ -282,3 +311,39 @@ class TestCompareKeepsASessionWhole:
         before, after = compare(_write(tmp_path, recs), date(2026, 8, 2))
         assert (before.sessions, before.turns, before.user_prompts) == (1, 4, 4)
         assert (after.sessions, after.turns) == (0, 0)
+
+
+def test_a_prompt_typed_mid_run_is_counted(write_jsonl):
+    """Claude Code keeps it as an attachment, and none of them was counted."""
+    def queued(uid, kind):
+        return {"type": "attachment", "sessionId": "s", "uuid": uid, "entrypoint": "cli",
+                "timestamp": "2026-08-01T10:00:00Z",
+                "attachment": {"type": "queued_command", "commandMode": "prompt",
+                               "origin": {"kind": kind},
+                               "prompt": [{"type": "text", "text": "no, that's wrong"}]}}
+
+    nobody = queued("c", "")
+    del nobody["attachment"]["origin"]
+    root = write_jsonl([queued("a", "human"), queued("b", "peer"), nobody, nobody])
+    q = scan(root)
+    assert (q.user_prompts, q.corrections, q.unsaid) == (1, 1, 1)
+    assert "1 message sent mid-run" in report(root)
+
+
+def test_a_message_that_is_there_twice_is_left_out_once(write_jsonl):
+    """Or not at all, where its `user` record says somebody typed it."""
+    def queued(uid, source):
+        return {"type": "attachment", "sessionId": "s", "uuid": uid, "entrypoint": "cli",
+                "attachment": {"type": "queued_command", "commandMode": "prompt",
+                               "prompt": "go on", "source_uuid": source}}
+
+    typed = {"type": "user", "sessionId": "s", "uuid": "u9", "entrypoint": "cli",
+             "message": {"content": "go on"}}
+    q = scan(write_jsonl([queued("a", "u9"), typed, queued("b", "u1"), queued("c", "u1")]))
+    assert (q.user_prompts, q.unsaid) == (1, 1)
+
+
+def test_sessions_are_counted_by_id_not_by_file(write_jsonl):
+    rows = [{"type": "user", "sessionId": s, "uuid": s, "message": {"content": "go"}}
+            for s in ("a", "b", "a")]
+    assert scan(write_jsonl(rows)).sessions == 2

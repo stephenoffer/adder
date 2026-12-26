@@ -103,7 +103,8 @@ def points(sessions: dict) -> list[Point]:
     """
     out: list[Point] = []
     for sid, s in sessions.items():
-        turns = s.turns
+        # The conversation's own, as in `lengths_of`, and so are the costs.
+        turns = s.main_turns
         n = len(turns)
         if n < 2:
             continue
@@ -173,7 +174,8 @@ def lengths_of(sessions: dict) -> list[int]:
     turns) -- minutes on a real transcript directory, for a number that takes
     milliseconds this way.
     """
-    return [len(s.turns) for s in sessions.values() if len(s.turns) >= 2]
+    # The conversation's, as in `horizon`: a subagent's turn is not one of them.
+    return [n for s in sessions.values() if (n := len(s.main_turns)) >= 2]
 
 
 def _mean_remaining(lengths: list[int], x: int) -> tuple[int, float]:

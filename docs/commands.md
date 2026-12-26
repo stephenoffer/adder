@@ -14,7 +14,7 @@ Read-only reports over transcript files. None of these write anything.
 | Command | What it does |
 |---|---|
 | `adder live [--cwd DIR]` | this session: cost/turn, next-turn cost, pressure |
-| `adder trace [root] [--json] [--verify]` | total spend, by model and session |
+| `adder trace [root] [--by KEY] [--json] [--verify]` | total spend, by model and session; `--by agent` splits it by kind of subagent |
 | `adder debt [root]` | what an output token really costs ([cost-model.md](cost-model.md)) |
 | `adder context [root]` | where context growth comes from |
 | `adder cache [root]` | cache hit rate and rebuild waste, by cause |
@@ -31,7 +31,7 @@ Read-only reports over transcript files. None of these write anything.
 | `adder reread [root] [--top N] [--min-tokens TOK] [--min-sessions N] [--json]` | content the agent admitted to the context more than once (separating a redundant copy from a justified refresh), the files re-read however the harness read them — `Read`, `cat` or a `sed -n` range of one already held — plus the reads that recur across sessions and the largest resident note that would still beat them |
 | `adder memory [root] [--repo DIR] [--home DIR] [--model M] [--top N] [--what-if TOK] [--json]` | what the always-loaded prefix (CLAUDE.md, the memory index, skill and agent descriptions) costs on every turn of every session, per file, plus what is duplicated, stale, or unindexed |
 | `adder sessions [root] [--sort K] [--top N] [--json]` | one row per session: cost, $/turn, peak context, compactions, cache rebuilds |
-| `adder agents [root] [--top N] [--json]` | delegation as measured: subagent spend, subagent model choice, and the large reads that went inline |
+| `adder agents [root] [--top N] [--json]` | delegation as measured: subagent spend by model and by type, subagent model choice, and the large reads that went inline |
 | `adder anomaly [root] [--z N] [--top N] [--json]` | the turns that cost far more than the rest, each with the mechanism that explains it |
 | `adder effort [root] [--model M] [--json]` | re-fit the effort→output-volume priors against local transcripts |
 | `adder limits [root] [--hours H] [--json]` | the five-hour metering window rebuilt from timestamps: what each window read, how much of it was carry, and what a turn late in a window costs against one early in it, plus the heaviest sliding 7 days as a proxy for the weekly cap. For plan users, where the constraint is a lockout rather than a bill |
@@ -62,7 +62,8 @@ Turn a measurement into a choice.
 | `adder deadline [--units N] [--horizon N] [--stall-rate R] [--json]` | should deferrable work go to the cheap-but-slow path? compares policies against a deadline and prices the misses  ([systems.md](systems.md))|
 | `adder cascade [--weak M] [--strong M] [--p-fail P] [--miss R] [--turns N] [--json]` | price try-cheap-then-check against going straight to the big model, including the carry cost of a failed attempt left in the context |
 | `adder frontier ["<task>"] [--board B] [--context TOK] [--turns N] [--json]` | the cost-quality Pareto frontier for a task; a model only outranks a cheaper one when its rating interval clears it, so the models whose lead is noise drop out ([routing.md](routing.md)) |
-| `adder models [list|show|ladder|refresh]` | the cross-provider catalog: what exists, at what price and rating ([models.md](models.md)) |
+| `adder hosts <model> [--context TOK] [--remaining N] [--min-bits N] [--json]` | the providers selling one open-weight model, ranked by what the rest of this session would cost on each rather than by list price, with a LiteLLM config and the OpenRouter routing block to paste. Reads what `adder models refresh --hosts <model>` saved ([models.md](models.md)) |
+| `adder models [list|show|ladder|local|refresh]` | the cross-provider catalog: what exists, at what price and rating. `local` prints a price for a model you serve yourself, from what the machine costs an hour ([models.md](models.md)) |
 
 ## Evaluate
 
@@ -75,7 +76,7 @@ Check that a lever is real before trusting it.
 | `adder validate [root]` | re-test the claims everything rests on; each is `PASS`, `FAIL`, or `N/A` when this corpus has nothing to test it against, and only a `FAIL` sets the exit code ([measurement.md](measurement.md)) |
 | `adder regret [root]` | dollar regret of the horizon estimator |
 | `adder simulate [root]` | replay sessions under interventions; test lever composition |
-| `adder plan [root] [--target N] [--delegate-above TOK] [--split-turns N] [--effort E] [--session-model M] [--session-rework F]` | price the whole workload under one followable regime, and solve for the mildest one that hits a target reduction |
+| `adder plan [root] [--target N] [--delegate-above TOK] [--split-turns N] [--effort E] [--session-model M] [--session-rework F] [--subagent-model M]` | price the whole workload under one followable regime, and solve for the mildest one that hits a target reduction |
 | `adder bench [root] [--guard-cost USD] [--handoff TOK] [--json]` | cost with adder vs without, on the same recorded turns ([benchmark.md](benchmark.md)) |
 | `adder routereval [episodes.jsonl] [--log PATH] [--split S] [--targets 50,80,95] [--json]` | score the router itself: PGR, APGR and CPT against a random-ordering baseline, on both a call-count and a dollar axis ([routing.md](routing.md)) |
 | `adder calib [--log PATH] [--global-rate] [--json]` | score `p_fail` out of sample, prequentially: Brier, skill against the base rate, reliability by bin, and the dollars miscalibration moved |
@@ -103,11 +104,12 @@ is configuration every contributor inherits without asking for it.
 | Command | What it does |
 |---|---|
 | `adder auto [status]` | is anything running between your turns, and what has it been worth: refusals at par, advice discounted by measured uptake |
-| `adder auto on [--shadow\|--full] [--project] [--yes] [--dry-run]` | install the three hooks, the four agent files and the four skills (with an explicit 5s timeout each) and start enforcing. Writes to `~/.claude` by default; `--project` writes to this repository's `.claude/` instead and says what it is putting inside a tracked tree. `certain` (default) refuses only calls that admit nothing new; `--full` also refuses a large read that has a cheaper equal; `--shadow` refuses nothing at all and records what it would have refused, which is how the assumed uptake term becomes a measurement before anything is denied |
+| `adder auto on [--shadow\|--full] [--sonnet-subagents\|--haiku-subagents] [--compact-sooner] [--pause-cold] [--check COMMAND [--worker haiku\|sonnet]] [--project] [--yes] [--dry-run]` | install the four hooks, the four agent files and the four skills (with an explicit 5s timeout each) and start enforcing. Writes to `~/.claude` by default; `--project` writes to this repository's `.claude/` instead and says what it is putting inside a tracked tree. `certain` (default) refuses only calls that admit nothing new; `--full` also refuses a large read that has a cheaper equal; `--shadow` refuses nothing at all and records what it would have refused, which is how the assumed uptake term becomes a measurement before anything is denied. `--sonnet-subagents` also sets `CLAUDE_CODE_SUBAGENT_MODEL` to `sonnet` in your own `settings.json`, so subagents that name no model stop inheriting the session's. Forks, Explore, Plan and agents that name a model are unaffected; it needs Claude Code v2.1.251 or later, and `auto off` removes it. `--compact-sooner` sets `autoCompactWindow` to 280000 there, so a conversation compacts near 250K tokens instead of 367K; a window you already chose is left alone, and `auto off` removes ours. `--pause-cold` sets `pause_cold` in your own `adder.json`: when a conversation over 100K tokens has been idle for an hour, so that its cache is gone, the first prompt is held once with the price of going on and what starting fresh is worth. Sending it again goes on. Only where a person is typing, never under `claude -p` or an SDK, and not when starting fresh is worth under $0.50. A prompt that Claude Code schedules in an open session looks typed, so one due after an idle hour can be held too. `--check COMMAND` registers the command that tests this project in your own `adder.json`, and installs `checked-worker`, an agent on Haiku that Claude Code will not let finish while the command fails. `--worker sonnet` puts this project's worker on Sonnet instead, as `checked-worker-sonnet`; leaving it out later keeps what the project had. After three failures it is let go once its reply begins `CHECK FAILED`, which tells your main model to take over; if it will not say so after being asked twice, you are told instead. Run it at the top of the repository: a git worktree of it is tested in its own tree, and a repository nested inside it is left alone. The command is read from your own file only, so a cloned repository cannot choose it, though its settings may be able to stop the check. It runs without `PYTHONPATH`, for up to 540 seconds, and has to pass before you start. Not available with `--shadow` or `--project`; `auto off` removes every project's check |
 | `adder auto off [--project] [--yes]` | remove the hooks, the agent files and the skills, and stop enforcing; foreign hooks in the same file are left alone, and so is any agent or skill you have edited |
 | `adder mcp` | serve the read-only reports as MCP tools over stdio, for Codex, Gemini CLI, Cursor or anything else that speaks MCP. Nine tools (`doctor`, `live`, `trace`, `sessions`, `savings`, `context`, `policy`, `pick`, `handoff`) and nothing that writes. Each call runs in a fresh process, so a long-lived server never reports stale numbers |
-| `adder mcp --print-config AGENT` | print the snippet that registers the server with `codex`, `gemini`, `cursor` or `claude`. It prints and never writes: `auto on` stays the one command that edits a file you did not name |
-| `adder hook NAME` | run one harness hook (`read-guard`, `compact-learn`, `cost-advisor`). Claude Code calls this; you do not. It exists so a project-scope install can name a command that resolves on every contributor's machine instead of one absolute path from the machine that ran `auto on` |
+| `adder mcp --print-config AGENT` | print the snippet or command that registers the server with `claude`, `cline`, `codex`, `copilot`, `crush`, `cursor`, `gemini`, `goose`, `kilo`, `opencode`, `qwen`, `vscode` or `zed`. It prints and never writes: `auto on` stays the one command that edits a file you did not name |
+| `adder hook --print-config codex\|qwen --check COMMAND --worker MODEL` | print a worker for Codex or Qwen Code that cannot finish while COMMAND (your tests) fails in this project. Blocks to paste; it writes nothing. MODEL is that agent's own name for the model. See [agents.md](agents.md) |
+| `adder hook NAME` | run one harness hook (`read-guard`, `compact-learn`, `cost-advisor`, `worker-check`). Claude Code calls this; you do not. It exists so a project-scope install can name a command that resolves on every contributor's machine instead of one absolute path from the machine that ran `auto on` |
 | `adder config [name] [--json] [--explain]` | every setting in effect, its value, and which layer set it |
 | `adder config --init` | print a config-file template to stdout |
 | `adder completion [bash\|zsh\|fish]` | shell completion, generated from the command table and each module's own parser |
@@ -149,12 +151,17 @@ when two machines produce different numbers from the same transcripts.
 ## The one networked command
 
 `adder models refresh` is the only command that opens a socket. It pulls the public
-model catalog, writes it to your user cache, and touches nothing else. It never
+model catalog and the per-provider price list, writes them to your user cache, and touches nothing else. With
+`--hosts <model>` it fetches that model's provider list instead, for `adder hosts`. It never
 runs implicitly, and `ADDER_OFFLINE=1` makes it refuse outright. Every other
 command works from a machine with no network at all.
 
+`adder hook --print-config codex` (or `gemini`, `qwen`) prints a re-read guard for
+those agents; see [agents.md](agents.md).
+
 Replay a saved capture instead of fetching with
-`adder models refresh --from openrouter=models.json`.
+`adder models refresh --from openrouter=models.json`. The other names are
+`lmarena`, `modelsdev` and `litellm`; the last only checks `modelsdev`.
 
 ## What ships
 

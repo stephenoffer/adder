@@ -308,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true", help="machine-readable")
     ap.add_argument("--at", type=nonneg_int, action="append", metavar="N",
                     help="turn index to report (repeatable; default 10/100/400/600/1000)")
+    from adder.core.filters import load_named
     from adder.core.filters import root_of as _root_of
 
     a = ap.parse_args(argv)
@@ -323,9 +324,8 @@ def main(argv: list[str] | None = None) -> int:
     # it was pointed at now, not a fit another process stored an hour ago. The
     # parse cache underneath still follows the `cache` setting, as elsewhere.
     from adder.core import settings
-    from adder.core.trace import load_sessions
 
-    sessions = load_sessions(a.root, use_cache=bool(settings.get("cache")))
+    sessions = load_named(a.root, use_cache=bool(settings.get("cache")))
     h = Horizon.from_sessions(sessions, min_turns=MIN_TURNS)
     points = tuple(a.at) if a.at else (10, 100, 400, 600, 1000)
     if a.json:

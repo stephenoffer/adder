@@ -142,6 +142,17 @@ class TestPricing:
         p = memory.Pricing(turns=100, sessions=10)
         assert p.session_cost(2_000) == pytest.approx(2 * p.session_cost(1_000))
 
+    def test_a_window_is_charged_for_the_turns_it_ran(self, make_session):
+        """One long session and many one-turn ones: the long one's length used
+        to be charged to all of them."""
+        sessions = {"long": make_session(400, sid="long")}
+        sessions |= {f"s{i}": make_session(1, sid=f"s{i}") for i in range(50)}
+        p = memory.Pricing.measure(sessions)
+        assert p.window_turns == 450
+        assert p.window_cost(1_000) == pytest.approx(
+            51 * p.open_cost(1_000) + 1_000 * 5.0 * p.read_mult * 399 / 1e6)
+        assert p.window_cost(1_000) < 5 * p.session_cost(1_000)
+
     def test_window_cost_is_per_session_times_sessions(self):
         p = memory.Pricing(turns=100, sessions=7)
         assert p.window_cost(1_000) == pytest.approx(7 * p.session_cost(1_000))
@@ -462,3 +473,13 @@ class TestPricingSaysWhyItIsThePrior:
         assert "too few sessions (n=2" in few.describe()
         assert "no local sessions" not in few.describe()
         assert "no local sessions" in memory.Pricing.measure({}).describe()
+
+
+def test_resident_text_in_a_long_haiku_context_pays_the_long_rate(make_session):
+    s = {n: make_session(50, sid=n, base=base, growth=0)
+         for n, base in (("long", 150_000), ("short", 50_000))}
+    # An Opus history asked about Haiku, by its alias: $0.50/M past 100K tokens
+    # of prompt and $0.10 under it, half the turns each.
+    p = memory.Pricing.measure(s, model="haiku")
+    assert p.carry_cost(1_000) == pytest.approx(
+        1_000 * 0.30 * p.read_mult * (p.turns - 1) / 1e6)

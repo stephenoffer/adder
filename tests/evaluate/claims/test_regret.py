@@ -37,7 +37,7 @@ class TestEvaluate:
         rows = mod.evaluate(list(range(20, 40)), scenarios=mod.SCENARIOS[:2],
                             probes=(10, 30))
         assert len(rows) == 2
-        assert all(set(r.regret) == {"empirical", "countdown", "flat"} for r in rows)
+        assert all(set(r.regret) == set(mod.ESTIMATORS) for r in rows)
 
     def test_regret_is_never_negative(self):
         rows = mod.evaluate(list(range(20, 60)), scenarios=mod.SCENARIOS[:2],
@@ -50,6 +50,18 @@ class TestEvaluate:
         assert rows[0].spread == 0.0 and rows[0].best == ""
 
 
+    def test_it_scores_the_estimate_decisions_are_made_on(self, monkeypatch):
+        """It scored the median, and the guard and the router use the mean."""
+        asked = []
+        monkeypatch.setattr(mod, "_value", lambda r, s, left, m: asked.append(left) or 0.0)
+        mod.evaluate([*range(10, 40), 500], scenarios=mod.SCENARIOS[:1], probes=(5,))
+        from adder.measure.session.horizon import Horizon
+
+        train = Horizon([*range(11, 40), 500])
+        assert int(train.mean_remaining(5)) != train.remaining(5)
+        assert asked[1:3] == [int(train.mean_remaining(5)), train.remaining(5)]
+
+
 class TestReport:
     def test_a_thin_corpus_says_so_rather_than_ranking(self):
         text = mod.report([10, 20, 30])
@@ -58,6 +70,16 @@ class TestReport:
     def test_a_real_corpus_ranks(self):
         text = mod.report(list(range(20, 80, 3)))
         assert "total regret" in text and "empirical" in text
+
+
+    def test_an_estimator_that_beats_it_is_named(self, monkeypatch):
+        """A flat guess did better in four rows of six, and the summary did not say so."""
+        def rows(flat):
+            return [mod.Result((1, 1, 1), {"empirical": 5.0, "median": 9.0, "countdown": 90.0,
+                                           "flat": flat})]
+        for flat, said in ((2.0, "Here flat did better"), (7.0, "Nothing here did better")):
+            monkeypatch.setattr(mod, "evaluate", lambda *a, _f=flat, **k: rows(_f))
+            assert said in mod.report(list(range(20, 80, 3)))
 
 
 class TestTheCommand:
@@ -103,5 +125,5 @@ class TestTheCommand:
         assert mod.main([str(tmp_path), "--json"]) == 0
         d = json.loads(capsys.readouterr().out)
         assert d["enough_data"] is True and d["scenarios"]
-        assert all(s["best"] in ("", "empirical", "countdown", "flat")
+        assert all(s["best"] in ("", *mod.ESTIMATORS)
                    for s in d["scenarios"])

@@ -57,6 +57,7 @@ class TestReplayFidelity:
         assert "FAIL" not in c.line()
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestSessionModelClaim:
     def test_starting_cheap_is_a_large_lever(self):
         c = session_model_choice_is_not_marginal(_sessions())
@@ -203,11 +204,12 @@ class TestTargetIsReachable:
         assert not c.ok
 
     def test_the_bound_is_the_frontier_not_a_search(self):
-        from adder.evaluate.replay.plan import Regime, frontier, replay
+        from adder.evaluate.replay.plan import Regime, as_today, frontier, prepare, replay
 
         sess = _sessions(n=400, admit=2_000)
-        base = replay(sess, Regime()).total
-        edge = replay(sess, frontier()).total
+        now = as_today(prepare(sess), sess)
+        base = replay(now, Regime()).total
+        edge = replay(now, frontier()).total
         c = the_target_reduction_is_reachable(sess)
         assert c.measured == f"{base / edge:.1f}x"
 
@@ -305,7 +307,31 @@ def test_calls_that_never_fired_are_not_called_absent(monkeypatch):
 
     from adder.evaluate.claims.validate import enforcement_removes_the_assumption
 
-    monkeypatch.setattr("adder.decide.guard.replay",
-                        lambda root, cfg: SimpleNamespace(calls=1_600, fires=0))
+    monkeypatch.setattr("adder.decide.guard.uptake",
+                        lambda root: SimpleNamespace(measured=False))
+    monkeypatch.setattr("adder.decide.guard.replay_each",
+                        lambda runs, root: [SimpleNamespace(calls=1_600, fires=0)] * 2)
     c = enforcement_removes_the_assumption({})
     assert c.untestable and "1,600 calls" in c.note and "no local tool calls" not in c.note
+
+
+def test_the_enforcing_claim_keeps_the_settings_in_force(monkeypatch, isolated_home):
+    """Its settings were listed field by field, so per-tool floors were dropped."""
+    from types import SimpleNamespace
+
+    from adder.decide.guard import Settings
+    from adder.evaluate.claims.validate import _guards
+
+    seen = []
+    mine = Settings(advice_taken=0.4, narrow=not Settings().narrow)
+    monkeypatch.setattr(Settings, "resolve", classmethod(lambda cls: mine))
+    monkeypatch.setattr("adder.decide.guard.uptake",
+                        lambda root: SimpleNamespace(measured=True, rate=0.1))
+    monkeypatch.setattr("adder.decide.guard.replay_each",
+                        lambda runs, root: seen.extend(runs) or [None, None])
+    sessions = {}
+    _guards(sessions, "a")
+    _guards(sessions, "a")
+    (advise, took), (refuse, assumed) = seen
+    assert (advise, took, assumed) == (mine, 0.1, 0.4)
+    assert refuse.enforce == "full" and refuse.narrow == mine.narrow

@@ -47,24 +47,33 @@ And at 544K the switch is not merely unprofitable, it is **impossible**: Haiku
 because a "saving" that names a model the context does not fit in is a 400
 error, not a discount.
 
+Those figures are for Opus 5 and Haiku 4.5. Haiku 5.5 changes them below its
+100K-token price threshold: writing a prompt to its cache costs $0.125/MTok, less
+than the $0.50 Opus 5 or $0.20 Opus 5.6 pays to re-read one. Past 100K the whole
+request bills at five times the rate, the write is $0.625, and switching a warm
+session is a loss again. On the December 2026 history that puts per-turn
+switching a conversation at up to 2.2% of spend, assuming Haiku could have done every
+turn it is offered.
+The gates price each case rather than assume it.
+
 Per-turn model routing is worth ~**$21** of the $4,456 measured here. It ships,
 correctly gated, as the smallest lever.
 
 ## The distinction that took too long to draw
 
 That result is about a **switch**, and for years it was read as "the model does
-not matter here". That does not follow, and the difference is worth about half
-the bill.
+not matter here". That does not follow, and the difference is worth about a
+quarter of the bill.
 
 A switch is expensive because it invalidates a prefix you already paid to build.
 A session that *starts* on the cheaper model never built one. There is no
 rebuild, only a cheaper rate applied from the first turn to the context-carry
-term that is 76% of spend. Re-priced across the same transcripts:
+term. Re-priced across the same transcripts, in December 2026:
 
 | | worth |
 |---|---|
-| switching a warm conversation to Sonnet, per turn | **0.5%** of spend |
-| starting the session on Sonnet instead | **60%** of spend, before rework |
+| switching a warm conversation to Haiku, for the turns where it pays | **2.2%** of spend |
+| starting the session on Sonnet instead | **26.5%** of spend, before rework |
 
 Both numbers come from the same data and `adder validate` re-runs both, as
 `model routing is a minor lever` and `starting cheap beats switching cheap`. The
@@ -72,12 +81,15 @@ first was never wrong. It was just answering a question nobody had asked, becaus
 the router was built to decide turns and the expensive decision is made once, at
 turn zero, by whoever picked the model.
 
-The 60% is a rate substitution and nothing more. It says what the same tokens
+They were 0.5% and 60% before Haiku 5.5, and before subagents did most of the turns.
+Subagents never had a warm cache to lose, so theirs is a separate row in
+`adder savings`.
+
+The 26.5% is a rate substitution and nothing more. It says what the same tokens
 would have cost, not that Sonnet would have done the work. That part is
 capability, no transcript that only ever ran on one model can settle it, and
 `adder plan` charges it as an explicit `--session-rework` fraction rather than
-pretending it is free. At the default 20% the lever is still the largest one
-available.
+pretending it is free.
 
 ## The three terms in `1 + R/50` that are not constants
 

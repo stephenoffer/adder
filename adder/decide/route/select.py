@@ -62,8 +62,10 @@ from dataclasses import dataclass, field, replace
 from adder.core import harness as _harness
 from adder.core import settings as _settings
 from adder.pricing import providers
-from adder.pricing.catalog import Catalog, Entry, load
+from adder.pricing.catalog import Catalog, Entry, load, shared_board
 from adder.pricing.cost import Rates, admitted_cost
+from adder.pricing.prices import family, is_known, version
+from adder.pricing.registry import split_write_and_storage
 
 M = 1_000_000.0
 
@@ -107,6 +109,11 @@ def win_probability(rating_a: float, rating_b: float) -> float:
     return 1.0 / (1.0 + 10 ** ((rating_b - rating_a) / ELO_SCALE))
 
 
+def _interval(e: Entry, key: str) -> tuple[float, float] | None:
+    lo, hi = e.elo_lo.get(key), e.elo_hi.get(key)
+    return None if lo is None or hi is None else (lo, hi)
+
+
 def ratings_overlap(a: Entry, b: Entry) -> bool:
     """Do the arena's published intervals for these two ratings overlap?
 
@@ -116,7 +123,10 @@ def ratings_overlap(a: Entry, b: Entry) -> bool:
     itself does not claim. Treating it as real and deriving a 52% preference
     loss from it is inventing precision the data does not have.
     """
-    ia, ib = a.rating_interval(), b.rating_interval()
+    keys = shared_board(a, b)
+    if keys is None:
+        return False
+    ia, ib = _interval(a, keys[0]), _interval(b, keys[1])
     if ia is None or ib is None:
         return False
     return ia[0] <= ib[1] and ib[0] <= ia[1]
@@ -140,11 +150,12 @@ def p_loss_from_elo(candidate: Entry, reference: Entry, *, difficulty: float = 1
     is the honest size of the correction, and worth saying rather than
     dramatising.
     """
-    ra, rb = candidate.rating(), reference.rating()
-    if ra is None or rb is None:
+    keys = shared_board(candidate, reference)
+    if keys is None:
         return None
+    ra, rb = candidate.elo[keys[0]], reference.elo[keys[1]]
     if conservative:
-        ia, ib = candidate.rating_interval(), reference.rating_interval()
+        ia, ib = _interval(candidate, keys[0]), _interval(reference, keys[1])
         if ia is not None:
             ra = ia[0]
         if ib is not None:
@@ -378,14 +389,30 @@ def _cache_rates(e: Entry) -> tuple[float, float, bool]:
             "cannot be derived; a cost computed from it would be a guess "
             "dressed as a measurement")
     prov = providers.for_model(e.id or e.key, e.org)
-    read, write = e.cache_read, e.cache_write
-    assumed = read is None or write is None
+    # Through the registry's split: Gemini's published "cache write" is storage
+    # per hour, and read as a write it made admitting tokens nearly free.
+    read, (write, _storage) = e.cache_read, split_write_and_storage(prov, e)
+    # No published write rate is only a gap where writing carries a premium.
+    assumed = read is None or (write is None and prov.has_write_premium)
     if read is None:
         mult = prov.cache_read_mult if prov.caches else 1.0
         read = e.inp * (mult if mult is not None else 1.0)
     if write is None:
         write = e.inp * (prov.write_mult() if prov.caches else 1.0)
     return read, write, assumed
+
+
+def verbosity(e: Entry, baseline: Entry) -> float:
+    """Output `e` writes per task, relative to `baseline`. 1.0 when unmeasured.
+
+    A price per token assumes every model spends the same tokens. On Agent Arena
+    the median task takes 7K output tokens on one model and 190K on another, so
+    a model a quarter of the price per token can cost the same per task.
+    """
+    if (e.agent is None or baseline.agent is None
+            or not e.agent.out_tokens or not baseline.agent.out_tokens):
+        return 1.0
+    return e.agent.out_tokens / baseline.agent.out_tokens
 
 
 def cost_of(e: Entry, need: Need, *, session: Entry | None = None) -> Costed:
@@ -406,6 +433,15 @@ def cost_of(e: Entry, need: Need, *, session: Entry | None = None) -> Costed:
             "price; the summary a delegation returns is carried at the session "
             "model's rate, so without it the dominant term of this comparison "
             "is unknown, not zero")
+    # Output is scaled by how much each model writes to finish the same kind of
+    # task. The rest of `need` is sized on the session's own model.
+    out_tokens = need.est_out_tokens * verbosity(e, session)
+    # Three requests at three prompt sizes, so three price lists. The subagent
+    # sees only its task, which is the point of delegating to a model that
+    # doubles its rates on a long prompt.
+    small = e.at_prompt(need.est_read_tokens)
+    session = session.at_prompt(need.context_tokens)
+    e = e.at_prompt(need.context_tokens + need.est_read_tokens)
     s_read, s_write, s_assumed = _cache_rates(session)
     e_read, e_write, e_assumed = _cache_rates(e)
     e_read *= max(0.0, need.cache_miss_correction)
@@ -430,13 +466,14 @@ def cost_of(e: Entry, need: Need, *, session: Entry | None = None) -> Costed:
     if e.key != session.key:
         switch = admitted_cost(need.context_tokens, e_rates, reads=0).write
     task = admitted_cost(need.est_read_tokens, e_rates, reads=reads)
-    generated = admitted_cost(need.est_out_tokens, e_rates, reads=reads)
+    generated = admitted_cost(out_tokens, e_rates, reads=reads)
     carry = task.reads
-    generate = need.est_out_tokens * out / M
+    generate = out_tokens * out / M
     inline = switch + task.total + generate + generated.reads
 
     # Delegated: subagent reads at its own rate, main context takes a summary.
-    sub = (need.est_read_tokens * inp + need.est_out_tokens * out) / M
+    sub = (need.est_read_tokens * (small.inp or 0.0)
+           + out_tokens * (small.out or 0.0)) / M
     summary = admitted_cost(need.summary_tokens, s_rates, reads=reads)
     delegated = sub + summary.total
 
@@ -549,19 +586,45 @@ def _session_entry(cat: Catalog, need: Need, ref: Entry) -> Entry:
     return got
 
 
+def rating_stand_in(cat: Catalog, ref: Entry) -> Entry:
+    """`ref`, or its newest rated predecessor when nobody has rated `ref` yet.
+
+    A Claude model is in use for weeks before the arena snapshot covers it.
+    With no rating on the reference there was no quality floor at all, so the
+    ranking for someone on Opus 5.5 admitted every rated model in the catalog,
+    whatever its score. The predecessor's rating is a floor to hold candidates
+    to, probably a low one, and every caller says it was borrowed.
+    """
+    kin = family(ref.id)
+    if ref.rating() is not None or not kin:
+        return ref
+    older = [e for e in cat
+             if e.rating() is not None and is_known(e.id) and family(e.id) == kin
+             and version(e.id) < version(ref.id)]
+    return max(older, key=lambda e: version(e.id)) if older else ref
+
+
+def _borrowed(ref: Entry, bar: Entry) -> list[str]:
+    return [] if bar is ref else [
+        f"{ref.id} has no arena rating yet; the bar is {bar.id}'s, which "
+        f"probably understates it"]
+
+
 def rank(
     need: Need,
     *,
     cat: Catalog | None = None,
     quality_floor: float | None = None,
+    tolerance: float | None = None,
     include_unrated: bool = False,
     limit: int = 10,
 ) -> list[Pick]:
     """Cheapest models that clear the quality bar, in the session's economics.
 
-    `quality_floor` is an Elo, absolute. Passing None derives one from the
-    reference model and the task difficulty: an easy task tolerates a 150-point
-    deficit, a hard one about 40.
+    `quality_floor` is an Elo, absolute. `tolerance` is how far below the
+    reference a model may rate on a board that rates them both. With neither,
+    the tolerance comes from the task difficulty: an easy task allows more than
+    150 points, a hard one about 100.
 
     Unrated models are excluded by default. This is the single most important
     default in the module: the catalog holds hundreds of models nobody has
@@ -576,21 +639,25 @@ def rank(
         raise KeyError(f"reference model {need.reference!r} is not in the catalog")
     session = _session_entry(cat, need, ref)
 
-    if quality_floor is None:
-        r = ref.rating()
-        quality_floor = None if r is None else r - (150.0 / max(0.25, need.difficulty))
+    bar = rating_stand_in(cat, ref)
+    if tolerance is None:
+        tolerance = 150.0 / max(0.25, need.difficulty)
 
     picks: list[Pick] = []
     for e in _eligible(cat, need):
         c = cost_of(e, need, session=session)
-        rating = e.rating()
-        reasons, warnings = [], []
+        keys = shared_board(e, bar)
+        rating = e.elo[keys[0]] if keys else (e.rating() if bar.rating() is None else None)
+        reasons, warnings = [], _borrowed(ref, bar)
 
         if rating is None:
             if not include_unrated:
                 continue
             warnings.append("no arena rating; quality is unknown, not assumed equal")
-        elif quality_floor is not None and rating < quality_floor:
+        elif quality_floor is not None:
+            if rating < quality_floor:
+                continue
+        elif keys and rating < bar.elo[keys[1]] - tolerance:
             continue
 
         if not e.verified:
@@ -599,7 +666,7 @@ def rank(
             prov = providers.for_model(e.id or e.key, e.org)
             if not prov.caches:
                 warnings.append(
-                    f"{prov.name} publishes no prompt cache for this model; "
+                    f"{e.org or 'its host'} publishes no prompt cache for this model; "
                     "every re-read is priced at full input rate, which is the "
                     "conservative reading and may be pessimistic")
             else:
@@ -614,12 +681,20 @@ def rank(
             # Neither placement exists here: not a candidate at any price.
             continue
 
-        pf = p_fail_from_elo(e, ref, difficulty=need.difficulty)
-        pl = p_loss_from_elo(e, ref, difficulty=need.difficulty)
-        if e.key != ref.key and ratings_overlap(e, ref):
+        pf = p_fail_from_elo(e, bar, difficulty=need.difficulty)
+        pl = p_loss_from_elo(e, bar, difficulty=need.difficulty)
+        if e.key != bar.key and ratings_overlap(e, bar):
             reasons.append(
-                f"arena cannot separate this from {ref.id}: the published "
+                f"arena cannot separate this from {bar.id}: the published "
                 f"intervals overlap, so the rating gap is not evidence")
+        if e.agent and bar.agent and e.key != bar.key:
+            told = e.agent.versus(bar.agent)
+            reasons.append("on real agent tasks it scores "
+                           + {1: "above", 0: "level with", -1: "below"}[told]
+                           + f" {bar.id}")
+        if (ratio := verbosity(e, session)) >= 1.5 or ratio <= 0.67:
+            reasons.append(f"writes {ratio:.1f}x the output {session.id} does per agent "
+                           "task; priced that way")
         if e.rating_variant and not e.rating_variant.endswith(e.key):
             # One constant string, so the caller's de-duplication collapses it
             # into a single line; the specific variant goes on the row, where it
@@ -698,13 +773,14 @@ def combos(
 
     c_low = cost_of(low, need, session=session)
     c_ref = cost_of(ref, need, session=session)
-    r_low, r_ref = low.rating(), ref.rating()
+    bar = rating_stand_in(cat, ref)
+    r_low, r_ref = low.rating(), bar.rating()
 
     # `measured_p_fail` replaces the estimate outright; `tier_p_fail` is a
     # measured rate for the tier being replaced and composes with the Elo gap.
     pf = measured_p_fail
     if pf is None:
-        pf = p_fail_from_elo(low, ref, difficulty=need.difficulty,
+        pf = p_fail_from_elo(low, bar, difficulty=need.difficulty,
                              unusable_given_loss=unusable_given_loss)
         if pf is not None and tier_p_fail is not None:
             pf = blend_p_fail(tier_p_fail, pf)
@@ -713,7 +789,8 @@ def combos(
 
     out: list[Combo] = [
         Combo("single", [ref.id], c_ref.best, r_ref,
-              "no assumption beyond the price table",
+              _borrowed(ref, bar)[0] if bar is not ref
+              else "no assumption beyond the price table",
               f"one pass on the reference model, placed {c_ref.placement}"),
     ]
     if low.key != ref.key:
@@ -974,7 +1051,11 @@ def main(argv: list[str] | None = None) -> int:
             "placement": p.placement, "rating": p.rating,
             "p_fail": None if p.p_fail is None else round(p.p_fail, 3),
             "open_weights": p.entry.open_weights, "verified": p.entry.verified,
-            "context": p.entry.context, "warnings": p.warnings,
+            "context": p.entry.context,
+            "agent_score": p.entry.agent.score if p.entry.agent else None,
+            "output_vs_session": round(verbosity(p.entry, _session_entry(
+                cat, need, cat.get(a.reference))), 2),
+            "reasons": p.reasons, "warnings": p.warnings,
         } for p in picks], indent=1))
         return 0
 
@@ -995,16 +1076,25 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{'reference: ' + ref_entry.id:<38} {rc.best:>9,.3f} {rc.placement:<9} "
               f"{(f'{rr:,.0f}' if rr else '-'):>6}")
         print()
-    print(f"{'model':<38} {'$/task':>9} {'where':<9} {'elo':>6} {'p_loss':>7} {'p_fail':>7}")
+    print(f"{'model':<38} {'$/task':>9} {'where':<9} {'elo':>6} {'p_loss':>7} {'p_fail':>7} "
+          f"{'agent':>6} {'output':>7}")
+    base = _session_entry(cat, need, cat.get(a.reference))
     for p in picks:
         elo = f"{p.rating:,.0f}" if p.rating else "-"
         pf = f"{p.p_fail:.0%}" if p.p_fail is not None else "-"
         pl = f"{p.p_loss:.0%}" if p.p_loss is not None else "-"
         print(f"{p.entry.id[:38]:<38} {p.cost:>9,.3f} {p.placement:<9} "
-              f"{elo:>6} {pl:>7} {pf:>7}")
+              f"{elo:>6} {pl:>7} {pf:>7} "
+              f"{(f'{p.entry.agent.score:+.2f}' if p.entry.agent else '-'):>6} "
+              f"{(f'{verbosity(p.entry, base):.1f}x' if p.entry.agent else '-'):>7}")
     print()
     print("p_loss: modelled share of head-to-head comparisons the reference wins.")
     print("p_fail: the part of that which needs redoing -- see UNUSABLE_GIVEN_LOSS.")
+    if any(p.entry.agent for p in picks):
+        ref_agent = cat.get(a.reference).agent
+        print("agent:  Agent Arena score on real agent sessions"
+              + (f" ({a.reference} is {ref_agent.score:+.2f})." if ref_agent else "."))
+        print("output: median tokens written per agent task, against the session model.")
     seen = set()
     for p in picks:
         for w in p.warnings:

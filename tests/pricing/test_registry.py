@@ -117,13 +117,14 @@ class TestWriteRateVersusStorageRate:
         """The aggregator puts both in one field.
 
         Google's `cache_write` is per-million *per hour* of storage. For
-        `gemini-3.7-flash` that is 0.0208 against an input rate of 0.75. Taken
+        `gemini-3.7-flash` that was 0.0208 against an input rate of 0.75. Taken
         for a write rate it prices a cache write at 2.8% of input, a 36x
         understatement of the term that decides whether a token should enter
-        the context at all.
+        the context at all. The figure moves with the snapshot; being storage
+        does not.
         """
         s = registry.resolve("gemini-3.7-flash")
-        assert s.cache_storage_abs == pytest.approx(0.020833, rel=1e-3)
+        assert 0 < s.cache_storage_abs == s.entry.cache_write < s.inp
         assert s.cache_write_abs is None
         assert s.cache_write_rate() == pytest.approx(s.rate().inp)
 
@@ -266,3 +267,137 @@ class TestFirstPartySkipsTheCatalogKey:
         monkeypatch.setattr(registry, "_cache_key", boom)
         assert registry.resolve("claude-opus-5-5[1m]").id == "claude-opus-5-5"
         registry.reset_cache()
+
+
+# The `[1m]` context suffix on a model that resolves through the catalog.
+#
+# First-party ids stripped it before lookup, so `claude-opus-5-5[1m]` always
+# resolved. A catalog id did not: the remainder `[1m]` passed the separator test
+# in `_best_prefix` and then its `1` tripped the guard that rejects a new
+# generation, so `claude-sonnet-4-5[1m]` was an unknown model and its turns were
+# dropped from every total.
+@pytest.mark.parametrize("model", ["claude-sonnet-4-5", "claude-opus-4-5", "claude-sonnet-4"])
+def test_the_suffix_resolves_to_the_same_model(model):
+    assert registry.resolve(f"{model}[1m]").id == registry.resolve(model).id
+
+
+def test_a_digit_after_a_dash_is_still_a_new_generation():
+    assert not registry.is_known("claude-opus-6")
+
+
+def test_a_gateways_fast_slug_bills_the_fast_rate():
+    from adder.pricing.registry import is_priced, resolve
+
+    assert resolve("anthropic/claude-opus-5.6-fast").inp == 8
+    assert not is_priced("anthropic/claude-sonnet-5.6-fast")
+
+
+@pytest.mark.parametrize("name", [
+    "RedHatAI/GLM-5.3-FP8-dynamic", "glm-5.3-exl2", "glm-5.3-autoround", "glm-5.3-oQ4",
+    "glm-5.3-UD-IQ1_S", "glm-5.3-GGUF:Q4_K_M", "glm-5.3-abliterated", "gpt-4o-turbo",
+    "deepseek-v3.1-maas",
+    "o3-deep-research", "gpt-4o-realtime-preview", "gemini-3.7-flash-lite"])
+def test_a_rebuild_or_a_sibling_product_takes_nobodys_price(name):
+    from adder.pricing.registry import is_priced
+
+    assert not is_priced(name)
+
+
+def test_the_bundled_glm_does_not_reread_for_free():
+    from adder.pricing.cost import Rates
+
+    assert Rates.for_model("z-ai/glm-5.3").cache_read > 0
+
+
+@pytest.mark.parametrize("name", ["kimi-k3-us", "glm-5.3-somethingnew", "o3-deep-research",
+                                  "gpt-4o-realtime-preview", "deepseek-v4-pro:variant2",
+                                  "deepseek-v3.1-maas"])
+def test_an_ending_nobody_has_seen_is_not_the_model_before_it(name):
+    assert not registry.is_known(name)
+
+
+@pytest.mark.parametrize("name,model", [
+    ("moonshotai/kimi-k2.7-code-instruct", "moonshotai/kimi-k2.7-code"),
+    # A bare name is its maker's, with an effort or a date on it too.
+    ("kimi-k3-high", "kimi-k3"), ("kimi-k3-20251231", "kimi-k3"),
+    ("glm-5.2-thinking", "glm-5.2"),
+    ("z-ai/glm-5.3[1m]", "z-ai/glm-5.3")])
+def test_an_ending_that_never_changes_the_model_keeps_its_price(name, model):
+    assert registry.resolve(name).inp == registry.resolve(model).inp
+
+
+@pytest.mark.parametrize("name", ["claude-opus-5-6-mini", "claude-opus-5-60", "claude-opus-5-6-nvfp4",
+                                  "claude-haiku-5-5-ultra", "claude-opus-5-6-deep-research",
+                                  "claude-opus-5-6-search", "anthropic/claude-opus-5.6-search"])
+def test_a_claude_name_with_an_unknown_ending_is_unpriced(name):
+    assert not registry.is_known(name)
+
+
+@pytest.mark.parametrize("name,model", [
+    # The date begins with a 2, which `claude-fable-5-2` took for its own.
+    ("claude-fable-5-20260609", "claude-fable-5"), ("claude-mythos-5-20260609", "claude-mythos-5"),
+    ("claude-opus-5-6-20261101[1m]", "claude-opus-5-6"), ("claude-opus-5-6@default", "claude-opus-5-6"),
+    ("claude-opus-5-6-high", "claude-opus-5-6"), ("claude-opus-4-6-thinking-32k", "claude-opus-4-6"),
+    ("claude-haiku-4-5-20251001-v1:0", "claude-haiku-4-5")])
+def test_a_dated_claude_name_is_that_model(name, model):
+    assert registry.resolve(name).id == model
+
+
+@pytest.mark.parametrize("name,listed", [
+    ("gpt-3.5-turbo-instruct", "openai/gpt-3.5-turbo-instruct"),
+    ("qwen3-vl-30b-a3b-thinking", "qwen/qwen3-vl-30b-a3b-thinking"),
+    ("qwen3.5-plus-20260420", "qwen/qwen3.5-plus-20260420")])
+def test_a_listed_model_keeps_its_ending_and_its_price(name, listed):
+    got, want = registry.resolve(name), registry.resolve(listed)
+    assert (got.inp, got.out) == (want.inp, want.out)
+
+
+def test_the_command_for_a_self_hosted_model_has_every_flag_it_needs():
+    """It was printed without them, and failed when pasted."""
+    import re
+    import subprocess
+    import sys
+
+    from adder.pricing.registry import how_to_price
+
+    [line] = how_to_price(["glm-5.3-nvfp4"])
+    said = set(re.findall(r"--[a-z-]+", line))
+    usage = subprocess.run([sys.executable, "-m", "adder", "models", "local", "--help"],
+                           capture_output=True, text=True, check=True).stdout.split("positional")[0]
+    needed = set(re.findall(r"--[a-z-]+", re.sub(r"\[[^]]*\]", "", usage)))
+    assert needed and said == needed
+
+
+def test_fast_mode_with_no_rate_is_not_sent_to_the_catalog():
+    """The label is not a model id, so an entry under it would never be read."""
+    from adder.pricing.registry import FAST_MODE_ON, how_to_price
+
+    for model in ("claude-sonnet-5-6", "glm-5.3-nvfp4"):
+        [line] = how_to_price([FAST_MODE_ON + model])
+        assert model in line and "refresh" not in line and "models local" not in line
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5@", "claude-x-@"])
+def test_a_claude_id_with_an_empty_version_is_unknown(model):
+    """It was looked up under its own name until Python ran out of stack."""
+    from adder.pricing.registry import UnknownModelError, is_priced, resolve
+
+    assert not is_priced(model)
+    with pytest.raises(UnknownModelError):
+        resolve(model)
+
+
+@pytest.mark.parametrize("model", [
+    "claude-opus-5@default:nitro:thinking", "claude-opus-5 :nitro", "claude-opus-5@default"])
+def test_every_ending_comes_off_a_claude_id(model):
+    from adder.pricing.registry import resolve
+
+    assert resolve(model).inp == resolve("claude-opus-5").inp
+
+
+def test_a_hint_that_is_part_of_a_catalog_id_stays_on_it():
+    from adder.pricing.registry import resolve
+
+    own = resolve("qwen/qwen-plus-2025-07-28:thinking")
+    assert own.inp != resolve("qwen/qwen-plus-2025-07-28").inp
+    assert resolve("qwen/qwen-plus-2025-07-28:thinking:nitro").inp == own.inp

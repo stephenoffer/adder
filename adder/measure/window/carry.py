@@ -55,13 +55,14 @@ from math import sqrt
 from pathlib import Path
 
 from adder.core import settings as _settings
+from adder.core.filters import load_named
 from adder.core.filters import root_of as _root_of
 from adder.core.trace import COMPACT_MAX_SURVIVAL as _COMPACT_MAX_SURVIVAL
 from adder.core.trace import COMPACT_TRIGGER_FRACTION as _COMPACT_TRIGGER_FRACTION
-from adder.core.trace import is_compaction
+from adder.core.trace import compaction_turns
 from adder.pricing.cost import OPENING_BRIEF_TOKENS, SUBAGENT_OPENING_TOKENS, Rates
 from adder.pricing.prices import CACHE_READ_MULT
-from adder.pricing.registry import provider_for
+from adder.pricing.registry import context_window, resolve
 
 M = 1_000_000.0
 
@@ -73,6 +74,26 @@ DEFAULT_GROWTH = 900                     # tokens admitted per turn
 DEFAULT_SURVIVAL = 0.30                  # share of context a compaction keeps
 DEFAULT_COMPACT_EVERY = 0                # 0 = never observed one; do not model it
 MIN_SESSIONS = 3
+
+# Claude Code compacts at 367K tokens by default on its current 1M-token models
+# (a 400K window, less a margin). Older versions ran to 967K, so a history they
+# recorded holds re-reads nobody would pay for again, and crediting them to a
+# restart made 1.4x of what is 1.19x.
+AUTO_COMPACT_MARGIN = 33_000
+AUTO_COMPACT_AT = 400_000 - AUTO_COMPACT_MARGIN
+# What a context holds just after one: the median on the author's machine.
+COMPACT_KEPT = 93_000
+# An hour is the longest a prompt cache lives, so a conversation idle for longer has
+# none, and its next turn writes all of the context again.
+COLD_AFTER = 3600.0
+COLD_MIN_TOKENS = 100_000      # below this, writing it again is too cheap to ask about
+COLD_MIN_WORTH = 0.50          # and so is a saving under this many dollars
+
+
+def compacts_early(model: str) -> bool:
+    """Is this a model Claude Code compacts near 400K? The 4.6 models are not."""
+    return (resolve(model).first_party and context_window(model) >= 1_000_000
+            and "-4-6" not in model)
 
 # What counts as a compaction rather than a wobble.
 #
@@ -134,6 +155,28 @@ class Carry:
         """How much the honest multiplier exceeds the one the old model assumed."""
         return self.read_mult / max(1e-12, self.baseline_read_mult)
 
+    def mult_for(self, model: str, on: date | None = None) -> float:
+        """The re-read multiple of the input rate to charge `model`.
+
+        `read_mult` is pooled over whatever models the history ran on, and
+        cache reads publish at 0.10x on some and 0.05x or 0.025x on others. So
+        it is not a property to carry from one model to the next: applied to
+        Opus 5.6, a fit from an Opus 5 history charged twice the published
+        read rate, and with no history at all the 0.10x prior did the same.
+
+        What does carry over is the excess: the share of the context that was
+        rewritten or sent uncached instead of read. That is added to the
+        model's own published multiple. On the model the fit came from this is
+        `read_mult` exactly.
+        """
+        r = Rates.for_model(model, on=on)
+        if not r.inp:
+            return self.read_mult
+        base = r.cache_read / r.inp
+        if base >= 1.0:
+            return base              # no cache to miss
+        return base + max(0.0, self.read_mult - self.baseline_read_mult)
+
     def expected_reads(self, remaining_turns: int, *, context_tokens: int = 0) -> float:
         """Expected number of future turns that re-read a token admitted now.
 
@@ -193,13 +236,40 @@ class Carry:
         on: date | None = None,
     ) -> float:
         """Lifetime cost of admitting `n_tokens`, with both corrections applied."""
-        r = Rates.for_model(model, ttl=ttl, on=on)
+        r = Rates.for_model(model, ttl=ttl, on=on, prompt=context_tokens + n_tokens)
         reads = self.expected_reads(remaining_turns, context_tokens=context_tokens)
         write = n_tokens * r.cache_write / M
-        # `read_mult` is measured as a fraction of the *input* rate, so it is
-        # applied to the input rate here rather than to the provider's cache
-        # read rate -- the measurement already contains whatever that is.
-        return write + n_tokens * r.inp * self.read_mult * reads / M
+        # A fraction of the *input* rate, so it is applied to the input rate
+        # here rather than to the provider's cache read rate, which it already
+        # contains.
+        return write + n_tokens * r.inp * self.mult_for(model, on) * reads / M
+
+    def path_cost(self, start: float, turns: int, model: str, *, growth: float,
+                  floor: float = 0.0, ttl: str = "5m", on: date | None = None) -> float:
+        """What re-reading a whole context costs over `turns`, starting at `start`.
+
+        For weighing one context against another. `expected_reads` follows one token,
+        and multiplying the tokens a restart frees by it went on crediting them after
+        both contexts had been compacted to the same size, and left out what that
+        compaction costs whoever reaches it first.
+        """
+        rates: dict[int, Rates] = {}
+        total, ctx = 0.0, float(start)
+        packed = max(floor, self.survival * self.context_limit)
+        for _ in range(max(0, int(turns))):
+            # With a floor near the limit there is next to nothing to drop, and it
+            # was charged for a compaction on every turn.
+            if (self.context_limit and growth > 0 and ctx > self.context_limit
+                    and packed < 0.9 * ctx):
+                ctx = packed
+                total += ctx * Rates.for_model(model, ttl=ttl, on=on,
+                                               prompt=int(ctx)).cache_write / M
+            tier = int(ctx // 10_000)            # the rate can depend on the size
+            if tier not in rates:
+                rates[tier] = Rates.for_model(model, ttl=ttl, on=on, prompt=int(ctx))
+            total += ctx * rates[tier].inp * self.read_mult / M
+            ctx += growth
+        return total
 
     def describe(self) -> str:
         if not self.measured:
@@ -219,6 +289,36 @@ class Carry:
     @classmethod
     def default(cls) -> Carry:
         return cls()
+
+    @classmethod
+    def today(cls, model: str, *, read_mult: float = 0.0, growth: float = 0.0,
+              window: int = 0, context_tokens: int = 0) -> Carry:
+        """`model` on today's Claude Code, which compacts whether or not it has yet.
+
+        `measure` needs sessions and the default models no compaction, so the guard,
+        which has neither to hand, priced a read as if it stayed until the session
+        ended: 830 more turns on average, through two or three compactions.
+
+        `window` is one the user set. A context that would not fit in it shows that a
+        larger one is in force; one only past the limit is about to be compacted. A model whose window nobody publishes compacts at an
+        unknown size, so none is modelled.
+        """
+        published = cls().mult_for(model)
+        early = compacts_early(model)
+        whole = context_window(model)
+        usual = AUTO_COMPACT_AT + AUTO_COMPACT_MARGIN if early else whole
+        sizes = [min(window, whole or window), usual] if window else [usual]
+        size = next((s for s in sizes if s >= context_tokens), whole)
+        limit = size - AUTO_COMPACT_MARGIN
+        if limit <= 0:
+            limit = whole // 2          # smaller than the margin itself, or unknown: 0
+        kept = min(0.5, COMPACT_KEPT / limit) if early and limit else DEFAULT_SURVIVAL
+        growth = growth if growth > 0 else DEFAULT_GROWTH
+        return cls(read_mult=read_mult if read_mult > 0 else published,
+                   baseline_read_mult=published, growth=growth, survival=kept,
+                   compact_every=max(1, int(limit * (1 - kept) / growth)) if limit else 0,
+                   context_limit=limit, sessions=1 if read_mult > 0 else 0,
+                   source="measured" if read_mult > 0 else "prior")
 
     @classmethod
     def measure(cls, sessions, *, min_turns: int = 20) -> Carry:
@@ -248,9 +348,12 @@ def _baseline_read_mult(rows) -> float:
 
     Token-weighted across the models actually present, because a workload can
     span providers and the comparison is only meaningful against what *this*
-    workload's uncorrected estimate would have been. Falls back to Anthropic's
-    0.10x when nothing resolves, which is the number the old model used
-    unconditionally.
+    workload's uncorrected estimate would have been. Falls back to 0.10x when
+    there is nothing to weigh.
+
+    The multiple is the *model's*. This read the provider's single 0.10x, so a
+    history on Opus 5.5 (0.05x) was compared against twice what its reads
+    publish at, and a cache that was being rewritten looked healthy.
     """
     num = den = 0.0
     for s in rows:
@@ -258,9 +361,8 @@ def _baseline_read_mult(rows) -> float:
             ctx = t.context
             if ctx <= 0:
                 continue
-            prov = provider_for(t.model)
-            mult = prov.cache_read_mult if prov.caches else 1.0
-            num += (mult if mult is not None else CACHE_READ_MULT) * ctx
+            r = t.rates()
+            num += (r.cache_read / r.inp if r.inp else CACHE_READ_MULT) * ctx
             den += ctx
     return (num / den) if den else DEFAULT_READ_MULT
 
@@ -294,7 +396,7 @@ def measured_read_mult(sessions, *, min_turns: int = 20) -> float:
         # zero in the combined list. Worth 0.00% here, where the token-weighted
         # denominator swamps a handful of openings; worth stating anyway,
         # because the reasoning is the same one the exclusion rests on.
-        for chain in (s.main_turns, [t for t in s.turns if t.sidechain]):
+        for chain in s.chains:
             for t in chain[1:]:
                 ctx = t.context
                 if ctx <= 0:
@@ -311,12 +413,6 @@ def measured_read_mult(sessions, *, min_turns: int = 20) -> float:
                 weighted += paid
                 carried += ctx
     return weighted / carried if carried else 0.0
-
-
-# The private name this was born with. `compact` needs the detector and a
-# second implementation of "was that a compaction" is exactly the kind of
-# disagreement this repo has paid for before.
-_is_compaction = is_compaction
 
 
 def _context_dynamics(rows) -> tuple[float, float, int, int]:
@@ -339,14 +435,14 @@ def _context_dynamics(rows) -> tuple[float, float, int, int]:
         # sets `k*` as 1/sqrt(g).
         main = s.main_turns
         ctxs = [t.context for t in main]
-        models = [t.model for t in main]
+        cuts = set(compaction_turns(main))
         last_compaction = None
         for i in range(1, len(ctxs)):
             d = ctxs[i] - ctxs[i - 1]
             if d >= 0:
                 admissions.append(d)
                 continue
-            if not _is_compaction(ctxs[i - 1], ctxs[i], models[i]):
+            if i not in cuts:
                 continue
             survivals.append(ctxs[i] / ctxs[i - 1])
             triggers.append(ctxs[i - 1])
@@ -383,6 +479,22 @@ def _median(xs) -> float:
 # --------------------------------------------------------------------------
 # The two closed forms.
 # --------------------------------------------------------------------------
+
+def mean_context(turns: int, *, floor: float, growth: float, limit: float = 0,
+                 survival: float = 1.0) -> float:
+    """The average context over a session's first `turns`, compacted at `limit`.
+
+    What a session that never restarts is priced on. It was a straight line, so a
+    1,035-turn session was taken to end on 1.4M tokens, past the window, and `prefix`
+    called restarting 10.9x cheaper. `limit` 0 is a history that never compacted. What
+    a compaction itself costs is left out, which understates the long session.
+    """
+    if limit <= floor or floor + growth * turns <= limit:
+        return floor + growth * (turns + 1.0) / 2.0
+    climb = (limit - floor) / growth
+    return (climb * (floor + limit) / 2.0
+            + (turns - climb) * limit * (1.0 + survival) / 2.0) / turns
+
 
 def optimal_split(
     *,
@@ -441,7 +553,7 @@ def optimal_split(
     rates = Rates.for_model(model, ttl=ttl, on=on)
     r = rates.inp
     g = max(1.0, growth if growth is not None else c.growth)
-    m = max(1e-6, read_mult if read_mult is not None else c.read_mult)
+    m = max(1e-6, read_mult if read_mult is not None else c.mult_for(model, on))
     per_tok = m * r / M                       # $ per token of context per turn
     # The restart is paid at whatever this provider charges to lay a prefix
     # down, expressed as a multiple of input so the algebra below is unchanged.
@@ -461,7 +573,8 @@ def optimal_split(
     # alternative. A session that never splits pays no handoff and no restart,
     # so those terms come off the baseline rather than being assumed away.
     n = observed_turns if observed_turns > 0 else k_int * 4
-    never = per_tok * floor_tokens + per_tok * g * (n + 1.0) / 2.0
+    never = per_tok * mean_context(n, floor=floor_tokens, growth=g, limit=c.context_limit,
+                                   survival=c.survival)
     saving = never - avg(k_int)
     how = ("re-opening costs" if restart_cost is not None
            else f"restarting rewrites {floor_tokens + handoff_tokens:,} tok for")
@@ -534,12 +647,12 @@ def delegate_threshold(
     costs more than the carry avoided.
     """
     c = carry or Carry.default()
-    rm = Rates.for_model(main_model, ttl=ttl, on=on)
+    rm = Rates.for_model(main_model, ttl=ttl, on=on, prompt=context_tokens)
     rs = Rates.for_model(sub_model, on=on)
     E = c.expected_reads(remaining_turns, context_tokens=context_tokens)
     # $/token admitted: one write at the provider's write rate, then `E` reads
     # at the measured multiple of its input rate.
-    admit = (rm.cache_write + c.read_mult * rm.inp * E) / M
+    admit = (rm.cache_write + c.mult_for(main_model, on) * rm.inp * E) / M
     p = max(0.0, min(1.0, summary_ratio))
 
     # Coefficient of x on each side.
@@ -574,7 +687,6 @@ def _threshold_json(c: Carry, model: str, remaining: int, p_redo: float,
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
-    from adder.core.trace import load_sessions
     from adder.measure.session.horizon import Horizon
 
     ap = argparse.ArgumentParser(
@@ -599,16 +711,15 @@ def main(argv: list[str] | None = None) -> int:
     # Fitted from the sessions already loaded, not through `horizon.load`: that
     # is the hooks' cached entry point and it writes `.adder-horizon.json`,
     # which a read-only report may not do (CLAUDE.md rule 4).
-    sessions = load_sessions(Path(a.root), use_cache=bool(_settings.get("cache")))
+    sessions = load_named(Path(a.root), use_cache=bool(_settings.get("cache")))
     c = Carry.measure(sessions)
     h = Horizon.from_sessions(sessions)
     remaining = a.remaining if a.remaining is not None else int(h.mean_remaining(0))
     rates = Rates.for_model(a.model)
     r = rates.inp
-    # What this workload's uncorrected estimate would have used. On Claude
-    # that is 0.10x; on a provider with no cache it is 1.00x, and quoting
-    # 0.10x there would invent a correction that runs the wrong way.
-    base = c.baseline_read_mult
+    # What an uncorrected estimate would have used for this model: its own
+    # published rate, 0.05x on Opus 5.6 and 1.00x where there is no cache.
+    base = rates.cache_read / r if r else c.baseline_read_mult
 
     if a.json:
         import json
@@ -668,9 +779,10 @@ def main(argv: list[str] | None = None) -> int:
     reads = c.expected_reads(remaining, context_tokens=a.context)
     naive = (10_000 * rates.cache_write + 10_000 * r * base * remaining) / M
     honest = c.token_cost(10_000, a.model, remaining, context_tokens=a.context)
+    mult = c.mult_for(a.model)
     print(f"  Admitting 10,000 tokens on {a.model} at {remaining:,} remaining turns")
     print(f"    assumed  {base:>5.2f}x x {remaining:>6,} reads   ${naive:>8,.2f}")
-    print(f"    measured  {c.read_mult:.3f}x x {reads:>6,.0f} reads   ${honest:>8,.2f}"
+    print(f"    measured  {mult:.3f}x x {reads:>6,.0f} reads   ${honest:>8,.2f}"
           f"   {honest / naive:.2f}x" if naive else "")
     if c.compact_every:
         print(f"    (a token admitted now survives ~{c.compact_every:,} turns before "
@@ -682,11 +794,13 @@ def main(argv: list[str] | None = None) -> int:
     print("  Optimal session length, swept over the handoff cost nobody can measure")
     print(f"  (the sessions holding half the spend here run {obs:,} turns):")
     print(f"    {'handoff tok':>12}{'k*':>8}{'$/turn saved vs running to ' + str(obs):>34}")
-    for hand, k, saving in split_sensitivity(model=a.model, carry=c,
-                                             floor_tokens=floor, observed_turns=obs):
+    swept = split_sensitivity(model=a.model, carry=c, floor_tokens=floor, observed_turns=obs)
+    for hand, k, saving in swept:
         print(f"    {hand:>12,}{k:>8,}{saving:>34,.4f}")
-    print("    k* = sqrt(2W/(m*r*g)): quadrupling the handoff only doubles k*, so")
-    print("    the conclusion survives being wrong about the one soft input.")
+    print("    k* = sqrt(2W/(m*r*g)): quadrupling the handoff only doubles k*.")
+    worse = [hand for hand, _k, saving in swept if saving <= 0]
+    print(f"    Carrying {worse[0]:,} tokens over, restarting costs more than it saves." if worse else
+          "    So the conclusion survives being wrong about the one soft input.")
     print()
 
     overhead = (a.context or 500_000) * rates.cache_read / M
@@ -717,7 +831,7 @@ def _cost_weighted_length(sessions) -> int:
     those are the ones a split cadence would apply to. `validate.sessions_are_long`
     makes the same correction for the same reason.
     """
-    rows = sorted((len(s.turns), s.cost) for s in sessions.values() if s.turns)
+    rows = sorted((len(s.main_turns), s.cost) for s in sessions.values() if s.turns)
     total = sum(c for _, c in rows)
     if not rows or total <= 0:
         return 0

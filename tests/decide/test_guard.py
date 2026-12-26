@@ -631,6 +631,46 @@ class TestSubagentReturns:
                    sizes=self._sizes(800, 9_000), cfg=cfg)
         assert "delegated to a subagent" not in v.message
 
+    def test_the_usual_reply_is_priced_and_the_rare_one_is_not(self, cfg):
+        """It booked the 90th percentile, about twice what replies came to."""
+        v = decide("Task", {"description": "audit"}, model=OPUS, remaining_turns=400,
+                   sizes=self._sizes(800, 9_000), cfg=cfg)
+        one = decide("Task", {"description": "audit"}, model=OPUS, remaining_turns=400,
+                     sizes=self._sizes(3_260, 3_260), cfg=cfg)
+        assert v.estimate.mean == 3_260 and v.inline == pytest.approx(one.inline)
+        read, usual = (decide("Bash", {"command": "cat big.log"}, model=OPUS, cfg=cfg,
+                              remaining_turns=400,
+                              sizes=SizeModel(shapes={"cat": q}, built=1.0, calls=40))
+                       for q in ((10_000, 60_000, 40), (25_000, 25_000, 40)))
+        assert read.kind == "size" and read.inline == pytest.approx(usual.inline)
+
+    @pytest.mark.parametrize('tool', ["Read", "Bash"])
+    def test_a_duplicate_is_refused_on_a_model_with_no_price(self, tmp_path, tool):
+        f = tmp_path / "a.py"
+        f.write_text("x = 1\n" * 4_000)
+        call = {"file_path": str(f)} if tool == "Read" else {"command": f"cat {f}"}
+        state, on = GuardState(reads={str(f): f.stat().st_mtime}), Settings(enforce="certain")
+        v = decide(tool, call, model="nope-model", remaining_turns=400, cfg=on, state=state)
+        assert v.deny and v.saving == 0.0
+
+    def test_an_empty_file_is_not_worth_refusing(self, tmp_path):
+        f = tmp_path / "empty.py"
+        f.write_text("")
+        state = GuardState(reads={str(f): f.stat().st_mtime})
+        for tool, call in (("Read", {"file_path": str(f)}), ("Bash", {"command": f"cat {f}"})):
+            assert not decide(tool, call, model=OPUS, remaining_turns=400, state=state,
+                              cfg=Settings(enforce="certain")).fire
+
+    def test_a_read_is_not_priced_past_the_compaction_that_drops_it(self, cfg):
+        """400 more turns and 4,000 cost the same tokens: a compaction ends the carry."""
+        def inline(turns, tokens=0):
+            return decide("Bash", {"command": "cat big.log"}, model="claude-opus-5-6",
+                          remaining_turns=turns, context_tokens=tokens, cfg=cfg,
+                          sizes=SizeModel(shapes={"cat": (20_000, 20_000, 40)}, built=1.0,
+                                          calls=40)).inline
+        assert inline(4_000) < 1.5 * inline(400)
+        assert inline(400, 360_000) < inline(400, 50_000)   # about to compact
+
     def test_a_return_already_within_a_brief_is_left_alone(self, cfg):
         v = decide("Task", {"description": "audit"}, model=OPUS, remaining_turns=400,
                    sizes=self._sizes(200, 600), cfg=cfg)
@@ -638,11 +678,11 @@ class TestSubagentReturns:
 
     def test_the_saving_is_the_difference_from_the_brief(self, cfg):
         from adder.decide.guard import BRIEF_TARGET_TOKENS
-        from adder.pricing.cost import admitted_token_cost
+        from adder.measure.window.carry import Carry
 
         v = decide("Task", {"description": "audit"}, model=OPUS, remaining_turns=400,
                    sizes=self._sizes(800, 9_000), cfg=cfg)
-        want = admitted_token_cost(BRIEF_TARGET_TOKENS, OPUS, 400)
+        want = Carry.today(OPUS).token_cost(BRIEF_TARGET_TOKENS, OPUS, 400)
         assert v.delegated == pytest.approx(want)
         assert v.saving == pytest.approx(v.inline - want)
 
@@ -866,6 +906,35 @@ class TestReplay:
                         into=tmp_path / "proj")
         r = replay(d, cfg=Settings())
         assert r.calls == 3 and r.fires >= 1
+
+    def test_replays_sharing_a_read_do_not_share_a_result(self, write_jsonl, tmp_path,
+                                                          isolated_home):
+        """`adder validate` replays two settings at once to read the files once."""
+        from dataclasses import asdict
+
+        from adder.decide.guard import replay, replay_each
+
+        f = tmp_path / "big.py"
+        f.write_text("x" * 400_000)
+        d = write_jsonl(self._records([("Read", {"file_path": str(f)})] * 4),
+                        into=tmp_path / "proj")
+        advise, refuse = Settings(), Settings(enforce="full")
+        got = replay_each([(advise, 0.3), (refuse, 0.5)], d)
+        assert [asdict(r) for r in got] == [asdict(replay(d, cfg=advise, advice_taken=0.3)),
+                                            asdict(replay(d, cfg=refuse, advice_taken=0.5))]
+        assert got[0].refusals == 0 < got[1].refusals
+
+    def test_a_call_on_an_unpriced_model_is_left_out_not_fatal(self, write_jsonl, tmp_path,
+                                                               isolated_home):
+        """It raised, 25 minutes into `adder validate`."""
+        from adder.decide.guard import replay
+
+        f = tmp_path / "big.py"
+        f.write_text("x" * 400_000)
+        recs = self._records([("Read", {"file_path": str(f)})] * 4)
+        recs[0]["message"]["model"] = recs[1]["message"]["model"] = "nope-1"
+        r = replay(write_jsonl(recs, into=tmp_path / "proj"), cfg=Settings())
+        assert (r.calls, r.unpriced) == (2, 2)
 
     def test_a_subagent_is_its_own_context(self, write_jsonl, tmp_path, isolated_home):
         """A subagent transcript is recorded under its parent's session id.

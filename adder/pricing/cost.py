@@ -34,7 +34,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 
-from adder.pricing.prices import BATCH_MULT
+from adder.pricing.prices import BATCH_MULT, CURRENT
 from adder.pricing.registry import (
     UnknownModelError,
     UnpricedModelError,
@@ -57,7 +57,7 @@ M = 1_000_000.0
 # Every caller above this layer resolves the configured tier and passes it, so
 # a Codex or Gemini CLI workload never reaches this fallback; it exists so the
 # arithmetic is still well-defined for a caller that has no policy to consult.
-DEFAULT_SUB_MODEL = "claude-haiku-4-5"
+DEFAULT_SUB_MODEL = CURRENT["haiku"]
 
 # Relative output volume by effort level, indexed to `high` = 1.0.
 #
@@ -103,10 +103,19 @@ class Rates:
     # only major provider that bills it; everyone else leaves it at zero.
     storage: float = 0.0
 
+    def scaled(self, by: float) -> Rates:
+        """Every token rate multiplied by `by`, as a residency premium is."""
+        return Rates(self.inp * by, self.out * by, self.cache_read * by,
+                     self.cache_write * by, self.storage)
+
     @staticmethod
     def for_model(model: str, *, ttl: str | None = None, on: date | None = None,
-                  speed: str = "standard") -> Rates:
+                  speed: str = "standard", prompt: int = 0) -> Rates:
         """Rates for any model, from any provider, with its own cache economics.
+
+        `prompt` is the size of the request being priced, all of its input
+        tokens together. Haiku 5.5 bills five times as much over 100K, so
+        leaving it out quotes the short-prompt price for a long context.
 
         This is the universal constructor. It replaces four different places
         that each rebuilt Anthropic's 0.10x/1.25x multipliers over whatever
@@ -116,11 +125,11 @@ class Rates:
         gets no write premium, because it has no write decision.
         """
         spec = resolve(model)
-        r = spec.rate(on, speed=speed)
+        r = spec.rate(on, speed=speed, prompt=prompt)
         return Rates(
             inp=r.inp, out=r.out,
-            cache_read=spec.cache_read_rate(on, speed=speed),
-            cache_write=spec.cache_write_rate(ttl, on, speed=speed),
+            cache_read=spec.cache_read_rate(on, speed=speed, prompt=prompt),
+            cache_write=spec.cache_write_rate(ttl, on, speed=speed, prompt=prompt),
             storage=spec.cache_storage_abs or 0.0,
         )
 
@@ -169,7 +178,8 @@ def turn_cost(
     input rate -- which is what actually happens, since there was no cache to
     read them from.
     """
-    r = Rates.for_model(model, ttl=ttl, on=on, speed=speed)
+    r = Rates.for_model(model, ttl=ttl, on=on, speed=speed,
+                        prompt=uncached_in + cache_read + cache_write)
     total = (
         uncached_in * r.inp
         + cache_read * r.cache_read
@@ -207,7 +217,8 @@ def admitted_token_cost(
     if carry is not None:
         return carry.token_cost(n_tokens, model, remaining_turns, ttl=ttl, on=on,
                                 context_tokens=context_tokens)
-    return admitted_cost(n_tokens, Rates.for_model(model, ttl=ttl, on=on),
+    return admitted_cost(n_tokens, Rates.for_model(model, ttl=ttl, on=on,
+                                                   prompt=context_tokens + n_tokens),
                          reads=max(0, remaining_turns)).total
 
 
@@ -264,7 +275,9 @@ def switch_is_profitable(
         # should be punished for asking.
         return Decision(False, 0.0,
                         f"already on {to_model}; there is no switch to price")
-    rf, rt = Rates.for_model(from_model, on=on), Rates.for_model(to_model, on=on)
+    prompt = max(0, ctx_tokens) + max(0, int(extra_tokens))
+    rf = Rates.for_model(from_model, on=on, prompt=prompt)
+    rt = Rates.for_model(to_model, on=on, prompt=prompt)
     stay = (ctx_tokens * rf.cache_read + est_out_tokens * rf.out) / M
     switch = (ctx_tokens * rt.inp * switch_in_mult + est_out_tokens * rt.out) / M
     saving = stay - switch
@@ -329,9 +342,12 @@ def subagent_run_cost(model: str, tokens_read: int, summary_tokens: int, *,
     with no cache discount the same two turns pay full input for both, which
     is what `Rates` returns there.
     """
-    r = Rates.for_model(model, ttl="5m", on=on)
     opening = SUBAGENT_OPENING_TOKENS + max(0, int(extra_tokens))
-    return (opening * (r.cache_write + r.cache_read) + tokens_read * r.cache_write
+    # Two requests, so two prompts: the second one carries the read, and may be
+    # over a long-prompt threshold the first was under.
+    first = Rates.for_model(model, ttl="5m", on=on, prompt=opening)
+    r = Rates.for_model(model, ttl="5m", on=on, prompt=opening + tokens_read)
+    return (opening * (first.cache_write + r.cache_read) + tokens_read * r.cache_write
             + summary_tokens * r.out) / M
 
 
@@ -536,7 +552,7 @@ def run_cost(model: str, ctx_tokens: int, est_out_tokens: int,
     other. It is the wrong unit for a turn inside a warm session -- use
     `marginal_turn_cost` for that.
     """
-    r = Rates.for_model(model, on=on)
+    r = Rates.for_model(model, on=on, prompt=ctx_tokens)
     return (ctx_tokens * r.inp + est_out_tokens * r.out) / M
 
 
@@ -544,13 +560,19 @@ def run_cost(model: str, ctx_tokens: int, est_out_tokens: int,
 # Cache TTL, expiry, and fan-out: three levers a price-only model cannot see.
 # --------------------------------------------------------------------------
 
+# In all three, `prompt` is the request the tokens sit in. It defaults to the
+# tokens themselves, which is the smallest prompt that could have held them.
+
 def cache_write_cost(n_tokens: int, model: str, ttl: str | None = "5m",
-                     on: date | None = None) -> float:
-    return n_tokens * Rates.for_model(model, ttl=ttl, on=on).cache_write / M
+                     on: date | None = None, *, prompt: int = 0) -> float:
+    return n_tokens * Rates.for_model(model, ttl=ttl, on=on,
+                                      prompt=max(prompt, n_tokens)).cache_write / M
 
 
-def cache_read_cost(n_tokens: int, model: str, on: date | None = None) -> float:
-    return n_tokens * Rates.for_model(model, on=on).cache_read / M
+def cache_read_cost(n_tokens: int, model: str, on: date | None = None, *,
+                    prompt: int = 0) -> float:
+    return n_tokens * Rates.for_model(model, on=on,
+                                      prompt=max(prompt, n_tokens)).cache_read / M
 
 
 def cache_storage_cost(n_tokens: int, model: str, hours: float,
@@ -568,14 +590,15 @@ def cache_storage_cost(n_tokens: int, model: str, hours: float,
 
 
 def cache_miss_cost(n_tokens: int, model: str, ttl: str = "5m",
-                    on: date | None = None) -> float:
+                    on: date | None = None, *, prompt: int = 0) -> float:
     """Extra USD paid when a cache entry expired and had to be rewritten.
 
     Re-writing costs `write_mult` x input rate; reading would have cost 0.10x.
     On Opus 5 with a 5m TTL that is 1.15x input rate of pure waste -- 11.5x
     what the read would have been.
     """
-    return cache_write_cost(n_tokens, model, ttl, on) - cache_read_cost(n_tokens, model, on)
+    return (cache_write_cost(n_tokens, model, ttl, on, prompt=prompt)
+            - cache_read_cost(n_tokens, model, on, prompt=prompt))
 
 
 def choose_ttl(
@@ -624,8 +647,8 @@ def choose_ttl(
         expiries = turns - 1 if gap_seconds > secs else 0
         writes = 1 + expiries
         reads = turns - writes
-        w = spec.cache_write_rate(ttl, on)
-        rd = spec.cache_read_rate(on)
+        w = spec.cache_write_rate(ttl, on, prompt=n_tokens)
+        rd = spec.cache_read_rate(on, prompt=n_tokens)
         costs[ttl] = (writes * n_tokens * w + max(0, reads) * n_tokens * rd) / M
 
     best = min(costs, key=lambda t: costs[t])
@@ -799,7 +822,7 @@ def marginal_turn_cost(context_tokens: int, out_tokens: int, model: str,
     context term is billed at full input rate, so the marginal turn is roughly
     ten times what an Anthropic-shaped estimate would say.
     """
-    r = Rates.for_model(model, on=on)
+    r = Rates.for_model(model, on=on, prompt=context_tokens)
     return (context_tokens * r.cache_read + out_tokens * r.out) / M
 
 

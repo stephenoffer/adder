@@ -11,6 +11,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
+from adder.evaluate import doctor
 from adder.evaluate.doctor import (
     MATERIAL_SHARE,
     MIN_MATERIAL,
@@ -103,6 +106,22 @@ class TestHonestDegradation:
         got = doctor.check_history(tmp_path, make_sessions(3))
         assert not got.ok
         assert got.detail, "a finding with no list is an accusation, not a report"
+
+    @pytest.mark.parametrize("name, what", [
+        ("adder.decide.track.outcomes.load", "p_fail"),
+        ("adder.measure.session.horizon.Horizon.from_sessions", "horizon"),
+        ("adder.decide.guard.uptake", "uptake")])
+    def test_a_check_that_crashed_does_not_vouch_for_the_number(
+            self, name, what, tmp_path, make_sessions, isolated_home, monkeypatch):
+        from adder.evaluate import doctor
+
+        def broken(*a, **k):
+            raise OSError("unreadable")
+
+        monkeypatch.setattr(name, broken)
+        got = doctor.check_history(tmp_path, make_sessions(3))
+        assert not got.ok
+        assert any(what in d and "OSError: unreadable" in d for d in got.detail)
 
     def test_it_is_not_priced(self, tmp_path, make_sessions, isolated_home):
         """Being new is not a defect and costs nothing. Putting a dollar figure
@@ -342,3 +361,184 @@ class TestCli:
 
         assert main([str(tmp_path)]) == 1
         assert "No sessions" in capsys.readouterr().out
+
+
+class TestTheWindowReachesEveryCheck:
+    """`--since` filtered the turns and not the raw scans, so all of history's
+    tool results were set against one week's total."""
+
+    def test_old_tool_calls_are_outside_a_window(self, write_jsonl):
+        from datetime import date
+
+        from adder.core.filters import Window
+        from adder.core.trace import load_sessions
+
+        def turn(day, uid):
+            ts = f"2026-06-{day:02d}T12:00:00Z"
+            return [
+                {"type": "assistant", "sessionId": "s", "timestamp": ts, "message": {
+                    "id": f"m{uid}", "model": "claude-opus-5-6",
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                    "content": [{"type": "tool_use", "id": uid, "name": "Bash",
+                                 "input": {"command": "false"}}]}},
+                {"type": "user", "sessionId": "s", "timestamp": ts, "message": {
+                    "content": [{"type": "tool_result", "tool_use_id": uid,
+                                 "is_error": True, "content": "x" * 400}]}}]
+
+        # 60 of each: the error-rate gate needs 50 calls before it says anything.
+        root = write_jsonl([r for day, name in ((1, "old"), (20, "new"))
+                            for i in range(60) for r in turn(day, f"{name}{i}")])
+        w = Window(since=date(2026, 6, 10))
+        sessions = w.apply(load_sessions(root, use_cache=False))
+        everything = doctor.check_quality(root, sessions, 1.0)
+        windowed = doctor.check_quality(root, sessions, 1.0, window=w)
+        assert everything.dollars == pytest.approx(2 * windowed.dollars)
+
+    def test_unpriced_turns_are_a_finding(self):
+        c = doctor.check_unpriced({"glm-9": 30, "<synthetic>": 5}, {})
+        assert not c.ok and "30 of 30" in c.headline and "glm-9" in c.detail[0]
+        assert doctor.check_unpriced({"<synthetic>": 5}, {}).ok
+        assert "models refresh" in c.action
+        # No refresh lists a model somebody runs themselves.
+        own = doctor.check_unpriced({"glm-5.3-nvfp4": 30}, {}).action
+        assert "adder models local glm-5.3-nvfp4 --per-hour" in own and "refresh" not in own
+        both = doctor.check_unpriced({"glm-9": 1, "glm-5.3-nvfp4": 30}, {}).action
+        assert both.index("models local glm-5.3") < both.index("models refresh`, or give glm-9")
+        assert doctor.check_unpriced(None, {}).skipped
+
+
+def test_an_unusual_turn_is_not_money_at_stake(make_session, make_turn):
+    s = make_session(60)
+    s.turns.append(make_turn(read=0, write=900_000, minutes=300))
+    c = doctor.check_anomalies({"s": s}, s.cost)
+    assert "1 unusual turn" in c.headline and c.dollars == 0.0
+
+
+class TestTheWindowIsWired:
+    """The checks took a window correctly while nothing tested that `main` and
+    `run` hand them one."""
+
+    WINDOWED = ("check_tools", "check_reread", "check_quality", "check_formats")
+
+    def test_run_passes_it_to_every_raw_scan(self, monkeypatch, tmp_path, make_session,
+                                             isolated_home):
+        seen = {}
+        for name in self.WINDOWED:
+            monkeypatch.setattr(doctor, name, lambda *a, _n=name, window=None, **k: (
+                seen.__setitem__(_n, window), Check(_n, True, ""))[1])
+        marker = object()
+        doctor.run(tmp_path, {"s": make_session(5)}, window=marker)
+        assert seen == dict.fromkeys(self.WINDOWED, marker)
+
+    def test_main_passes_the_window_and_the_windowed_tally(self, monkeypatch, write_jsonl,
+                                                           isolated_home, capsys):
+        def rec(day, model, uid):
+            return {"type": "assistant", "sessionId": "s",
+                    "timestamp": f"2026-06-{day:02d}T12:00:00Z",
+                    "message": {"id": uid, "model": model,
+                                "usage": {"input_tokens": 10, "output_tokens": 5}}}
+
+        root = write_jsonl([rec(1, "nope-1", "a"), rec(20, "nope-2", "b"),
+                            rec(20, "claude-opus-5-6", "c")])
+        got = {}
+        monkeypatch.setattr(doctor, "run", lambda *a, **k: got.update(k) or [])
+        doctor.main([str(root), "--since", "2026-06-10"])
+        assert got["window"].since.day == 10
+        assert got["unknown"] == {"nope-2": 1}
+
+    def test_a_history_with_no_priced_turn_is_not_a_format_problem(self, write_jsonl,
+                                                                  isolated_home, capsys):
+        root = write_jsonl([{"type": "assistant", "sessionId": "s", "message": {
+            "id": "a", "model": "nope-1", "usage": {"input_tokens": 10}}}])
+        assert doctor.main([str(root)]) == 1
+        out = capsys.readouterr().out
+        assert "nope-1" in out and "format" not in out
+
+
+def test_a_filter_that_empties_the_window_is_not_blamed_on_prices(write_jsonl, capsys,
+                                                                  isolated_home):
+    def rec(uid, model):
+        return {"type": "assistant", "sessionId": uid, "timestamp": "2026-12-20T10:00:00Z",
+                "message": {"id": uid, "model": model, "usage": {"input_tokens": 10}}}
+
+    root = write_jsonl([rec("a", "claude-opus-5-6"), rec("b", "nope-1")])
+    assert doctor.main([str(root), "--min-turns", "20"]) == 1
+    out = capsys.readouterr().out
+    assert "No priced sessions" not in out and "Nothing matched" in out
+
+
+class TestTheFormatMoves:
+    """A new token bucket is left out of the bill without breaking anything."""
+
+    @staticmethod
+    def _log(tmp_path, **extra):
+        usage = {"input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 9,
+                 "cache_creation_input_tokens": 3, "service_tier": "standard",
+                 "speed": "standard", "inference_geo": "global",
+                 "server_tool_use": {"web_search_requests": 2},
+                 "output_tokens_details": {"thinking_tokens": 4},
+                 "cache_creation": {"ephemeral_5m_input_tokens": 0,
+                                    "ephemeral_1h_input_tokens": 3}, **extra}
+        d = tmp_path / "-p"
+        d.mkdir(exist_ok=True)
+        (d / "s.jsonl").write_text(json.dumps(
+            {"type": "assistant", "message": {"id": "m", "model": "claude-opus-5-6",
+                                              "usage": usage}}) + "\n")
+        return doctor.check_usage_fields(tmp_path)
+
+    def test_todays_records_are_fully_read(self, tmp_path):
+        got = self._log(tmp_path)
+        assert got.ok and not got.skipped
+
+    @pytest.mark.parametrize("extra,name", [
+        ({"audio_tokens": 40}, "audio_tokens"),
+        ({"cache_creation": {"ephemeral_24h_input_tokens": 8}},
+         "cache_creation.ephemeral_24h_input_tokens"),
+        ({"service_tier": "batch"}, "service_tier=batch"),
+        ({"speed": "turbo"}, "speed=turbo"),
+    ])
+    def test_what_is_not_read_is_named(self, tmp_path, extra, name):
+        got = self._log(tmp_path, **extra)
+        assert not got.ok and got.detail == [f"{name} on 1 of 1 records"]
+
+    def test_an_unused_new_field_says_nothing(self, tmp_path):
+        assert self._log(tmp_path, audio_tokens=0).ok
+
+    def test_no_claude_code_records_is_a_skip(self, tmp_path):
+        assert doctor.check_usage_fields(tmp_path).skipped
+
+    def test_a_claude_launch_reaches_the_report(self, monkeypatch):
+        monkeypatch.setattr("adder.pricing.catalog.claude_drift",
+                            lambda: ["claude-opus-97 ($6/$30) is newer"])
+        got = doctor.check_claude_table()
+        assert not got.ok and got.detail and "update adder" in got.action
+
+
+def test_the_transcripts_are_read_once_and_every_check_agrees(tmp_path, monkeypatch, make_session):
+    """Three checks each parsed every transcript: most of a fourteen-minute run."""
+    from adder.core import scan as shared
+    from adder.measure.session import quality
+    from adder.measure.window import reread, tools
+
+    text = "\n".join(f"line number {i} of the file" for i in range(400))
+    recs = []
+    for i in range(3):
+        recs += [
+            {"type": "assistant", "sessionId": "s", "message": {"id": f"m{i}", "content": [
+                {"type": "tool_use", "id": f"u{i}", "name": "Read",
+                 "input": {"file_path": "/a.py"}}]}},
+            {"type": "user", "sessionId": "s", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": f"u{i}", "content": text}]}}]
+    (tmp_path / "s.jsonl").write_text("\n".join(json.dumps(r) for r in recs))
+    apart = [m.scan(tmp_path) for m in (tools, reread, quality)]
+    together = shared.read_records(tmp_path, [m.reader() for m in (tools, reread, quality)])
+    assert together == apart and together[1].admissions == 3
+
+    calls = []
+    read = shared.read_records
+    monkeypatch.setattr(shared, "read_records",
+                        lambda *a, **k: calls.append(1) or read(*a, **k))
+    for m in (tools, reread, quality):
+        monkeypatch.setattr(m, "scan", lambda *a, **k: pytest.fail("read it again"))
+    doctor.run(tmp_path, {"s": make_session(5)})
+    assert calls == [1]

@@ -145,6 +145,17 @@ class Pricing:
     # pricing it across every session on the machine over-states it by the
     # ratio of the two, which on a machine with several repos is several fold.
     project_sessions: int = 0
+    # Main-chain turns those sessions actually ran, which is what a window's
+    # cost is made of. `turns` is one long session's length, and multiplying it
+    # by the session count charged it to every one-turn session too: on a week
+    # of 1,677 sessions, half of them one turn, $265 for 360 duplicated tokens
+    # that had been re-read some 45,000 times, about $4. None: not measured.
+    window_turns: int | None = None
+    # Mean $/MTok of input over the contexts those re-reads happened in, on a
+    # model that charges more past a prompt length. 0: the plain rate. A median
+    # context put every turn on one side of the threshold, up to 3x out.
+    input_rate: float = 0.0
+    project_turns: int | None = None
     # Anthropic-shaped prior, correct for the default model above. For any
     # other model build the record with `Pricing.prior(model)`, which reads the
     # multiplier off that model's provider instead of assuming this one.
@@ -187,8 +198,11 @@ class Pricing:
 
     def carry_cost(self, tokens: float) -> float:
         """USD to re-read `tokens` on every turn after the opening one."""
-        r = rate(self.model, self.on).inp
-        return tokens * r * self.read_mult * max(0.0, self.turns - 1.0) / M
+        return self._reread(tokens, max(0.0, self.turns - 1.0))
+
+    def _reread(self, tokens: float, times: float) -> float:
+        inp = self.input_rate or rate(self.model, self.on).inp
+        return tokens * inp * self.read_mult * times / M
 
     def session_cost(self, tokens: float) -> float:
         return self.open_cost(tokens) + self.carry_cost(tokens)
@@ -200,8 +214,11 @@ class Pricing:
         counts every session on record, which is right for `~/.claude/CLAUDE.md`
         and wrong for everything under a repo.
         """
-        n = self.project_sessions if scope == "project" else self.sessions
-        return self.session_cost(tokens) * max(0, n)
+        n = max(0, self.sessions_for(scope))
+        ran = self.project_turns if scope == "project" else self.window_turns
+        if ran is None:
+            return self.session_cost(tokens) * n
+        return self.open_cost(tokens) * n + self._reread(tokens, max(0, ran - n))
 
     def sessions_for(self, scope: str) -> int:
         return self.project_sessions if scope == "project" else self.sessions
@@ -248,7 +265,7 @@ class Pricing:
 
     @classmethod
     def measure(cls, sessions, *, model: str | None = None, ttl: str = "1h",
-                on: date | None = None, project_sessions: int | None = None
+                on: date | None = None, project_sessions: dict | None = None
                 ) -> Pricing:
         """Fit the pricing terms to recorded transcripts.
 
@@ -261,7 +278,7 @@ class Pricing:
         from adder.measure.window.prefix import measure as measure_opening
         from adder.measure.window.prefix import weighted_median_turns
 
-        n_project = len(sessions) if project_sessions is None else project_sessions
+        mine = sessions if project_sessions is None else project_sessions
         if not sessions:
             return cls.prior(model or _settings.session_model(), ttl=ttl, on=on)
 
@@ -274,13 +291,25 @@ class Pricing:
             model=model,
             turns=float(max(1, turns)),
             sessions=len(sessions),
-            project_sessions=n_project,
-            read_mult=c.read_mult,
+            project_sessions=len(mine),
+            input_rate=_mean_input_rate(sessions, model, on),
+            window_turns=sum(len(s.main_turns) for s in sessions.values()),
+            project_turns=sum(len(s.main_turns) for s in mine.values()),
+            read_mult=c.mult_for(model, on),
             warm_share=op.warm_share if op.measured else 0.0,
             ttl=ttl,
             source="measured" if c.measured or op.measured else "prior",
             on=on,
         )
+
+
+def _mean_input_rate(sessions, model: str, on: date | None) -> float:
+    """What `model` would charge for input, averaged over the contexts on record."""
+    if rate(model, on, prompt=10**9).inp == rate(model, on).inp:
+        return 0.0
+    rates = [rate(model, on, prompt=t.context).inp
+             for s in sessions.values() for t in s.main_turns]
+    return sum(rates) / len(rates) if rates else 0.0
 
 
 def _dominant_model(sessions) -> str:
@@ -727,7 +756,7 @@ def analyse(sessions, project: Path | str | None = None, *,
     project = Path(project or Path.cwd()).resolve()
     docs = discover(project, home=home, root=root)
     pricing = Pricing.measure(sessions, model=model, ttl=ttl, on=on,
-                              project_sessions=len(project_sessions(sessions, project)))
+                              project_sessions=project_sessions(sessions, project))
     op = measure_opening(sessions) if sessions else None
     floor = op.floor_tokens if op is not None else 0
     findings = (duplicates(docs) + oversize_descriptions(docs)

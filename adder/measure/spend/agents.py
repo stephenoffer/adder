@@ -31,16 +31,16 @@ the number of dispatches and its cost is exact either way.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 
 from adder.core import settings as _settings
-from adder.core.filters import day_of
+from adder.core.filters import day_of, load_named
 from adder.core.filters import root_of as _root_of
 from adder.core.trace import Session, Turn, project_name
 from adder.measure.argtypes import positive_int
-from adder.pricing.prices import MODELS, fits, resolve
+from adder.pricing.prices import CURRENT, resolve
 from adder.pricing.registry import fits as _fits
 from adder.pricing.registry import limit_str
 
@@ -63,11 +63,30 @@ class Run:
         return self.turns[0].model if self.turns else ""
 
     @property
+    def kind(self) -> str:
+        return (self.turns[0].agent_type if self.turns else "") or "(type not recorded)"
+
+    @property
     def n_turns(self) -> int:
         return len(self.turns)
 
+    @property
+    def is_fork(self) -> bool:
+        """A fork always runs on its parent's model, so none can be chosen for it."""
+        return self.kind == "fork"
+
     def cost(self, on: date | None = None) -> float:
         return sum(t.cost(on) for t in self.turns)
+
+    def cost_as(self, model: str, on: date | None = None) -> float:
+        """The same recorded turns on another model, each on the day it ran."""
+        return sum(replace(t, model=model, speed="standard").cost(on) for t in self.turns)
+
+    def saving_on(self, model: str, on: date | None = None) -> float:
+        """What moving the whole run there saves; 0 if it can't move or costs more."""
+        if self.is_fork or not self.peak_context or not _fits(model, self.peak_context):
+            return 0.0
+        return max(0.0, self.cost(on) - self.cost_as(model, on))
 
     @property
     def peak_context(self) -> int:
@@ -78,13 +97,16 @@ class Run:
         return sum(t.out for t in self.turns)
 
     @property
-    def summary_tokens(self) -> int:
-        """What the run handed back: its final assistant message.
+    def summary_tokens(self) -> int | None:
+        """What the run handed back: its final assistant message. None if not recorded.
+
+        A turn with no final usage record holds the count from when it began to
+        stream, so a $105 run was shown returning 9 tokens. One run in fourteen here.
 
         The only part of a subagent's work that is admitted to the parent
         context, and therefore the only part that carries a lifetime cost.
         """
-        return self.turns[-1].out if self.turns else 0
+        return self.turns[-1].out if self.turns and self.turns[-1].final else None
 
     @property
     def when(self):
@@ -141,27 +163,23 @@ def cheaper_model(run: Run, *, on: date | None = None,
     protects a main-session model does not apply here: the only gates are
     whether the context fits and whether the model is actually cheaper.
 
+    The turns are repriced as they were billed. This used to price one pass over
+    the largest context instead, so a 300-turn run that re-read its context 300
+    times was offered a small fraction of the saving `adder savings` gave it.
+
     Capability is NOT modelled. This is an upper bound on the saving and it is
     reported as one -- a cheaper model that cannot do the task costs a retry,
     which is exactly what `outcomes` measures and `cost.escalation_is_profitable`
     prices. Use this to find candidates, not to make the switch blind.
     """
-    from adder.pricing.cost import run_cost
-
-    ctx, out = run.peak_context, run.out_tokens
-    if not ctx:
-        return None, 0.0
-    current = run_cost(run.model, ctx, out, on)
-    best, best_cost = None, current
-    for mid in MODELS:
-        if not fits(mid, ctx):
-            continue
+    best, best_saving = None, 0.0
+    for mid in CURRENT.values():
         if floor and resolve(mid).base.inp < resolve(floor).base.inp:
             continue
-        c = run_cost(mid, ctx, out, on)
-        if c < best_cost - 1e-12:
-            best, best_cost = mid, c
-    return best, max(0.0, current - best_cost)
+        saving = run.saving_on(mid, on)
+        if saving > best_saving + 1e-12:
+            best, best_saving = mid, saving
+    return best, best_saving
 
 
 @dataclass
@@ -209,15 +227,13 @@ def missed(sessions: dict[str, Session], *, horizon=None,
     out: list[Missed] = []
     for s in sessions.values():
         prev = None
-        for i, t in enumerate(s.turns):
-            if t.sidechain:
-                # A subagent runs in its own context window. Carrying its size
-                # forward as `prev` makes the next main-chain turn look like a
-                # huge admission -- or like a collapse -- when nothing was
-                # admitted at all. The main chain has to be compared against
-                # the main chain.
-                continue
-            grew = t.context - prev.context if prev is not None else 0
+        # A subagent runs in its own context window. Carrying its size forward as
+        # `prev` makes the next main-chain turn look like a huge admission, or
+        # like a collapse, when nothing was admitted at all. And the horizon is
+        # built from main-chain lengths: its turns, counted in `i`, put this read
+        # wherever in the session the subagents' files happened to be read.
+        for i, t in enumerate(t for t in s.turns if not t.sidechain):
+            grew = t.admitted_since(prev) if prev is not None else 0
             prev = t
             if grew < threshold:
                 continue
@@ -255,19 +271,36 @@ class AgentReport:
         return len(self.runs)
 
     def by_model(self, on: date | None = None) -> dict[str, tuple[int, float]]:
+        return self._by("model", on)
+
+    def by_type(self, on: date | None = None) -> dict[str, tuple[int, float]]:
+        """The breakdown someone can act on: a type is one file with a `model:` line."""
+        return self._by("kind", on)
+
+    def _by(self, attr: str, on: date | None) -> dict[str, tuple[int, float]]:
         out: dict[str, tuple[int, float]] = {}
         for r in self.runs:
-            n, c = out.get(r.model, (0, 0.0))
-            out[r.model] = (n + 1, c + r.cost(on))
+            key = getattr(r, attr)
+            n, c = out.get(key, (0, 0.0))
+            out[key] = (n + 1, c + r.cost(on))
         return dict(sorted(out.items(), key=lambda kv: -kv[1][1]))
 
-    def downgradable(self, on: date | None = None) -> tuple[float, dict[str, int]]:
+    def saving_by_type(self, model: str, on: date | None = None) -> dict[str, float]:
+        """Upper-bound saving per type if its `model:` line named `model`."""
+        out: dict[str, float] = {}
+        for r in self.runs:
+            out[r.kind] = out.get(r.kind, 0.0) + r.saving_on(model, on)
+        return out
+
+    def downgradable(self, on: date | None = None, *,
+                     floor: str | None = None) -> tuple[float, dict[str, int]]:
         """Total upper-bound saving from running each subagent on the cheapest
-        model its context fits in, and which model each would move to."""
+        model its context fits in, no cheaper than `floor`, and which model each
+        would move to."""
         total = 0.0
         moves: dict[str, int] = {}
         for r in self.runs:
-            model, saving = cheaper_model(r, on=on)
+            model, saving = cheaper_model(r, on=on, floor=floor)
             if model and saving > 0:
                 total += saving
                 moves[model] = moves.get(model, 0) + 1
@@ -300,10 +333,26 @@ def report(rep: AgentReport, *, top: int = 10, on: date | None = None) -> str:
                 for m, (n, c) in rep.by_model(on).items()]
         lines += table(rows, ["model", "runs", "cost", "$/run"], align="<>>>")
 
+        kinds = list(rep.by_type(on).items())
+        lines.append("")
+        lines.append("  by subagent type:")
+        sonnet, haiku = (rep.saving_by_type(CURRENT[f], on) for f in ("sonnet", "haiku"))
+        lines += table([[k, f"{n:,}", money(c), money(c / n),
+                         *(money(s[k]) if s[k] > 0.005 else "-" for s in (sonnet, haiku))]
+                        for k, (n, c) in kinds[:top]],
+                       ["type", "runs", "cost", "$/run", "saved on Sonnet", "on Haiku"],
+                       align="<>>>>>")
+        if len(kinds) > top:
+            lines.append(f"    … {len(kinds) - top:,} more types, "
+                         f"{money(sum(c for _, (_, c) in kinds[top:]))}")
+
         saving, moves = rep.downgradable(on)
         if saving > 0.005:
             lines.append("")
-            lines.append(f"  {money(saving)} of that is recoverable by model choice alone.")
+            lines.append(f"  Up to {money(saving)} of that is recoverable by model choice alone,")
+            lines.append(f"  {money(sum(sonnet.values()))} of it by going no lower than Sonnet.")
+            lines.append("  Set `model:` in the type's file under `.claude/agents/`, or name")
+            lines.append("  the model when dispatching. A fork always runs on its parent's.")
             lines.append("  A subagent starts cold, so it has no warm cache to lose — the")
             lines.append("  argument against downgrading a live session does not apply here.")
             for m, n in sorted(moves.items(), key=lambda kv: -kv[1]):
@@ -316,7 +365,7 @@ def report(rep: AgentReport, *, top: int = 10, on: date | None = None) -> str:
         lines.append("")
         lines.append("  most expensive runs:")
         rows = [[r.session[:8], project_name(r.project)[:24], f"{r.n_turns:,}",
-                 tokens(r.peak_context), tokens(r.summary_tokens), money(r.cost(on))]
+                 tokens(r.peak_context), "—" if r.summary_tokens is None else tokens(r.summary_tokens), money(r.cost(on))]
                 for r in biggest]
         lines += table(rows, ["session", "project", "turns", "peak ctx",
                               "returned", "cost"], align="<<>>>>")
@@ -350,7 +399,6 @@ def main(argv: list[str] | None = None) -> int:
     from adder.core import settings
     from adder.core.filters import Window
     from adder.core.filters import add_arguments as add_window
-    from adder.core.trace import load_sessions
     from adder.measure.session.horizon import Horizon
 
     ap = argparse.ArgumentParser(
@@ -366,16 +414,17 @@ def main(argv: list[str] | None = None) -> int:
     # about which transcript directory `adder config` names.
     a.root = str(_root_of(a))
 
-    sessions = load_sessions(Path(a.root).expanduser(),
-                             use_cache=bool(settings.get("cache")))
-    horizon = Horizon.from_sessions(sessions)
     window = Window.from_args(a)
+    sessions = load_named(Path(a.root).expanduser(),
+                          use_cache=bool(settings.get("cache")), window=window)
+    horizon = Horizon.from_sessions(sessions)
     if window.active:
         sessions = window.apply(sessions)
     rep = analyse(sessions, horizon=horizon)
 
     if a.json:
         saving, moves = rep.downgradable()
+        sonnet, haiku = (rep.saving_by_type(CURRENT[f]) for f in ("sonnet", "haiku"))
         print(json.dumps({
             "runs": rep.n_runs,
             "sidechain_cost": round(rep.sidechain_cost, 4),
@@ -383,6 +432,10 @@ def main(argv: list[str] | None = None) -> int:
             "share": round(rep.share, 5),
             "by_model": {m: {"runs": n, "cost": round(c, 4)}
                          for m, (n, c) in rep.by_model().items()},
+            "by_type": {k: {"runs": n, "cost": round(c, 4),
+                            "saved_on_sonnet": round(sonnet[k], 4),
+                            "saved_on_haiku": round(haiku[k], 4)}
+                        for k, (n, c) in rep.by_type().items()},
             "downgradable_saving": round(saving, 4),
             "downgrade_targets": moves,
             "missed": [

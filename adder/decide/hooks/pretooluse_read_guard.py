@@ -200,8 +200,8 @@ def main() -> int:
             from adder.measure.session.horizon import DEFAULT_REMAINING
 
             turns = getattr(sess, "turns", None) or []
-            early = guard.decide(tool, inp,
-                                 model=turns[-1].model if turns else session_model(),
+            early = guard.judge(tool, inp,
+                                model=turns[-1].model if turns else session_model(),
                                  remaining_turns=DEFAULT_REMAINING, sizes=sizes,
                                  state=state, cwd=cwd)
             if not early.certain:
@@ -226,9 +226,10 @@ def main() -> int:
         # missing one attribute silently disables the guard, and the only
         # symptom is silence.
         mult = getattr(r, "read_mult", 0.0) or 0.0
-        fitted = (Carry(read_mult=mult, baseline_read_mult=mult,
-                        sessions=1, source="measured") if mult > 0 else None)
-        verdict = guard.decide(tool, inp, model=r.model,
+        fitted = Carry.today(r.model, read_mult=mult, growth=getattr(r, "growth", 0.0),
+                             window=getattr(r, "window", 0),
+                             context_tokens=getattr(r, "context", 0))
+        verdict = guard.judge(tool, inp, model=r.model,
                            remaining_turns=r.carry_turns,
                            sizes=sizes, state=state, carry=fitted,
                            context_tokens=getattr(r, "context", 0), cwd=cwd)

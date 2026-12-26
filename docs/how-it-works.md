@@ -169,22 +169,20 @@ the moment nobody can act on it is how a router stops being read.
 
 A guard that talks costs money: every sentence it injects is carried for the
 rest of the session. So adder prices its own advice and stays quiet unless the
-saving covers it. Replayed over 34,592 recorded tool calls:
+saving covers it. Replayed at `adder auto on --full` over 595,470 recorded calls:
 
 | | |
 |---|---|
-| calls it acted on | 2,554 (7.4%) |
-| saving from calls that did not happen | **$517** |
-| saving argued for in sentences | $23 |
-| what adder's own messages cost | $27 |
-| return per $1 spent | **20x** |
+| calls it acted on | 8,328 (1.4%) |
+| saving from calls that did not happen | **$1,121** |
+| saving argued for in sentences | $24 |
+| what adder's own messages cost | $38 |
 
-That replay pooled each subagent's reads with its parent's, which books
-refusals no live guard would make now. On this machine's current history the
-fix took the net at these thresholds from $1,418 to $791, so read the table as
-an upper bound.
+That is an upper bound, on a $50,817 bill: it does not charge the turn that issues
+the replacement call. `adder bench` does, and finds delegating large reads worth
+about nothing here.
 
-96% of that needs no assumption about whether anyone listened, because the calls
+98% of that needs no assumption about whether anyone listened, because the calls
 did not happen. Before enforcement existed, 100% of the number was a sentence
 multiplied by a guess. That is the real change: not that the figure got bigger,
 but that it stopped being a hope.
@@ -193,31 +191,31 @@ but that it stopped being a hope.
 
 ## Where the money actually is
 
-`adder savings` on the same history: $5,840 of a $7,888 bill, or 74%, was not
+`adder savings` on the same history: $20,120 of a $50,869 bill, or 40%, was not
 new work. It was context already paid for once, being re-read.
 
 | lever | worth | who pulls it |
 |---|---|---|
-| Split sessions longer than 300 turns | $3,127 | you |
-| Drop effort high → medium | $1,477 | you |
-| Delegate 25% of turns to subagents | $1,441 | adder |
-| Compact sessions that ran full and never did | $1,121 | you |
-| Cut tool output admitted to context by 40% | $1,112 | adder |
+| Split sessions longer than 300 turns | $8,116 | you |
+| Write 30% less | $5,847 | you |
+| Cut tool output admitted to context by 40% | $4,072 | adder, in part |
+| Delegate 25% of turns to subagents | $3,791 | adder, in part |
+| Drop effort to medium | $953 | you |
 
 These are substitutes, not addends — they all attack the same pool. The largest
 is session length, and no hook can pull it: nothing here can restart a session
-for you. That gap is exactly the difference between the 1.1x adder delivers on
-its own and the 2.6x available once you restart when it says to, and the tool
+for you. That gap is exactly the difference between the 1.02x adder delivers on
+its own and the 1.18x available once you restart when it says to, and the tool
 prints both rather than the flattering one. At the pessimistic corner of its
-three softest assumptions, 2.6x becomes 2.2x.
+three softest assumptions, 1.18x becomes 1.12x.
 
 → [levers.md](levers.md)
 
 ### Three results that contradicted the obvious advice
 
-Switching to a cheaper model mid-session loses money. The cache is model-scoped,
-so a warm conversation throws the discount away; the switch is worth 0.5%, while
-*starting* cheap is worth 60%.
+Switching to a cheaper model mid-session usually loses money. The cache is
+model-scoped, so a warm conversation throws the discount away; taken only on the turns
+where it pays, the switch is worth 2.2%, while *starting* cheap is worth 26.5%.
 
 Verbosity is not the main lever. `Bash` results alone admit more context than
 every other tool combined.

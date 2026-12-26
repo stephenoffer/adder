@@ -20,6 +20,11 @@ So an estimator should be judged on the regret of the decisions it drives:
 Measured that way the ranking inverts. The countdown's failure is specific and
 silent: it collapses to zero late in a session and disables delegation entirely
 in exactly the sessions where debt compounds.
+
+`empirical` is the mean of the turns that remained, which is what the guard and the
+router decide on. This scored the median instead, an estimate neither of them uses, and
+its summary left out that a flat guess beat it: $404 of regret to $163 on one history,
+where the mean's is $131. The median is still a row's worth of evidence, so it has one.
 """
 
 from __future__ import annotations
@@ -33,6 +38,8 @@ from adder.measure.session.horizon import DEFAULT_REMAINING, Horizon
 from adder.pricing.cost import placement_cost
 
 PROBE_TURNS = (50, 100, 200, 400, 600, 1000)
+
+ESTIMATORS = ("empirical", "median", "countdown", "flat")
 
 # Sessions needed before leave-one-out says anything. Below this every
 # estimator scores zero regret, which is not a tie -- it is no measurement.
@@ -85,7 +92,7 @@ def evaluate(lengths: list[int], *, model: str | None = None,
     out: list[Result] = []
     for read, summ, ctx in scenarios:
         overhead = routing_overhead(ctx, model)
-        reg = {"empirical": 0.0, "countdown": 0.0, "flat": 0.0}
+        reg = dict.fromkeys(ESTIMATORS, 0.0)
         for i, held in enumerate(lengths):
             train = Horizon(sorted(lengths[:i] + lengths[i + 1:]))
             for n in probes:
@@ -93,7 +100,8 @@ def evaluate(lengths: list[int], *, model: str | None = None,
                     continue
                 true_val = _value(read, summ, held - n, model)
                 best = max(0.0, true_val - overhead)
-                for name, est in (("empirical", train.remaining(n)),
+                for name, est in (("empirical", int(train.mean_remaining(n))),
+                                  ("median", train.remaining(n)),
                                   ("countdown", train.countdown(n)),
                                   ("flat", DEFAULT_REMAINING)):
                     acted = _value(read, summ, est, model) > overhead
@@ -110,18 +118,18 @@ def report(lengths: list[int], model: str | None = None) -> str:
     lines = [f"  Leave-one-out decision regret over {len(lengths)} sessions "
              f"(lower is better)", ""]
     lines.append(f"  {'read':>8}{'summary':>9}{'context':>10}"
-                 f"{'empirical':>12}{'countdown':>12}{'flat':>10}   best")
+                 + "".join(f"{e:>12}" for e in ESTIMATORS) + "   best")
     for r in rows:
         read, summ, ctx = r.scenario
         lines.append(f"  {read:>8,}{summ:>9,}{ctx:>10,}"
-                     f"${r.regret['empirical']:>11.2f}${r.regret['countdown']:>11.2f}"
-                     f"${r.regret['flat']:>9.2f}   {r.best}")
-    tot_e = sum(r.regret["empirical"] for r in rows)
-    tot_c = sum(r.regret["countdown"] for r in rows)
-    lines += ["",
-              f"  total regret: empirical ${tot_e:,.2f}  countdown ${tot_c:,.2f}"]
-    if tot_c > 0:
-        lines.append(f"  empirical cuts regret {100 * (tot_c - tot_e) / tot_c:.0f}%")
+                     + "".join(f"{f'${r.regret[e]:,.2f}':>12}" for e in ESTIMATORS)
+                     + f"   {r.best}")
+    total = {e: sum(r.regret[e] for r in rows) for e in ESTIMATORS}
+    lines += ["", "  total regret: " + "  ".join(f"{e} ${v:,.2f}" for e, v in total.items())]
+    better = [e for e in ESTIMATORS if total[e] < total["empirical"]]
+    lines.append("  `empirical`, the mean, is what the guard and the router decide on. "
+                 + (f"Here {' and '.join(better)} did better." if better else
+                    "Nothing here did better."))
     lines += ["",
               "  Caveat: for large reads in big contexts, delegation wins under any",
               "  non-zero horizon, so the estimator hardly matters there. It earns its",
@@ -132,7 +140,7 @@ def report(lengths: list[int], model: str | None = None) -> str:
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
-    from adder.core.trace import load_sessions
+    from adder.core.filters import load_named
 
     ap = argparse.ArgumentParser(prog="adder regret")
     ap.add_argument("root", nargs="?", default=None,
@@ -144,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     # setting. Resolved here so two commands cannot disagree
     # about which transcript directory `adder config` names.
     a.root = str(_root_of(a))
-    sessions = load_sessions(a.root)
+    sessions = load_named(a.root)
     # Main-chain lengths, because that is the population the estimator under
     # test was fitted on: `Horizon.from_sessions` counts `main_turns` and gives
     # the measured reason -- a subagent turn does not re-read the main context,

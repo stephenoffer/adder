@@ -36,8 +36,10 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from adder.core.filters import load_named
 from adder.core.filters import root_of as _root_of
-from adder.core.trace import DEFAULT_ROOT, transcripts
+from adder.core.scan import COPY, Reader, read_records
+from adder.core.trace import DEFAULT_ROOT
 from adder.measure.argtypes import positive_int
 from adder.util.records import mapping
 from adder.util.text import est_tokens, flatten_text
@@ -67,7 +69,8 @@ class ToolStat:
     calls: int = 0
     errors: int = 0
     result_tokens: int = 0
-    # The part of `result_tokens` that came back inside a subagent. Kept apart
+    # The part of `result_tokens` that came back inside a subagent, or in a session on
+    # a model with no price. Kept apart
     # rather than filtered out, because the two questions this module answers
     # want different populations: "what does this tool return" is about every
     # call, and "what is it costing you to carry" is about the main context
@@ -175,13 +178,22 @@ class ToolReport:
         return self.growth()
 
 
-def scan(root: Path | str = DEFAULT_ROOT, *, window=None) -> ToolReport:
-    """Read every transcript under `root` and attribute results to the tool that asked.
+def scan(root: Path | str = DEFAULT_ROOT, *, window=None, sessions=None) -> ToolReport:
+    """Read every transcript under `root` and attribute results to the tool that asked."""
+    return read_records(root, [reader(sessions)], window=window)[0]
+
+
+def reader(sessions=None) -> Reader:
+    """`scan`, for a caller that is reading the transcripts for something else too.
 
     A `tool_result` block names the `tool_use_id` it answers, not the tool. The
     mapping is built from the `tool_use` block that issued it, which may be in
     an earlier record or an earlier file -- so the map is kept across the whole
     scan rather than per file.
+
+    `sessions` are the ones the shares will be divided over. One on a model with no
+    price has no output or growth in them, so its results are kept out of the main
+    context's too. With them in, every share here read about a tenth too high.
     """
     rep = ToolReport()
     pending: dict[str, tuple[str, str]] = {}   # tool_use_id -> (tool name, session)
@@ -194,93 +206,89 @@ def scan(root: Path | str = DEFAULT_ROOT, *, window=None) -> ToolReport:
     # referencing ids this scan had never seen.
     seen_use: set[str] = set()
     answered: set[str] = set()
+    said: set[str] = set()              # prompts, which a resumed file repeats
 
-    for path in transcripts(root):
-        rep.files += 1
-        try:
-            fh = path.open(encoding="utf-8", errors="replace")
-        except OSError:
+    while (item := (yield False)) is not None:
+        path, d = item
+        if d is None:
+            rep.files += 1
+            seen_msg: set[str] = set()
             continue
-        seen_msg: set[str] = set()
-        with fh:
-            for line in fh:
-                try:
-                    d = json.loads(line)
-                except (json.JSONDecodeError, ValueError):
+        if d.get(COPY):
+            continue
+        typ = d.get("type")
+        msg = mapping(d, "message")
+        content = msg.get("content")
+        session = str(d.get("sessionId") or path.stem)
+        side = bool(d.get("isSidechain")) or bool(sessions and session not in sessions)
+        blocks = content if isinstance(content, list) else []
+        if typ == "assistant":
+            mid = str(msg.get("id") or "")
+            first_record = not (mid and mid in seen_msg)
+            if mid:
+                seen_msg.add(mid)
+            if first_record:
+                # Text is per-message; counting it per record would
+                # multiply it by the number of content blocks.
+                for b in blocks:
+                    if (not side and isinstance(b, dict)
+                            and isinstance(b.get("text"), str)):
+                        rep.assistant_tokens += est_tokens(b["text"])
+            for b in blocks:
+                if not isinstance(b, dict) or b.get("type") != "tool_use":
                     continue
-                if window is not None and not window.keeps_record(d, path.parent.name):
-                    continue
-                typ = d.get("type")
-                msg = mapping(d, "message")
-                content = msg.get("content")
-                session = str(d.get("sessionId") or path.stem)
-                side = bool(d.get("isSidechain"))
-                blocks = content if isinstance(content, list) else []
-
-                if typ == "assistant":
-                    mid = str(msg.get("id") or "")
-                    first_record = not (mid and mid in seen_msg)
-                    if mid:
-                        seen_msg.add(mid)
-                    if first_record:
-                        # Text is per-message; counting it per record would
-                        # multiply it by the number of content blocks.
-                        for b in blocks:
-                            if (not side and isinstance(b, dict)
-                                    and isinstance(b.get("text"), str)):
-                                rep.assistant_tokens += est_tokens(b["text"])
-                    for b in blocks:
-                        if not isinstance(b, dict) or b.get("type") != "tool_use":
-                            continue
-                        use_id = str(b.get("id") or "")
-                        if use_id:
-                            if use_id in seen_use:
-                                continue
-                            seen_use.add(use_id)
-                        elif not first_record:
-                            # No block id to dedup on; fall back to counting
-                            # only the message's first record.
-                            continue
-                        name = str(b.get("name") or "?")
-                        st = rep.by_tool.setdefault(name, ToolStat(name))
-                        st.calls += 1
-                        st.sessions.add(session)
-                        if use_id:
-                            pending[use_id] = (name, session)
-
-                elif typ == "user":
-                    if isinstance(content, str):
-                        rep.user_tokens += est_tokens(content)
-                        if side:
-                            rep.sidechain_user_tokens += est_tokens(content)
+                use_id = str(b.get("id") or "")
+                if use_id:
+                    if use_id in seen_use:
                         continue
-                    for b in blocks:
-                        if not isinstance(b, dict):
-                            continue
-                        if b.get("type") != "tool_result":
-                            if b.get("type") == "text":
-                                rep.user_tokens += est_tokens(b.get("text") or "")
-                                if side:
-                                    rep.sidechain_user_tokens += est_tokens(
-                                        b.get("text") or "")
-                            continue
-                        use_id = str(b.get("tool_use_id") or "")
-                        if use_id and use_id in answered:
-                            continue          # replayed transcript; already counted
-                        if use_id:
-                            answered.add(use_id)
-                        name, _ = pending.get(use_id, ("?", session))
-                        st = rep.by_tool.setdefault(name, ToolStat(name))
-                        n = est_tokens(flatten_text(b.get("content")))
-                        st.result_tokens += n
-                        st.sizes.append(n)
-                        st.biggest = max(st.biggest, n)
-                        if b.get("is_error"):
-                            st.errors += 1
-                        rep.total_result_tokens += n
+                    seen_use.add(use_id)
+                elif not first_record:
+                    # No block id to dedup on; fall back to counting
+                    # only the message's first record.
+                    continue
+                name = str(b.get("name") or "?")
+                st = rep.by_tool.setdefault(name, ToolStat(name))
+                st.calls += 1
+                st.sessions.add(session)
+                if use_id:
+                    pending[use_id] = (name, session)
+        elif typ == "user":
+            uid = str(d.get("uuid") or "")
+            if uid and uid in said:
+                continue
+            said.add(uid)
+            if isinstance(content, str):
+                rep.user_tokens += est_tokens(content)
+                if side:
+                    rep.sidechain_user_tokens += est_tokens(content)
+                continue
+            for b in blocks:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") != "tool_result":
+                    if b.get("type") == "text":
+                        rep.user_tokens += est_tokens(b.get("text") or "")
                         if side:
-                            st.sidechain_result_tokens += n
-                            rep.sidechain_result_tokens += n
+                            rep.sidechain_user_tokens += est_tokens(
+                                b.get("text") or "")
+                    continue
+                use_id = str(b.get("tool_use_id") or "")
+                if use_id and use_id in answered:
+                    continue          # replayed transcript; already counted
+                if use_id:
+                    answered.add(use_id)
+                name, _ = pending.get(use_id, ("?", session))
+                st = rep.by_tool.setdefault(name, ToolStat(name))
+                n = est_tokens(flatten_text(b.get("content")))
+                st.result_tokens += n
+                st.sizes.append(n)
+                st.biggest = max(st.biggest, n)
+                if b.get("is_error"):
+                    st.errors += 1
+                rep.total_result_tokens += n
+                if side:
+                    st.sidechain_result_tokens += n
+                    rep.sidechain_result_tokens += n
     return rep
 
 
@@ -324,7 +332,7 @@ def report(root: Path | str = DEFAULT_ROOT, sessions=None, *, window=None,
            top: int = 12, on=None) -> str:
     from adder.util.render import money, table, tokens
 
-    rep = scan(root, window=window)
+    rep = scan(root, window=window, sessions=sessions)
     if not rep.calls:
         from adder.core.ingest import records_tool_calls
 
@@ -410,7 +418,6 @@ def main(argv: list[str] | None = None) -> int:
     from adder.core import settings
     from adder.core.filters import Window
     from adder.core.filters import add_arguments as add_window
-    from adder.core.trace import load_sessions
 
     ap = argparse.ArgumentParser(
         prog="adder tools",
@@ -426,12 +433,12 @@ def main(argv: list[str] | None = None) -> int:
     a.root = str(_root_of(a))
 
     window = Window.from_args(a)
-    sessions = load_sessions(a.root, use_cache=bool(settings.get("cache")))
+    sessions = load_named(a.root, use_cache=bool(settings.get("cache")), window=window)
     if window.active:
         sessions = window.apply(sessions)
 
     if a.json:
-        rep = scan(a.root, window=window)
+        rep = scan(a.root, window=window, sessions=sessions)
         costs = carried_cost(rep, sessions)
         assistant = billed_output(sessions)
         print(json.dumps({

@@ -144,3 +144,59 @@ class TestCli:
     def test_an_empty_root_exits_one(self, tmp_path, capsys, isolated_home):
         assert hv.main([str(tmp_path)]) == 1
         assert capsys.readouterr().out.strip()
+
+
+def test_a_rebuilt_token_is_written_once_not_also_read(make_turn):
+    """It was charged the input rate and the write rate; the bill has one."""
+    from adder.core.trace import Session
+
+    s = Session("s", "p")
+    s.turns = [make_turn(model="claude-opus-5", read=100_000),
+               make_turn(model="claude-opus-5", read=100_000),
+               # a subagent's context is not what an interruption loses
+               make_turn(model="claude-opus-5", read=1_000, sidechain=True)]
+    ctx = s.turns[0].context
+    [row] = hv.losses({"s": s}, handoff_tokens=0)
+    assert row.turns == 2
+    assert row.expected_loss_cold == pytest.approx(ctx * 5.0 * 1.25 / 1e6)
+
+
+def test_one_turn_sessions_do_not_inflate_spend_per_session(make_session):
+    long = make_session(30, sid="long")
+    alone = hv.analyse({"long": long})
+    crowd = hv.analyse({"long": long, **{f"s{i}": make_session(1, sid=f"s{i}")
+                                         for i in range(20)}})
+    assert crowd.spend == pytest.approx(alone.spend)
+
+
+def test_the_rebuild_is_priced_as_the_turn_was(make_turn):
+    from adder.core.trace import Session
+
+    s = Session("s", "p")
+    s.turns = [make_turn(model="claude-opus-5-6", read=100_000, ttl="1h") for _ in range(2)]
+    for t in s.turns:
+        t.geo = "us"
+    [row] = hv.losses({"s": s}, handoff_tokens=0)
+    assert row.expected_loss_cold == pytest.approx(
+        s.turns[0].context * 4.0 * 2.0 * 1.1 / 1e6)
+
+    @pytest.mark.parametrize("spend", [0.0, 5.0])
+    def test_no_breakeven_is_not_printed_as_infinity(self, spend):
+        from dataclasses import replace
+
+        rep = replace(TestEconomics._rep(handoff_tokens=10_000_000), spend=spend)
+        text = hv.format_report(rep)
+        assert ("any number" if spend else "cost nothing") in text and " inf" not in text
+        assert json.loads(json.dumps(rep.to_json(), allow_nan=False))[
+            "breakeven_interruptions_checkpointed"] is None
+
+    def test_no_discount_and_nothing_to_lose_names_no_rate(self):
+        text = hv.format_report(TestEconomics._rep(handoff_tokens=10_000_000, discount=0.0))
+        assert "Not worth it" in text and " inf " not in text
+
+    @pytest.mark.parametrize("flag", ["--discount", "--interruptions"])
+    @pytest.mark.parametrize("value", ["inf", "nan"])
+    def test_a_number_that_is_not_one_is_refused(self, flag, value, tmp_path, capsys):
+        with pytest.raises(SystemExit):
+            hv.main([str(tmp_path), flag, value])
+        assert "finite" in capsys.readouterr().err

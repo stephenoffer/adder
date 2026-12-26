@@ -93,18 +93,18 @@ def check_cache(sessions, total: float) -> Check:
     return Check(
         "cache", ok,
         f"hit rate {rep.hit_rate:.0%} · {money(waste)} spent rebuilding prefixes",
-        action=("`adder cache` — set a 1h TTL where idle expiry is the cause, and "
-                "stop switching model mid-session"),
+        action="`adder cache` — " + ("set a 1h TTL, and " if rep.hour_net > 0 else "")
+               + "stop switching model mid-session",
         dollars=recoverable,
         detail=[f"{money(recoverable)} of that is recoverable", causes] if causes else [],
     )
 
 
-def check_tools(root, sessions, total: float) -> Check:
+def check_tools(root, sessions, total: float, *, window=None, rep=None) -> Check:
     from adder.measure.window.tools import LEVERS, billed_output, carried_cost, scan
     from adder.util.render import money, tokens
 
-    rep = scan(root)
+    rep = rep or scan(root, window=window, sessions=sessions)
     if not rep.calls:
         return Check("tools", True, "no tool calls on record", skipped=True)
     costs = carried_cost(rep, sessions)
@@ -155,7 +155,7 @@ def check_memory(sessions, total: float, *, repo=None) -> Check:
     )
 
 
-def check_reread(root, sessions, total: float) -> Check:
+def check_reread(root, sessions, total: float, *, window=None, rep=None) -> Check:
     """Content admitted to the context that was already in it."""
     from adder.measure.window.reread import (
         _carry,
@@ -165,7 +165,7 @@ def check_reread(root, sessions, total: float) -> Check:
     )
     from adder.util.render import clip_path, money
 
-    rep = scan(root)
+    rep = rep or scan(root, window=window)
     if not rep.admissions:
         return Check("reread", True, "no tool results on record", skipped=True)
     carry, shape = _carry(sessions), _session_shape(sessions)
@@ -217,7 +217,8 @@ def check_compact(sessions, total: float) -> Check:
 
     rep = analyse(sessions)
     missed = rep.missed_total()
-    need = breakeven_remaining(read_mult=rep.read_mult, kept=rep.mean_kept())
+    need = breakeven_remaining(read_mult=rep.read_mult, kept=rep.mean_kept(),
+                               model=rep.model)
     return Check(
         "compact", not _material(missed, total),
         f"{rep.n} compactions on record · {len(rep.misses)} sessions carried a "
@@ -231,20 +232,23 @@ def check_compact(sessions, total: float) -> Check:
 def check_delegation(sessions, total: float) -> Check:
     from adder.measure.session.horizon import Horizon
     from adder.measure.spend.agents import analyse
+    from adder.pricing.prices import CURRENT
     from adder.util.render import money
 
     rep = analyse(sessions, horizon=Horizon.from_sessions(sessions))
     at_stake = sum(m.saving for m in rep.missed if m.saving > 0)
-    down, _ = rep.downgradable()
+    # No lower than Sonnet: a stake that assumes Haiku could do everything is
+    # a number nobody should act on. `adder agents` shows both.
+    down, _ = rep.downgradable(floor=CURRENT["sonnet"])
     return Check(
         "delegation", not _material(at_stake + down, total),
         f"{rep.n_runs:,} subagent runs, {rep.share:.1%} of spend · "
         f"{len(rep.missed):,} large reads went inline",
         action="`adder agents` — delegate reads over 20K tokens; a subagent has no "
-               "warm cache to lose",
+               "warm cache to lose — and set `model:` on the types it lists",
         dollars=at_stake + down,
-        detail=([f"{money(down)} recoverable by running subagents on a model that "
-                 f"fits their context"] if down > 0.01 else []),
+        detail=([f"up to {money(down)} by running subagents on "
+                 f"{CURRENT['sonnet']} where they fit"] if down > 0.01 else []),
     )
 
 
@@ -260,13 +264,15 @@ def check_anomalies(sessions, total: float) -> Check:
         "anomalies", not _material(rep.excess, total),
         f"{len(rep.turns):,} unusual turns, {money(rep.excess)} above the median turn",
         action=f"`adder anomaly` — the dominant cause is {top_cause}",
-        dollars=rep.excess,
+        # No dollars: `Report.excess` is what was unusual, not what could have
+        # been saved. Ranked as a stake it headed the list at $1,191, most of
+        # it prefix rebuilds of which `cache` finds $31 recoverable.
         detail=[f"{cause}: {n} turns, {money(c)}"
                 for cause, (n, c) in list(rep.by_cause().items())[:3]],
     )
 
 
-def check_quality(root, sessions, total: float) -> Check:
+def check_quality(root, sessions, total: float, *, window=None, q=None) -> Check:
     """The half of the thesis a cost report cannot see.
 
     Every lever in this repo trades tokens for something, and a degraded agent
@@ -283,7 +289,7 @@ def check_quality(root, sessions, total: float) -> Check:
     """
     from adder.measure.session.quality import scan
 
-    q = scan(root)
+    q = q or scan(root, window=window)
     if not q.tool_calls:
         return Check("quality", True, "no tool calls to judge", skipped=True)
 
@@ -330,6 +336,11 @@ PRIOR_BAND = 2.0
 HORIZON_PROBE_TURN = 50
 
 
+def _unread(what: str, exc: Exception) -> str:
+    """Passed over in silence, a check that crashed said the number was your own."""
+    return f"{what}, which could not be checked ({type(exc).__name__}: {exc})"
+
+
 def check_history(root, sessions) -> Check:
     """How much of what this tool tells you is fitted to you, and how much is shipped.
 
@@ -359,8 +370,9 @@ def check_history(root, sessions) -> Check:
         shipped.append("the guard's result-size model (`adder guard --learn`)")
     try:
         u = guard_uptake(root)
-    except Exception:
+    except Exception as exc:
         u = None
+        shipped.append(_unread("the guard's uptake", exc))
     cfg = Settings.resolve()
     if u is not None and not u.measured and not cfg.shadowing:
         shipped.append(f"the {cfg.advice_taken:.0%} uptake every advisory dollar "
@@ -371,8 +383,8 @@ def check_history(root, sessions) -> Check:
         if len(load_outcomes()) < 12:
             shipped.append("`p_fail`, behind every escalation gate "
                            "(`adder outcomes import --write`)")
-    except Exception:
-        pass
+    except Exception as exc:
+        shipped.append(_unread("`p_fail`", exc))
 
     # The horizon was the one prior this check never named, and it is the one
     # that matters most: remaining-turns multiplies every carry dollar, every
@@ -391,8 +403,8 @@ def check_history(root, sessions) -> Check:
                 f"the remaining-turns horizon {where} — it multiplies every "
                 "carry dollar here, and only elapsed sessions fit it "
                 "(`adder horizon`)")
-    except Exception:
-        pass
+    except Exception as exc:
+        shipped.append(_unread("the remaining-turns horizon", exc))
 
     if days >= MIN_HISTORY_DAYS and not shipped:
         return Check("history", True,
@@ -405,7 +417,7 @@ def check_history(root, sessions) -> Check:
         "history", False,
         f"{days} day{'s' if days != 1 else ''} of transcripts; "
         f"{len(shipped)} number{'s' if len(shipped) > 1 else ''} here "
-        "come from the shipped prior, not from you",
+        "come from the shipped prior, or could not be checked",
         action="`adder guard --learn` and `adder outcomes import --write` fit "
                "what can be fitted today; the rest needs elapsed time",
         detail=shipped,
@@ -489,6 +501,120 @@ def check_prices(on: date | None = None) -> Check:
     )
 
 
+def check_claude_table() -> Check:
+    """Has Anthropic shipped or repriced something this version does not know?"""
+    from adder.pricing.catalog import claude_drift
+
+    drift = claude_drift()
+    if not drift:
+        return Check("claude-prices", True, "built-in Claude prices match the last refresh")
+    return Check(
+        "claude-prices", False,
+        f"{len(drift)} Claude price{'s' if len(drift) > 1 else ''} in the last refresh "
+        "differ from the ones built in, or are missing there",
+        action="update adder; until then its built-in price is used where it has one",
+        detail=drift,
+    )
+
+
+# Everything `trace` reads out of a usage record, and the billing modes it prices.
+# `iterations` repeats the totals beside it.
+_READ_FIELDS = frozenset({
+    "input_tokens", "output_tokens", "cache_read_input_tokens",
+    "cache_creation_input_tokens", "cache_creation.ephemeral_5m_input_tokens",
+    "cache_creation.ephemeral_1h_input_tokens", "output_tokens_details.thinking_tokens"})
+_KNOWN_MODES = {"speed": ("standard", "fast"), "service_tier": ("standard",),
+                "inference_geo": ("global", "us", "not_available", "")}
+
+
+def _unread_fields(usage: dict, prefix: str = "") -> set[str]:
+    out = set()
+    for k, v in usage.items():
+        name = f"{prefix}{k}"
+        if isinstance(v, dict):
+            out |= _unread_fields(v, f"{name}.")
+        elif isinstance(v, (int, float)) and v > 0 and "token" in k and (
+                name not in _READ_FIELDS):
+            out.add(name)
+        elif not prefix and isinstance(v, str) and v not in _KNOWN_MODES.get(k, (v,)):
+            out.add(f"{k}={v}")
+    return out
+
+
+def check_usage_fields(root: Path | str, *, files: int = 20) -> Check:
+    """Is Claude Code writing token counts this version does not know about?
+
+    A new bucket or billing mode does not break the reader. It is left out of
+    the bill, and the total looks as sound as it did the day before. Only the
+    newest transcripts are read: that is where a new field turns up.
+    """
+    from adder.core.trace import transcripts
+
+    seen: dict[str, int] = {}
+    n = 0
+    dated = []
+    for p in transcripts(root):
+        try:
+            dated.append((p.stat().st_mtime, str(p), p))
+        except OSError:
+            continue
+    for *_, p in sorted(dated, reverse=True)[:files]:
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").split("\n")
+        except OSError:
+            continue
+        for line in lines:
+            if '"usage"' not in line or '"assistant"' not in line:
+                continue
+            try:
+                usage = json.loads(line)["message"]["usage"]
+            except (ValueError, KeyError, TypeError, RecursionError):
+                continue
+            if not isinstance(usage, dict):
+                continue
+            n += 1
+            for name in _unread_fields(usage):
+                seen[name] = seen.get(name, 0) + 1
+    if not n:
+        return Check("usage-fields", True, "no Claude Code usage records to check", skipped=True)
+    if not seen:
+        return Check("usage-fields", True, "every token count in recent transcripts is read")
+    return Check(
+        "usage-fields", False,
+        "recent transcripts carry usage this version does not price, so totals may be off",
+        action="update adder, or report the names below",
+        detail=[f"{k} on {c:,} of {n:,} records"
+                for k, c in sorted(seen.items(), key=lambda kv: (-kv[1], kv[0]))[:5]],
+    )
+
+
+def check_unpriced(unknown: dict[str, int] | None, sessions) -> Check:
+    """Turns no report can see, because their model has no price here.
+
+    Every other check divides by a total these are missing from. `trace` said
+    so and this report did not, so a history three quarters on unlisted models
+    came back with a clean bill.
+    """
+    from adder.pricing.prices import is_synthetic
+    from adder.pricing.registry import how_to_price
+
+    if unknown is None:
+        return Check("unpriced", True, "unpriced turns were not counted", skipped=True)
+    gone = {m: n for m, n in unknown.items() if not is_synthetic(m)}
+    if not gone:
+        return Check("unpriced", True, "every recorded turn has a price")
+    n = sum(gone.values())
+    of = n + sum(s.n_turns for s in sessions.values())
+    worst = sorted(gone.items(), key=lambda kv: -kv[1])
+    return Check(
+        "unpriced", False,
+        f"{n:,} of {of:,} turns ({n / of:.0%}) ran on a model with no price and are "
+        "in none of these figures",
+        action="; ".join(how_to_price([m for m, _ in worst])),
+        detail=[f"{k:,} on {m}" for m, k in worst[:5]],
+    )
+
+
 def check_catalog() -> Check:
     from adder.pricing.catalog import load
 
@@ -532,6 +658,15 @@ def check_guard(root=None) -> Check:
         # will never call, and this check used to do exactly that because it
         # asked whether the hook was installed without ever asking whether
         # anything could run it.
+        from adder.decide.hooks import dialect
+
+        agent = h.name.split("-")[0]
+        if agent in dialect.AGENTS:
+            return Check(
+                "guard", True, f"adder does not read {h.name}'s hook file",
+                detail=[f"`adder hook --print-config {agent}` prints a guard to paste "
+                        "there; it refuses re-reads of a file already in context"],
+                skipped=True)
         return Check(
             "guard", True,
             f"not available on {h.name} — it runs no pre-tool-call hook, so "
@@ -735,7 +870,7 @@ def check_ladder() -> Check:
     )
 
 
-def check_formats(root, sessions) -> Check:
+def check_formats(root, sessions, *, window=None) -> Check:
     """What adder thinks it just read, and whether anything went unread.
 
     Everything else in this report assumes the transcripts parsed. For a
@@ -754,7 +889,7 @@ def check_formats(root, sessions) -> Check:
     from adder.core.trace import transcripts
 
     try:
-        paths = transcripts(Path(root).expanduser())
+        paths = transcripts(Path(root).expanduser(), window=window)
     except Exception:
         return Check("formats", True, "could not list transcripts", skipped=True)
     if not paths:
@@ -814,26 +949,42 @@ def check_formats(root, sessions) -> Check:
                  skipped=not foreign and not silent)
 
 
-def run(root: Path | str, sessions=None, *, on: date | None = None) -> list[Check]:
-    """Every check, in dollar order, with the informational ones last."""
+def run(root: Path | str, sessions=None, *, on: date | None = None,
+        unknown: dict[str, int] | None = None, window=None) -> list[Check]:
+    """Every check, in dollar order, with the informational ones last.
+
+    `window` has to be the one `sessions` was filtered by. Three checks read
+    raw records rather than turns, and without it they scanned all of history
+    and set what they found against the window's total.
+    """
+    from adder.core.scan import read_records
     from adder.core.trace import load_sessions
+    from adder.measure.session import quality
+    from adder.measure.window import reread, tools
 
     if sessions is None:
-        sessions = load_sessions(Path(root).expanduser())
+        unknown = {}
+        sessions = load_sessions(Path(root).expanduser(), unknown=unknown)
     total = sum(s.cost_on(on) for s in sessions.values())
+    # Three checks need the raw records, and reading them is most of the wait.
+    used, again, health = read_records(
+        root, [tools.reader(sessions), reread.reader(), quality.reader()], window=window)
 
     checks = [
         check_spend(sessions, total),
         check_cache(sessions, total),
-        check_tools(root, sessions, total),
+        check_tools(root, sessions, total, window=window, rep=used),
         check_memory(sessions, total),
-        check_reread(root, sessions, total),
+        check_reread(root, sessions, total, window=window, rep=again),
         check_compact(sessions, total),
         check_delegation(sessions, total),
         check_anomalies(sessions, total),
-        check_quality(root, sessions, total),
+        check_quality(root, sessions, total, window=window, q=health),
         check_budget(sessions),
         check_prices(on),
+        check_claude_table(),
+        check_usage_fields(root),
+        check_unpriced(unknown, sessions),
         check_catalog(),
         check_guard(root),
         check_history(root, sessions),
@@ -841,7 +992,7 @@ def run(root: Path | str, sessions=None, *, on: date | None = None) -> list[Chec
         check_ledger(),
         check_evidence(),
         check_horizon(sessions),
-        check_formats(root, sessions),
+        check_formats(root, sessions, window=window),
         check_ladder(),
     ]
     # Actionable and expensive first; skipped last. A stable order matters
@@ -937,8 +1088,11 @@ def main(argv: list[str] | None = None) -> int:
     a.root = str(_root_of(a))
 
     root = Path(a.root).expanduser()
-    sessions = load_sessions(root, use_cache=bool(settings.get("cache")))
     window = Window.from_args(a)
+    unknown: dict[str, int] = {}
+    sessions = load_sessions(root, use_cache=bool(settings.get("cache")),
+                             unknown=unknown, keep=window.keeps_turn)
+    priced = any(window.keeps_turn(t) for s in sessions.values() for t in s.turns)
     if window.active:
         sessions = window.apply(sessions)
     if not sessions:
@@ -951,6 +1105,14 @@ def main(argv: list[str] | None = None) -> int:
         from adder.core.trace import unread_count
 
         n_files, example = unread_count(root)
+        gone = check_unpriced(unknown, sessions)
+        # Not when `--min-turns` is what emptied it.
+        if not gone.ok and not priced:
+            print(f"No priced sessions under {root}.\n\n  {gone.headline}.\n")
+            for line in gone.detail:
+                print(f"      {line}")
+            print(f"\n  {gone.action}\n")
+            return 1
         print(f"No sessions under {root} yet.\n")
         if window.active:
             print(f"  Nothing matched {window.describe()}. Try it without the "
@@ -964,10 +1126,10 @@ def main(argv: list[str] | None = None) -> int:
                   f"{'are' if n_files != 1 else 'is'} there, but none carried a "
                   "usage record this reader\n  recognised. That is a format "
                   "problem rather than an empty history.\n")
-            print("  Handled: Claude Code, Codex CLI, Gemini CLI and OpenCode "
-                  "transcripts, the\n  Anthropic, OpenAI and Gemini APIs, "
-                  "OpenTelemetry `gen_ai.usage.*` spans,\n  and any record "
-                  "carrying plain input/output token counts.\n")
+            print("  Handled: Claude Code, Codex CLI, Gemini CLI, Qwen Code, "
+                  "OpenCode, Copilot CLI,\n  Cline, Goose, Kilo Code and Pi "
+                  "sessions, the Anthropic, OpenAI and Gemini APIs,\n  OpenTelemetry "
+                  "and OpenInference spans, and any record with plain token counts.\n")
             print(f"      adder trace {example}\n")
             print("  on one file prints what the reader made of it.\n")
         else:
@@ -985,7 +1147,8 @@ def main(argv: list[str] | None = None) -> int:
                   "prints a template).\n")
         return 1
 
-    checks = run(root, sessions)
+    checks = run(root, sessions, unknown=unknown,
+                 window=window if window.active else None)
     failed = [c for c in checks if not c.ok and not c.skipped]
 
     if a.json:

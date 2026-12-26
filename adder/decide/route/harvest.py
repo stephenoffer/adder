@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from dataclasses import dataclass, field
 
 from adder.util import render
@@ -100,14 +101,18 @@ def losses(sessions: dict, *, handoff_tokens: int = 2_000,
 
     out: list[Loss] = []
     for sid, s in sessions.items():
-        turns = s.turns
+        # The conversation's own context: an interrupted subagent is restarted
+        # by its parent, and its small contexts pulled the average down.
+        turns = s.main_turns
         if len(turns) < 2:
             continue
-        r = Rates.for_model(model or turns[0].model)
-        # Rebuilding a context costs one cold read plus one prefix write.
-        rebuild = (r.inp + r.cache_write) / M
-        cold = [t.context * rebuild for t in turns]
-        warm = [max(0, t.context - handoff_tokens) * rebuild for t in turns]
+        # One cache write. A rebuilt token is billed as written *instead of* as
+        # input, never both; adding the input rate on top made it 1.5x too dear.
+        rebuild = [(Rates.for_model(model, ttl=t.ttl, prompt=t.context) if model
+                    else t.rates()).cache_write / M for t in turns]
+        cold = [t.context * w for t, w in zip(turns, rebuild, strict=True)]
+        warm = [max(0, t.context - handoff_tokens) * w
+                for t, w in zip(turns, rebuild, strict=True)]
         out.append(Loss(
             session=sid,
             turns=len(turns),
@@ -166,6 +171,9 @@ class Report:
         return (self.discount * per_session) / loss
 
     def to_json(self) -> dict:
+        # `Infinity` is not JSON, and most parsers refuse the whole report over it.
+        cold, kept = (None if math.isinf(r) else r for r in (
+            self.breakeven_rate(checkpointed=False), self.breakeven_rate(checkpointed=True)))
         return {
             "sessions": self.sessions,
             "handoff_tokens": self.handoff_tokens,
@@ -178,9 +186,8 @@ class Report:
             "gain_checkpointed_usd": self.gain(checkpointed=True),
             "worth_it_cold": self.worth_it_cold,
             "worth_it_checkpointed": self.worth_it_checkpointed,
-            "breakeven_interruptions_cold": self.breakeven_rate(checkpointed=False),
-            "breakeven_interruptions_checkpointed":
-                self.breakeven_rate(checkpointed=True),
+            "breakeven_interruptions_cold": cold,
+            "breakeven_interruptions_checkpointed": kept,
             "uniform_interruption_assumption": True,
         }
 
@@ -191,11 +198,16 @@ def analyse(sessions: dict, *, handoff_tokens: int = 2_000,
     rows = losses(sessions, handoff_tokens=handoff_tokens, model=model)
     return Report(
         rows=rows,
-        spend=sum(s.cost for s in sessions.values() if s.turns),
+        # The sessions `rows` holds, since `gain` divides by how many there are.
+        spend=sum(sessions[r.session].cost for r in rows),
         handoff_tokens=handoff_tokens,
         discount=discount,
         interruptions=interruptions,
     )
+
+
+def _rate(interruptions: float) -> str:
+    return "any number" if math.isinf(interruptions) else f"{interruptions:.2f}"
 
 
 def format_report(rep: Report) -> str:
@@ -204,6 +216,9 @@ def format_report(rep: Report) -> str:
                           rule="=")
     if not rep.rows:
         out.append("  No session long enough to lose anything. Nothing to model.")
+        return "\n".join(out)
+    if not rep.spend:
+        out.append("  These sessions cost nothing, so there is no discount to weigh.")
         return "\n".join(out)
 
     per_session = share(rep.spend, max(1, rep.sessions))
@@ -216,11 +231,11 @@ def format_report(rep: Report) -> str:
     out += render.table(
         [["no checkpoint", render.money(rep.expected_loss_cold),
           render.money(rep.gain(checkpointed=False)),
-          f"{rep.breakeven_rate(checkpointed=False):.2f}"],
+          _rate(rep.breakeven_rate(checkpointed=False))],
          [f"{rep.handoff_tokens:,}-token handoff",
           render.money(rep.expected_loss_handoff),
           render.money(rep.gain(checkpointed=True)),
-          f"{rep.breakeven_rate(checkpointed=True):.2f}"]],
+          _rate(rep.breakeven_rate(checkpointed=True))]],
         ["recovery", "loss per interruption", "net per session",
          "breakeven interruptions"],
         align="<>>>",
@@ -240,12 +255,13 @@ def format_report(rep: Report) -> str:
             "loss. These sessions are short enough that being interrupted is "
             "cheap.")
     else:
+        most = rep.breakeven_rate(checkpointed=True)
         out += render.wrap(
             f"Not worth it at this interruption rate. The discount is worth "
             f"{render.money(rep.discount * per_session)} per session and an "
             f"interruption costs {render.money(rep.expected_loss_handoff)} even "
-            f"with a handoff, so it stops paying above "
-            f"{rep.breakeven_rate(checkpointed=True):.2f} interruptions.")
+            "with a handoff" + ("." if math.isinf(most) else
+                                f", so it stops paying above {most:.2f} interruptions."))
 
     out.append("")
     out += render.wrap(
@@ -273,6 +289,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true")
     filters.add_arguments(ap)
     args = ap.parse_args(argv)
+    if not (math.isfinite(args.discount) and math.isfinite(args.interruptions)):
+        ap.error("--discount and --interruptions take a finite number")
 
     sessions, _w = filters.load(args, use_cache=True)
     if not sessions:

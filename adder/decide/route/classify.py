@@ -42,18 +42,23 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from itertools import pairwise
 
+from adder.pricing.prices import CURRENT
+
 # The rungs, as a table rather than a literal buried in a property.
 #
 # A ladder written into code is correct the day it is written and quietly wrong
 # after the next launch. Keeping it here means `adder models ladder` can diff it
 # against the live catalog and show the drift, and a project that wants a
-# different rung can rebind one entry instead of forking the enum. Defaults
-# stay pinned: the catalog *reports*, it does not silently repoint dispatch.
+# different rung can rebind one entry instead of forking the enum. The names
+# come from `prices.CURRENT`, because the tier agents are installed as `haiku`,
+# `sonnet` and `opus` and those aliases move on their own: pinned here, the
+# ladder went on pricing Haiku 4.5 at ten times what the dispatched one cost.
+# The catalog still only *reports*; it does not repoint dispatch.
 DEFAULT_LADDER: dict[str, str] = {
-    "T0": "claude-haiku-4-5",
-    "T1": "claude-sonnet-5",
-    "T2": "claude-opus-5",
-    "T3": "claude-opus-5",
+    "T0": CURRENT["haiku"],
+    "T1": CURRENT["sonnet"],
+    "T2": CURRENT["opus"],
+    "T3": CURRENT["opus"],
 }
 
 

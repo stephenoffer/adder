@@ -34,6 +34,7 @@ import contextlib
 import functools
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -42,6 +43,7 @@ from pathlib import Path
 
 from adder.core.settings import PROJECT_FILE, project_file, user_file
 from adder.decide import guard
+from adder.util.launch import BOOT, module_args
 
 # The three hooks, in the order they matter. `event` is the Claude Code hook
 # event; `matcher` is only meaningful for PreToolUse.
@@ -68,6 +70,20 @@ HOOKS: tuple[dict, ...] = (
      'matcher': '',
      'does': 'prices compaction against a restart, once a session is expensive'},
 )
+# Installed by `--check`, and only for as long as a project has one. The plugin
+# always declares them, and with no check they do nothing: written to settings.json
+# from a plugin they would name the folder of the version that wrote them, and go
+# quiet, with workers unchecked, when an update replaced it.
+CHECK_HOOKS: tuple[dict, ...] = (
+    {'script': 'worker_check.py', 'name': 'worker-check',
+     'module': 'adder.decide.hooks.worker_check', 'event': 'SessionStart',
+     'matcher': '',
+     'does': 'tells a session in a project with a check about the checked worker'},
+    {'script': 'worker_check.py', 'name': 'worker-check',
+     'module': 'adder.decide.hooks.worker_check', 'event': 'SubagentStop',
+     'matcher': 'checked-worker|checked-worker-sonnet', 'timeout': 600,
+     'does': 'runs your check before that worker may finish'},
+)
 BACKUP_SUFFIX = '.adder.bak'
 # Seconds each hook entry is given. Written explicitly rather than inherited,
 # and the number is not a guess: the read guard is the slow one, it matches
@@ -80,8 +96,8 @@ BACKUP_SUFFIX = '.adder.bak'
 HOOK_TIMEOUT_S = 5
 # The agent definitions, which are the other half of "installed and changed
 # nothing". `adder bench` prices the hooks and these together and the pair is
-# what its headline multiple means -- on the author's history the hooks alone
-# are 2.5x and the tier files take it to 3.1x, so activation that installed one
+# what its headline multiple means -- on the author's history nearly all of the
+# 1.02x is the tier files, so activation that installed one
 # and not the other would be quoting a number it does not deliver.
 #
 # `Explore` is first because it is the one that needs no routing decision from
@@ -89,6 +105,12 @@ HOOK_TIMEOUT_S = 5
 # exploration is read-heavy work in a throwaway context, which is the one place
 # a cheap model costs nothing in cache.
 AGENTS: tuple[str, ...] = ('Explore.md', 'route-t0.md', 'route-t1.md', 'route-t2.md')
+# Installed by `--check` alone: without a check it is a cheap model nobody verifies.
+WORKER = 'checked-worker.md'
+# The same agent on Sonnet. Made from WORKER rather than shipped, so the two cannot
+# drift and the plugin does not list an agent hardly anyone asked for.
+WORKER_SONNET = 'checked-worker-sonnet.md'
+CHECKS_KEY = 'checks'
 # The skills, keyed by their directory in the package and mapped to the name
 # they are installed under. Two names because two installers read the same
 # files: the plugin namespaces a skill by its directory (`/adder:doctor`), and a
@@ -100,40 +122,23 @@ SKILLS: dict[str, str] = {'route': 'adder', 'doctor': 'adder-doctor',
                           'context': 'adder-context', 'init': 'adder-init'}
 
 # The thresholds an enforcing guard runs at, and why they are not the advisory
-# ones. All three were swept with `guard.replay` over 34,144 recorded tool
-# calls on the author's machine; `adder auto on --tune` re-derives them from
-# yours, which is the only reason it is honest to ship them as constants.
+# ones. All three were swept with `guard.replay` over 595,470 recorded tool calls
+# on the author's machine; `adder auto on --tune` re-derives them from yours, which
+# is the only reason it is honest to ship them as constants.
 #
-#   floor   fires    gate   refusals   prevented   overhead    net   parses
-#   2,000      15   $0.25        278        $166      $3.17   $182     1.4%
-#     800      60   $0.25        757        $283      $9.80   $303    15.7%
-#     800      60   $0.10      2,242        $490     $25.40   $487       8%
-#     800     200   $0.10      2,421        $517     $27.45   $513       8%
-#     800   1,000   $0.10      2,448        $523     $27.79   $519       8%
-#     300     200   $0.10      4,590        $677     $51.54   $651      39%
+#   floor   fires    gate   refusals   prevented   overhead     net   parses
+#   2,000      15   $0.25        855        $328      $3.72    $338      15%
+#     800      60   $0.25        892        $341      $3.94    $352      46%
+#     800      60   $0.10      7,039        $969     $31.84    $957      45%
+#     800     200   $0.10      8,177      $1,121     $37.85  $1,107      45%
+#     800   1,000   $0.10      8,177      $1,121     $37.85  $1,107      45%
+#     300     200   $0.10      8,178      $1,121     $37.88  $1,107      65%
 #
-# Measured before `replay` kept a memory per subagent context. Pooled, a
-# subagent's first read of a file its parent had read counted as a prevented
-# duplicate. On this machine's current history (43,592 calls, `full` at these
-# thresholds) separating contexts took prevented from $1,397 to $830 and net
-# from $1,418 to $791, so the dollar column above is an upper bound. The
-# ordering between rows held when re-swept that way: net $270, $738, $792 and
-# $996 for the four `TUNE_GRID` points, with 6%, 19%, 19% and 43% of calls
-# parsing a transcript.
-#
-# Three things that table settles. The $0.25 gate is not a threshold on this
-# lever at all -- it exists to stop the guard *interrupting* over small change,
-# and a refusal is not an interruption, so under enforcement it comes down to
-# $0.10 and finds $200 more. The 15-fire ceiling was sized for a guard that
-# talks; a guard that redirects can afford 200, which is worth $26 and costs no
-# latency. Past 200 the curve is flat.
-#
-# The floor is the one real trade, and it is a trade of latency for money
-# rather than a free choice: 300 finds $138 more and takes the share of tool
-# calls that stop to parse a transcript from 8% to 39%. 800 is shipped because
-# a hook people uninstall saves nothing, and because that ratio is a property
-# of one workload -- `--tune` is how somebody whose reads are smaller finds out
-# that 300 is right for them.
+# An upper bound: a replay does not charge the turn that issues the replacement.
+# The $0.25 gate exists to stop the guard *interrupting* over small change, and a
+# refusal is not an interruption, so under enforcement it comes down to $0.10. The
+# 15-fire ceiling was sized for a guard that talks; past 200 nothing more is found.
+# A floor under 800 finds nothing more either, and parses a transcript more often.
 ENFORCING_THRESHOLDS: dict[str, float | int] = {
     'guard_min_tokens': 800,
     'guard_min_cost': 0.10,
@@ -150,6 +155,22 @@ TUNE_GRID: tuple[tuple[int, float], ...] = (
 # prefers the quieter setting, because the difference is inside the precision
 # of the size model that produced it.
 MATERIAL_MARGIN = 0.05
+# What `--sonnet-subagents` and `--haiku-subagents` set in `settings.json`: the model for
+# subagents that name none. Opt-in, because each trades capability for price.
+SUBAGENT_KEY = 'CLAUDE_CODE_SUBAGENT_MODEL'
+# What `--compact-sooner` sets: Claude Code compacts when a context nears this many
+# tokens, about 33K short of it, and near 400K when nothing is set. It is the part
+# of the restart lever that needs nobody. It was left out for saving only 2-4%,
+# which is more than the whole default install does. Opt-in, because a compaction
+# can drop something the agent then has to read again.
+WINDOW_KEY = 'autoCompactWindow'
+WINDOW = 280_000
+WINDOW_ENV = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
+# What `--pause-cold` sets. adder's own setting, so it goes in adder's file.
+PAUSE_KEY = 'pause_cold'
+# Where `.adder.json` records what `on` set, so `off` removes that and never a
+# value the user chose. A setting has no script name in it to recognise.
+RECORD = 'auto_wrote'
 
 
 def hooks_dir(repo: Path | None = None) -> Path:
@@ -230,13 +251,22 @@ def agent_removals(target: Path, *, repo: Path | None = None) -> list[str]:
     now and stays, by the same rule as the skills.
     """
     out = []
-    for name in AGENTS:
+    for name in (*AGENTS, WORKER, WORKER_SONNET):
         try:
-            if (target / name).read_bytes() == (agents_dir(repo) / name).read_bytes():
+            if (target / name).read_text(encoding='utf-8', errors='replace') == agent_text(name, repo):
                 out.append(name)
         except OSError:
             continue
     return out
+
+
+def agent_text(name: str, repo: Path | None = None) -> str:
+    """What we install under this name. OSError if the package has no such file."""
+    if name != WORKER_SONNET:
+        return (agents_dir(repo) / name).read_text(encoding='utf-8', errors='replace')
+    return (agent_text(WORKER, repo)
+            .replace('name: checked-worker\n', 'name: checked-worker-sonnet\n', 1)
+            .replace('model: haiku\n', 'model: sonnet\n', 1))
 
 
 def plugin_enabled(cwd: Path | str | None = None) -> bool:
@@ -254,7 +284,7 @@ def plugin_enabled(cwd: Path | str | None = None) -> bool:
 
 
 def plugin_hooks() -> dict:
-    """The plugin's `hooks/hooks.json`, derived from `HOOKS`.
+    """The plugin's `hooks/hooks.json`, derived from `HOOKS` and `CHECK_HOOKS`.
 
     Checked in rather than generated at install, because a plugin is a
     directory Claude Code reads and there is no install step to run code in.
@@ -264,11 +294,11 @@ def plugin_hooks() -> dict:
     Python new enough to run the package without anything installed.
     """
     hooks: dict[str, list] = {}
-    for h in HOOKS:
+    for h in (*HOOKS, *CHECK_HOOKS):
         group: dict = {'hooks': [{
             'type': 'command',
             'command': f'"${{CLAUDE_PLUGIN_ROOT}}/bin/{ADDER_EXE}" hook {h["name"]}',
-            'timeout': HOOK_TIMEOUT_S}]}
+            'timeout': h.get('timeout', HOOK_TIMEOUT_S)}]}
         if h['matcher']:
             group = {'matcher': h['matcher'], **group}
         hooks.setdefault(str(h['event']), []).append(group)
@@ -278,6 +308,15 @@ def plugin_hooks() -> dict:
 def double_registered(cwd: Path | str | None = None) -> list[Path]:
     """Settings files that declare our hooks while the plugin also does."""
     return guard.installed_in(cwd) if plugin_enabled(cwd) else []
+
+
+def _workers(checks: object) -> tuple[str, ...]:
+    """The worker files the registered checks need."""
+    from adder.decide.hooks.worker_check import entry
+
+    known = map(entry, checks.values() if isinstance(checks, dict) else ())
+    agents = {found[1] for found in known if found}
+    return tuple(name for name in (WORKER, WORKER_SONNET) if name.removesuffix('.md') in agents)
 
 
 def agent_plan(target: Path, *, repo: Path | None = None,
@@ -292,14 +331,14 @@ def agent_plan(target: Path, *, repo: Path | None = None,
     """
     write, skip = [], []
     for name in names:
-        src = agents_dir(repo) / name
-        if not src.is_file():
+        try:
+            text = agent_text(name, repo)
+        except OSError:
             continue
         dst = target / name
         if not dst.exists():
             write.append(name)
-        elif dst.read_text(encoding='utf-8', errors='replace') != \
-                src.read_text(encoding='utf-8', errors='replace'):
+        elif dst.read_text(encoding='utf-8', errors='replace') != text:
             skip.append(name)
     return write, skip
 
@@ -324,7 +363,7 @@ def hook_command(h: dict, repo: Path | None = None, *, portable: bool = False) -
     Two forms, and the choice is the difference between a file that stays on
     this machine and a file that gets committed.
 
-    A **user-scope** install writes `<sys.executable> -m adder.decide.hooks.X`.
+    A **user-scope** install writes `<sys.executable> -P -m adder.decide.hooks.X`.
     The interpreter is absolute on purpose -- `guard.interpreter` explains why
     a bare `python3` is wrong, and on macOS it is routinely a 3.9 that cannot
     import this package at all -- and `~/.claude/settings.json` never leaves
@@ -344,9 +383,9 @@ def hook_command(h: dict, repo: Path | None = None, *, portable: bool = False) -
         # 2 on the unknown command, and to Claude Code 2 is "block": every Read
         # and Bash refused, every prompt erased. No hook here signals through its
         # exit status -- a refusal is JSON on stdout -- so nothing is lost.
-        return f"{ADDER_EXE} hook {h['name']} || true"
+        return f"PYTHONPATH= {ADDER_EXE} hook {h['name']} || true"
     interp = guard.interpreter()
-    return f"{_pythonpath_prefix(interp)}{interp} -m {h['module']}"
+    return f"{_pythonpath_prefix(interp)}{interp} {shlex.join(module_args(h['module']))}"
 
 
 # `adder/decide/auto.py` -> the directory `import adder` has to find.
@@ -357,10 +396,9 @@ _PACKAGE_PARENT = Path(__file__).resolve().parents[2]
 def _pythonpath_prefix(interp: str) -> str:
     """`PYTHONPATH=<checkout> ` when `interp` cannot find this package alone.
 
-    `-m adder...` imports from the interpreter's own path, plus the working
-    directory. From a checkout with no `pip install`, which CLAUDE.md says must
-    work, that finds the package only while Claude Code runs in the checkout
-    itself. Everywhere else every hook exited 1 with `No module named 'adder'`,
+    `-P -m adder...` imports from the interpreter's own path alone. From a
+    checkout with no `pip install`, which CLAUDE.md says must work, that does
+    not find the package, and every hook exited 1 with `No module named 'adder'`,
     a non-blocking error, so no call was ever guarded and `auto status` still
     said ON. Asked once, at install time, of a fresh interpreter started away
     from the checkout -- and a different copy of adder counts as not found,
@@ -376,23 +414,52 @@ def _pythonpath_prefix(interp: str) -> str:
     except (OSError, subprocess.SubprocessError, ValueError):
         found = None
     if found == _PACKAGE_PARENT:
-        return ""
+        return "PYTHONPATH= "       # an empty entry in it is the working directory
     return f"PYTHONPATH={shlex.quote(str(_PACKAGE_PARENT))} "
 
 
-def _is_ours(command: str) -> bool:
-    """Does this hook command run one of our hooks, in any form we have written?
+def _is_ours(command: str, *only: dict) -> bool:
+    """Does this hook command run one of our hooks, in any form, whoever wrote it?"""
+    return any(guard.runs_hook(str(command), h['script'], h['module'], h['name'])
+               for h in only or (*HOOKS, *CHECK_HOOKS))
 
-    Three forms have shipped: an absolute script path, `-m <module>`, and
-    `adder hook <name>`. All three are matched, and matched on the *name* part
-    rather than on the whole command, so a checkout that has moved is still
-    recognised as installed -- and, more importantly, so `off` removes an entry
-    `on` wrote from a different directory or an older version instead of
-    leaving a stale hook that fails on every tool call.
+
+def _as_written(command: str, h: dict) -> bool:
+    """Is this a line some version of `on` wrote for `h`, and nothing else?
+
+    The only lines `on` may rewrite and `off` may delete.
+
+    One with anything added to it is the user's, and is left alone. So is a script
+    that shares our name but does not run adder, or that cannot be told apart
+    because its path needs the shell or the working directory: `on` never wrote one.
     """
-    text = str(command)
-    return any(h['script'] in text or h['module'] in text
-               or f"hook {h['name']}" in text for h in HOOKS)
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    if words and words[0].startswith("PYTHONPATH="):
+        where = Path(words[0].partition("=")[2])
+        # Only ever one checkout, or nothing. It may have moved since.
+        if ":" in words[0] or (str(where) != "." and where.is_dir()
+                               and not (where / "adder" / "decide").is_dir()):
+            return False
+        words = words[1:]
+    portable = [ADDER_EXE, "hook", h["name"]]
+    if words in (portable, [*portable, "||", "true"]):
+        return True
+    if not words or not re.fullmatch(r"python[\d.]*t?(\.exe)?", Path(words[0]).name.lower()):
+        return False
+    rest = words[1:]
+    if len(rest) == 1 and not Path(rest[0]).is_absolute():
+        return False
+    return (rest in (["-m", h["module"]], ["-P", "-m", h["module"]])
+            or rest == ["-c", BOOT.format(module=h["module"])]
+            or (len(rest) == 1 and Path(rest[0]).name == Path(str(h["script"])).name
+                and guard.ships_hook(Path(rest[0]))))
+
+
+def _written_by_us(command: str) -> bool:
+    return any(_as_written(str(command), h) for h in (*HOOKS, *CHECK_HOOKS))
 
 
 def _read_json(path: Path) -> dict:
@@ -419,41 +486,46 @@ def _parses(path: Path) -> bool:
         return False
 
 
-def merge(settings: dict, *, repo: Path | None = None,
-          portable: bool = False) -> tuple[dict, list[str]]:
+def merge(settings: dict, *, repo: Path | None = None, portable: bool = False,
+          which: tuple[dict, ...] = HOOKS) -> tuple[dict, list[str]]:
     """Settings with our hooks added. Returns the new dict and what changed.
 
     Pure, and it never reorders or drops anything it did not add: the file
-    belongs to the user and may hold hooks from three other tools. Adding a
-    hook that is already declared is a no-op, so running `on` twice is the same
-    as running it once.
+    belongs to the user and may hold hooks from three other tools. A hook that is
+    already declared is only brought up to date, so running `on` twice is the
+    same as running it once.
     """
     out = json.loads(json.dumps(settings)) if settings else {}
     changed: list[str] = []
     hooks = out.setdefault('hooks', {})
     if not isinstance(hooks, dict):
         return settings, []
-    for h in HOOKS:
+    for h in which:
         event = str(h['event'])
         groups = hooks.setdefault(event, [])
         if not isinstance(groups, list):
             continue
         mine = [entry for g in groups if isinstance(g, dict)
-                for entry in (g.get('hooks') or [])
+                and isinstance(g.get('hooks'), list)
+                for entry in g['hooks']
                 if isinstance(entry, dict) and _is_ours(entry.get('command', ''))]
         if mine:
-            # A committed portable line from before `|| true` is upgraded in
-            # place: skipping it as already installed left exactly the installs
-            # that fix was for still able to exit 2 and block every call.
-            bare = f"{ADDER_EXE} hook {h['name']}"
+            # A line from an earlier version is upgraded in place. Skipping it as
+            # already installed left exactly the installs each fix was for: a
+            # portable line that could exit 2 and block every call, and an `-m`
+            # that imports from the project it runs in.
+            now = hook_command(h, repo, portable=portable)
             for entry in mine:
-                if portable and str(entry.get('command', '')).strip() == bare:
-                    entry['command'] = hook_command(h, repo, portable=True)
-                    changed.append(f"{event}: {h['script']} (now fails open)")
+                was = str(entry.get('command', ''))
+                if was != now and _as_written(was, h):
+                    entry['command'] = now
+                    changed.append(f"{event}: {h['script']} (updated)")
+            if h in CHECK_HOOKS and h['matcher'] and _rematch(groups, h):
+                changed.append(f"{event}: {h['script']} (now for {h['matcher']})")
             continue
         group: dict = {'hooks': [{'type': 'command',
                                   'command': hook_command(h, repo, portable=portable),
-                                  'timeout': HOOK_TIMEOUT_S}]}
+                                  'timeout': h.get('timeout', HOOK_TIMEOUT_S)}]}
         if h['matcher']:
             group = {'matcher': h['matcher'], **group}
         groups.append(group)
@@ -461,8 +533,30 @@ def merge(settings: dict, *, repo: Path | None = None,
     return out, changed
 
 
+def _rematch(groups: list, h: dict) -> bool:
+    """Bring the matcher of the line that checks a worker up to date. Did it change?
+
+    An old one names fewer workers, and the rest finished unchecked while `status` said
+    all was well. The read guard's is left alone: narrowing that is a user's choice,
+    and costs them a saving and nothing else.
+    """
+    ours = []
+    for g in groups:
+        for e in (g.get('hooks') if isinstance(g, dict) and isinstance(g.get('hooks'), list) else ()):
+            if isinstance(e, dict) and _as_written(str(e.get('command', '')), h):
+                ours.append((g, e))
+    if not ours or (len(ours) == 1 and ours[0][0].get('matcher') == h['matcher']):
+        return False
+    # One line, in a group of its own. Two would run the suite twice at once.
+    for g, e in ours:
+        g['hooks'] = [x for x in g['hooks'] if x is not e]
+    groups[:] = [g for g in groups if not any(g is held and not g['hooks'] for held, _ in ours)]
+    groups.append({'matcher': h['matcher'], 'hooks': [ours[0][1]]})
+    return True
+
+
 def unmerge(settings: dict) -> tuple[dict, list[str]]:
-    """Settings with our hooks removed, and nothing else touched."""
+    """Settings without the lines `on` wrote, and nothing else touched."""
     out = json.loads(json.dumps(settings)) if settings else {}
     changed: list[str] = []
     hooks = out.get('hooks')
@@ -486,9 +580,9 @@ def unmerge(settings: dict) -> tuple[dict, list[str]]:
                 kept_groups.append(g)
                 continue
             kept = [e for e in entries
-                    if not (isinstance(e, dict) and _is_ours(e.get('command', '')))]
+                    if not (isinstance(e, dict) and _written_by_us(e.get('command', '')))]
             for e in entries:
-                if isinstance(e, dict) and _is_ours(e.get('command', '')):
+                if isinstance(e, dict) and _written_by_us(e.get('command', '')):
                     changed.append(f"{event}: {Path(str(e.get('command'))).name}")
             if len(kept) == len(entries):
                 kept_groups.append(g)
@@ -505,6 +599,69 @@ def unmerge(settings: dict) -> tuple[dict, list[str]]:
     if not hooks and emptied:
         out.pop('hooks', None)
     return out, changed
+
+
+def _env_of(settings: dict) -> dict:
+    env = settings.get('env')
+    return env if isinstance(env, dict) else {}
+
+
+def add_subagent_model(settings: dict, env: dict[str, str], model: str,
+                       ours: object = None) -> tuple[dict, dict, list[str]]:
+    """`settings` with subagents defaulting to `model`: (after, what was set, notes).
+
+    Only where nothing is set already, in the file or the environment, except `ours`,
+    what an earlier `on` set: a model somebody chose is left alone, and the plan says so.
+    """
+    out = json.loads(json.dumps(settings))
+    had = _env_of(out).get(SUBAGENT_KEY)
+    if not had and env.get(SUBAGENT_KEY):
+        return out, {}, [f'{SUBAGENT_KEY} is {env[SUBAGENT_KEY]!r} in this shell, not in '
+                         'settings.json; left alone. If you did not set it, an open session '
+                         'may have: run this again from a new terminal.']
+    if had and (had == model or had != ours):
+        return out, {}, [f'{SUBAGENT_KEY} is already {had!r}; left alone.']
+    if not isinstance(out.setdefault('env', {}), dict):
+        return out, {}, ['`env` in settings.json is not an object; subagent model not set.']
+    out['env'][SUBAGENT_KEY] = model
+    return out, {SUBAGENT_KEY: model}, []
+
+
+def add_compact_window(settings: dict, env: dict[str, str]) -> tuple[dict, dict, list[str]]:
+    """`settings` compacting sooner: (after, what was set, notes).
+
+    As above: a window somebody chose stays. `/autocompact` saves one per model
+    under `modelSettings`, and that one would outrank this.
+    """
+    out = json.loads(json.dumps(settings))
+    models = out.get('modelSettings')
+    if WINDOW_KEY in out:
+        return out, {}, [f'{WINDOW_KEY} is already {out[WINDOW_KEY]!r}; left alone.']
+    chosen = [{**env, **_env_of(out)}.get(WINDOW_ENV),
+              *(m.get(WINDOW_KEY) for m in (models.values() if isinstance(models, dict) else ())
+                if isinstance(m, dict))]
+    had = next((c for c in chosen if c), None)
+    if had:
+        return out, {}, [f'an auto-compact window is already set ({had}); left alone.']
+    out[WINDOW_KEY] = WINDOW
+    return out, {WINDOW_KEY: WINDOW}, []
+
+
+def remove_settings(settings: dict, wrote: object) -> tuple[dict, dict]:
+    """`settings` without what `on` recorded setting: (after, removed).
+
+    A value that no longer matches the record was changed since, and stays.
+    """
+    out = json.loads(json.dumps(settings))
+    env, removed = _env_of(out), {}
+    for key, where in ((SUBAGENT_KEY, env), (WINDOW_KEY, out)):
+        mine = wrote.get(key) if isinstance(wrote, dict) else None
+        if mine and where.get(key) == mine:
+            del where[key]
+            removed[key] = mine
+    if SUBAGENT_KEY in removed and not env:
+        del out['env']
+    return out, removed
 
 
 @dataclass
@@ -581,6 +738,8 @@ class Plan:
     settings_path: Path
     config_path: Path
     hook_changes: list[str] = field(default_factory=list)
+    # Claude Code settings beside the hooks that this sets, or that `off` removes.
+    setting_changes: dict = field(default_factory=dict)
     agents_path: Path = Path()
     agent_writes: list[str] = field(default_factory=list)
     agent_skips: list[str] = field(default_factory=list)
@@ -607,11 +766,12 @@ class Plan:
         """Every setting whose value this plan would change, as `k: old -> new`."""
         return [f'{k}: {self.config_before.get(k, "unset")} -> {v}'
                 for k, v in sorted(self.config_after.items())
-                if self.config_before.get(k) != v]
+                if k != RECORD and self.config_before.get(k) != v]
 
     @property
     def empty(self) -> bool:
         return not self.hook_changes and not self.config_changes \
+            and not self.setting_changes \
             and not self.agent_writes and not self.skill_writes \
             and not self.skill_removes and not self.agent_removes
 
@@ -619,17 +779,16 @@ class Plan:
 def _override_warnings(env: dict[str, str] | None = None) -> list[str]:
     """Environment that would quietly defeat what we are about to install.
 
-    `CLAUDE_CODE_SUBAGENT_MODEL` outranks both agent frontmatter and the
-    per-invocation model, so with it set the tier agents route nothing and the
-    delegation half of the saving silently does not happen. Worth a sentence at
-    activation, which is the only moment anyone is looking.
+    `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` puts one model on every subagent, so the
+    tier agents route nothing. `CLAUDE_CODE_SUBAGENT_MODEL` alone did that too
+    until Claude Code v2.1.251; it is now only the default for agents that name
+    no model, so it no longer earns a warning.
     """
     env = os.environ if env is None else env
     out = []
-    for name in ('CLAUDE_CODE_SUBAGENT_MODEL', 'ANTHROPIC_MODEL'):
-        if env.get(name):
-            out.append(f'{name} is set to {env[name]!r}; it outranks agent '
-                       f'frontmatter, so delegated steps will not be routed.')
+    if env.get('CLAUDE_CODE_SUBAGENT_MODEL_FORCE') == '1':
+        out.append('CLAUDE_CODE_SUBAGENT_MODEL_FORCE is set; it outranks agent '
+                   'frontmatter, so delegated steps will not be routed.')
     if str(env.get('ADDER_GUARD_ENFORCE', '')).strip().lower() in ('off', '0', 'false'):
         out.append('ADDER_GUARD_ENFORCE is set to off in the environment, which '
                    'beats the config file this writes.')
@@ -735,7 +894,9 @@ def _interpreter_warnings(*, user: bool, plugin: bool, exe: str | None = None) -
 
 def plan(*, cwd: Path | str | None = None, level: str = 'certain', user: bool = True,
          repo: Path | None = None, env: dict[str, str] | None = None,
-         thresholds: dict | None = None, plugin: bool | None = None) -> Plan:
+         thresholds: dict | None = None, plugin: bool | None = None,
+         subagents: str = '', compact: bool = False, pause: bool = False,
+         check: str = '', worker: str = '') -> Plan:
     """What `on` would do. Pure with respect to disk: it reads, never writes.
 
     `user` defaults to True, and the default moved. Project scope wrote three
@@ -753,10 +914,20 @@ def plan(*, cwd: Path | str | None = None, level: str = 'certain', user: bool = 
     With the plugin enabled, `on` writes no hooks and instead removes any it
     wrote before, because the plugin already declares them and a second copy
     runs every hook twice. `plugin` overrides the detection, for tests.
+
+    `subagents` is the model for subagents that name none, `sonnet` or `haiku`. User scope
+    only: in a tracked file it would choose the model for everyone on the repository.
+    `compact` sets a smaller auto-compact window, under the same rule. `pause`
+    holds a prompt that would rebuild a large expired cache, and is the user's too.
+    `check` is the command that tests the project at `cwd`; it installs the worker,
+    on the model `worker` names, or the one this project already had.
     """
     base = Path(cwd or os.getcwd()).resolve()
+    only_here = False
     if plugin is None:
         plugin = plugin_enabled(base)
+        # Asked from the home folder, only the user-wide settings answer.
+        only_here = user and plugin and not plugin_enabled(Path.home())
     settings_path = ((Path.home() / '.claude' / 'settings.json') if user
                      else base / '.claude' / 'settings.json')
     config_path = user_file() if user else (project_file(base) or base / PROJECT_FILE)
@@ -765,28 +936,76 @@ def plan(*, cwd: Path | str | None = None, level: str = 'certain', user: bool = 
                       else merge(current, repo=repo, portable=not user))
     config = _read_json(config_path)
     was = str(config.get('guard_enforce', 'off'))
+    wrote, notes = {}, []
+    if only_here and changes:
+        # These also serve every project the plugin is not enabled in. Removing
+        # them from here left those with a checked worker that nothing checked.
+        after, changes = current, []
+        notes.append('the plugin is enabled in this project only, so your user-wide hooks stay for '
+                     'the others, and each runs twice here. Enable the plugin user-wide, then '
+                     'run this again to remove them.')
+    record = config.get(RECORD)
+    ours = record.get(SUBAGENT_KEY) if isinstance(record, dict) else None
+    subagent_model = functools.partial(add_subagent_model, model=subagents, ours=ours)
+    for asked, add, what in ((subagents, subagent_model, 'subagent model'),
+                             (compact, add_compact_window, 'auto-compact window')):
+        if asked and user:
+            after, did, said = add(after, dict(os.environ if env is None else env))
+            wrote, notes = {**wrote, **did}, notes + said
+        elif asked:
+            notes.append(f"the {what} is yours, not the repository's, so --project "
+                         'does not write it.')
     # `full` moves the thresholds as well as the level. `certain` deliberately
     # does not: it refuses only the calls that admit nothing new, and how large
     # a call has to be before the guard *speaks* is a separate question that
     # the user's existing configuration already answers.
     tuned = dict(config)
+    if pause and user:
+        tuned[PAUSE_KEY] = True
+    elif pause:
+        notes.append("whether your prompts are held is yours, not the repository's, so "
+                     '--project does not write it.')
+    if check and user:
+        before = tuned.get(CHECKS_KEY)
+        had = before.get(str(base)) if isinstance(before, dict) else None
+        worker = worker or (str(had.get('worker') or '') if isinstance(had, dict) else '')
+        tuned[CHECKS_KEY] = {**(before if isinstance(before, dict) else {}), str(base):
+                             {'command': check, 'worker': worker} if worker == 'sonnet' else check}
+        if not (base / '.git').exists() and any((d / '.git').exists() for d in base.parents):
+            notes.append(f'the check covers sessions started in {base} or below it, and not the '
+                         'rest of the repository. Run this from the top of it to cover it all.')
+    elif check:
+        notes.append("the check runs on your machine, so it is kept in your own config. "
+                     '--project does not write it.')
     if level == 'full':
         tuned.update(ENFORCING_THRESHOLDS if thresholds is None else thresholds)
+    if wrote:
+        before = tuned.get(RECORD)
+        tuned[RECORD] = {**(before if isinstance(before, dict) else {}), **wrote}
+    if user and tuned.get(CHECKS_KEY):
+        if level == 'shadow':
+            notes.append('your --check stays on: shadow is about the read guard. `adder auto off` '
+                         'turns off both.')
+        if not plugin:
+            after, more = merge(after, repo=repo, which=CHECK_HOOKS)
+            changes = changes + more
     agents_path = settings_path.parent / 'agents'
     # A plugin cannot override a built-in agent -- its agents are namespaced
     # `adder:route-t0` -- so `Explore` is the one thing activation still has to
     # copy when the plugin supplies the rest.
     writes, skips = agent_plan(agents_path, repo=repo,
-                               names=AGENTS[:1] if plugin else AGENTS)
+                               names=(AGENTS[:1] if plugin else AGENTS)
+                               + (_workers(tuned.get(CHECKS_KEY)) if user else ()))
     skills_path = settings_path.parent / 'skills'
     skill_writes, skill_skips = ([], []) if plugin else skill_plan(skills_path, repo=repo)
     p = Plan(settings_path=settings_path, config_path=config_path, hook_changes=changes,
+             setting_changes=wrote,
              agents_path=agents_path, agent_writes=writes, agent_skips=skips,
              skills_path=skills_path, skill_writes=skill_writes, skill_skips=skill_skips,
              plugin=plugin, repo=repo,
              level=level, was_level=was, settings_after=after,
              config_after={**tuned, 'guard_enforce': level}, config_before=config,
-             user=user, warnings=_override_warnings(env) + _scope_warnings(
+             user=user, warnings=notes + _override_warnings(env) + _scope_warnings(
                  base, settings_path, config_path, user=user)
              + _interpreter_warnings(user=user, plugin=plugin))
     if not _parses(settings_path):
@@ -803,9 +1022,23 @@ def plan(*, cwd: Path | str | None = None, level: str = 'certain', user: bool = 
         # that it is on.
         from adder.core import harness as _harness
         from adder.core import settings as _settings
+        from adder.decide.hooks import dialect
 
         h = _harness.get(_settings.get('harness'))
-        if not h.supports_hooks:
+        agent = h.name.split('-')[0]
+        if not h.supports_hooks and agent in dialect.AGENTS:
+            p.blocked = (
+                f"harness is {h.name!r}, which has its own hook file. This command writes "
+                f"Claude Code's,\n"
+                f"    so these would never fire.\n"
+                f"    `adder hook --print-config {agent}` prints the block to paste. It "
+                f"refuses a re-read of\n"
+                f"    a file the context already holds.\n"
+                + ("    Add `--check COMMAND --worker MODEL` for a worker your tests check.\n"
+                   if agent in dialect.CHECKERS else "") +
+                "    If this is a Claude Code machine, set harness=claude-code "
+                "in .adder.json or ADDER_HARNESS")
+        elif not h.supports_hooks:
             p.blocked = (
                 f"harness is {h.name!r}, which does not run pre-tool-call hooks, "
                 f"so these would never fire.\n"
@@ -813,7 +1046,7 @@ def plan(*, cwd: Path | str | None = None, level: str = 'certain', user: bool = 
                 f"`savings`, `carry` — and\n"
                 f"    so does `adder policy` for placement. Enforcement needs a "
                 f"harness that can refuse\n"
-                f"    a tool call, which today means claude-code.\n"
+                f"    a tool call.\n"
                 f"    If {h.name} does run hooks, describe it with ADDER_HARNESSES "
                 f"and set supports_hooks;\n"
                 f"    if this is a Claude Code machine, set harness=claude-code "
@@ -829,6 +1062,7 @@ def plan_off(*, cwd: Path | str | None = None, user: bool = True) -> Plan:
     config_path = user_file() if user else (project_file(base) or base / PROJECT_FILE)
     after, changes = unmerge(_read_json(settings_path))
     config = _read_json(config_path)
+    after, removed = remove_settings(after, config.get(RECORD))
     # Only the level is reset. The thresholds `--full` wrote are left where
     # they are: they are measurements of this workload, they are meaningful to
     # an advisory guard too, and silently reverting a number the user may since
@@ -843,14 +1077,26 @@ def plan_off(*, cwd: Path | str | None = None, user: bool = True) -> Plan:
     skills_path = settings_path.parent / 'skills'
     was = str(config.get('guard_enforce', 'off'))
     ours = bool(changes) or was != 'off'
+    # An unreadable settings file reads as empty, so nothing would be removed from
+    # it while the record of what `on` set there was thrown away.
+    bad = next((p for p in (settings_path, config_path) if not _parses(p)), None)
+    left = [f'left alone, because `on` did not write it, though it runs adder: {c}'
+            for c in guard.commands(after) if _is_ours(c)]
     return Plan(settings_path=settings_path, config_path=config_path,
-                hook_changes=changes, agents_path=agents_path, level='off',
+                blocked=f'{bad} exists but is not valid JSON; fix it first' if bad else '',
+                warnings=left,
+                hook_changes=changes, setting_changes=removed,
+                agents_path=agents_path, level='off',
                 skills_path=skills_path,
                 skill_removes=skill_removals(skills_path) if ours else [],
                 agent_removes=agent_removals(agents_path) if ours else [],
                 plugin=plugin_enabled(base),
                 was_level=was,
-                settings_after=after, config_after={**config, 'guard_enforce': 'off'},
+                settings_after=after,
+                config_after={**{k: v for k, v in config.items() if k != RECORD},
+                              'guard_enforce': 'off',
+                              **({PAUSE_KEY: False} if config.get(PAUSE_KEY) else {}),
+                              **({CHECKS_KEY: {}} if config.get(CHECKS_KEY) else {})},
                 config_before=config, user=user)
 
 
@@ -902,18 +1148,29 @@ def apply(p: Plan) -> list[str]:
     if p.blocked:
         raise ValueError(p.blocked)
     done: list[str] = []
-    if p.hook_changes:
+    recorded = p.config_after.get(RECORD) != p.config_before.get(RECORD)
+
+    def write_config() -> None:
+        if p.config_changes or recorded:
+            _write(p.config_path, p.config_after, backup_first=p.level != 'off')
+            done.append(f'{p.config_path}: {", ".join(p.config_changes) or RECORD}')
+
+    # The record of what `on` set goes down before the settings it describes,
+    # and is dropped only after they are gone: a failure between the two must
+    # not leave a setting `off` no longer knows is ours.
+    if p.level != 'off':
+        write_config()
+    if p.hook_changes or p.setting_changes:
         _write(p.settings_path, p.settings_after, backup_first=p.level != 'off')
-        done.append(f'{p.settings_path}: {len(p.hook_changes)} hook(s)')
-    if p.config_changes:
-        _write(p.config_path, p.config_after, backup_first=p.level != 'off')
-        done.append(f'{p.config_path}: {", ".join(p.config_changes)}')
+        what = ([f'{len(p.hook_changes)} hook(s)'] if p.hook_changes else []) \
+            + list(p.setting_changes)
+        done.append(f'{p.settings_path}: {", ".join(what)}')
+    if p.level == 'off':
+        write_config()
     if p.agent_writes:
         p.agents_path.mkdir(parents=True, exist_ok=True)
         for name in p.agent_writes:
-            src = agents_dir(p.repo) / name
-            (p.agents_path / name).write_text(
-                src.read_text(encoding='utf-8'), encoding='utf-8')
+            (p.agents_path / name).write_text(agent_text(name, p.repo), encoding='utf-8')
         done.append(f'{p.agents_path}: {len(p.agent_writes)} agent(s)')
     for name in p.skill_writes:
         src_name = next(k for k, v in SKILLS.items() if v == name)
@@ -963,6 +1220,7 @@ class Status:
     model_calls: int
     model_age_s: float
     plugin: bool = False
+    checks: dict[str, tuple[str, str]] = field(default_factory=dict)
 
     @property
     def realised(self) -> float:
@@ -985,20 +1243,15 @@ def status(*, cwd: Path | str | None = None) -> Status:
     cfg = guard.Settings.resolve(cwd=cwd)
     led = guard.ledger(cfg.state_path)
     present, missing = [], []
-    declared = ''
-    for path in guard.settings_files(cwd):
-        try:
-            declared += json.dumps(_read_json(path))
-        except (TypeError, ValueError):
-            continue
+    declared = [c for path in guard.settings_files(cwd)
+                for c in guard.commands(_read_json(path))]
     plugin = plugin_enabled(cwd)
     for h in HOOKS:
         # Matched through `_is_ours`, not on the script name: the command form
         # changed twice, and a status that only knows the oldest one reports a
         # working install as absent -- which reads as "nothing is preventing
         # spend" while something is. The plugin's hooks.json declares all three.
-        (present if (plugin or h['script'] in declared or h['module'] in declared
-                     or f"hook {h['name']}" in declared)
+        (present if plugin or any(_is_ours(c, h) for c in declared)
          else missing).append(str(h['script']))
     try:
         up = guard.uptake()
@@ -1011,7 +1264,17 @@ def status(*, cwd: Path | str | None = None) -> Status:
         calls, age = sizes.calls, sizes.age_s
     except Exception:
         calls, age = 0, float('inf')
-    return Status(installed=guard.installed_in(cwd), level=cfg.enforce,
+    from adder.decide.hooks.worker_check import checks
+
+    checked = checks()
+    for h in CHECK_HOOKS if checked else ():
+        # By event: the two run one script, and the half that tells the model its
+        # work is checked must not pass for the half that checks it.
+        there = plugin or any(_is_ours(c, h) for path in guard.settings_files(cwd)
+                    if isinstance(hooks := _read_json(path).get('hooks'), dict)
+                    for c in guard.commands({'hooks': {h['event']: hooks.get(h['event'])}}))
+        (present if there else missing).append(f"{h['script']} ({h['event']})")
+    return Status(checks=checked,installed=guard.installed_in(cwd), level=cfg.enforce,
                   hooks_present=present, hooks_missing=missing,
                   sessions=int(led.get('sessions') or 0),
                   fires=int(led.get('fires') or 0),
@@ -1042,6 +1305,11 @@ def _render_plan(p: Plan, *, off: bool = False) -> list[str]:
     else:
         out.append(f'    (hooks already {"absent" if off else "installed"} in '
                    f'{p.settings_path})')
+    if p.setting_changes:
+        out.append('')
+        for k, v in p.setting_changes.items():
+            out.append(f'    {"remove" if off else "set":<6} {k}: {v}')
+        out.append(f'    in     {p.settings_path}')
     out.append('')
     if p.config_changes:
         for c in p.config_changes:
@@ -1078,13 +1346,32 @@ def _render_plan(p: Plan, *, off: bool = False) -> list[str]:
         out.append(f'    in     {p.agents_path}')
     if not off:
         out += ['', '  What each hook does:', '']
-        for h in HOOKS:
+        for h in (*HOOKS, *(CHECK_HOOKS if p.config_after.get(CHECKS_KEY) else ())):
             out.append(f"    {h['event']:<18}{h['does']}")
         out.append(f"    {'agents':<18}what a delegated step runs on — Explore on "
                    "Haiku, three tiers")
         if p.skill_writes or p.skill_skips:
             out.append(f"    {'skills':<18}the reports, reachable from inside the "
                        "agent: /adder-doctor, /adder-context, /adder")
+        if SUBAGENT_KEY in p.setting_changes:
+            out += [f"    {'subagents':<18}ones that name no model run on "
+                    f"{p.setting_changes[SUBAGENT_KEY].title()}. Before Claude Code",
+                    f"    {'':<18}v2.1.251 this overrides the ones that do name one"]
+        if WINDOW_KEY in p.setting_changes:
+            out += [f"    {'compaction':<18}at about {(WINDOW - 33_000) // 1000}K tokens instead "
+                    'of 367K, so less is re-read',
+                    f"    {'':<18}every turn. `adder auto off` takes it back"]
+        if p.config_after.get(PAUSE_KEY) and p.level != 'shadow':
+            out += [f"    {'pause':<18}after an hour idle, your first prompt to a large "
+                    'conversation is held once,',
+                    f"    {'':<18}with the price of going on and of starting fresh. Send it "
+                    'again to go on']
+        if p.config_after.get(CHECKS_KEY):
+            models = ' or '.join('Sonnet' if w == WORKER_SONNET else 'Haiku'
+                                 for w in _workers(p.config_after[CHECKS_KEY]))
+            out += [f"    {'checked-worker':<18}does code changes on {models}, and cannot finish while "
+                    'your check fails',
+                    f"    {'':<18}(3 tries, then your model takes over). Only as good as your tests"]
         out += ['', kv('refusals', {
             'shadow': 'shadow: none. It records what it would have refused, '
                       'and what the session then did anyway',
@@ -1119,6 +1406,8 @@ def render_status(s: Status) -> str:
         out.append(kv('twice', 'the plugin and settings.json both declare the '
                       'hooks, so each runs twice. `adder auto on` removes the '
                       'settings.json copy'))
+    out += [kv('checked', f'{where}: {command} ({agent})')
+            for where, (command, agent) in s.checks.items()]
     if s.hooks_missing:
         out.append(kv('missing', ', '.join(s.hooks_missing)))
     out.append(kv('size model', f'{s.model_calls:,} calls learned'
@@ -1164,6 +1453,27 @@ def main(argv: list[str] | None = None) -> int:
                     help='refuse nothing: run the whole decision, record what '
                          'it would have refused and how often the session went '
                          'round it. `adder guard --shadow` reads it back')
+    subs = ap.add_mutually_exclusive_group()
+    for model, more in (('sonnet', 'Cheaper, and less capable'),
+                        ('haiku', 'Cheapest, and least capable: their work is not checked')):
+        subs.add_argument(f'--{model}-subagents', dest='subagents', action='store_const',
+                          const=model, default='',
+                          help=f'run subagents that name no model on {model.title()} instead '
+                               f'of the session\'s model. {more}')
+    ap.add_argument('--compact-sooner', action='store_true',
+                    help=f'compact a conversation near {WINDOW // 1000}K tokens instead of '
+                         '400K. Cheaper, and a compaction can drop detail')
+    ap.add_argument('--pause-cold', action='store_true',
+                    help='when a large conversation has sat idle until its cache expired, '
+                         'hold your next prompt once and say what starting fresh would save')
+    ap.add_argument('--check', metavar='COMMAND', default='',
+                    help='let a cheaper worker do code changes in this project, and run COMMAND '
+                         '(your tests) before it may finish. Try the command first: it has '
+                         'to pass now. It runs without PYTHONPATH')
+    ap.add_argument('--worker', choices=('haiku', 'sonnet'),
+                    help='with --check, the model the worker runs on (default: haiku, or what this '
+                         'project had). Sonnet costs '
+                         'more and misses less that your tests do not catch')
     ap.add_argument('--user', action='store_true', default=True,
                     help='write to ~/.claude (the default)')
     ap.add_argument('--project', dest='user', action='store_false',
@@ -1182,7 +1492,7 @@ def main(argv: list[str] | None = None) -> int:
         s = status()
         if a.json:
             print(json.dumps({'installed': [str(p) for p in s.installed],
-                              'plugin': s.plugin, 'level': s.level, 'active': s.active,
+                              'plugin': s.plugin, 'checks': s.checks, 'level': s.level, 'active': s.active,
                               'hooks_missing': s.hooks_missing,
                               'sessions': s.sessions, 'fires': s.fires,
                               'prevented': round(s.prevented, 4),
@@ -1220,13 +1530,24 @@ def main(argv: list[str] | None = None) -> int:
                           'guard_min_cost': pick.min_cost}
             print(f'\n  Best on your data: floor {pick.min_tokens:,} tok, gate '
                   f'${pick.min_cost:.2f}.')
+    if a.worker and not a.check:
+        print('adder auto: --worker says who --check hands work to, so it needs --check COMMAND',
+              file=sys.stderr)
+        return 2
+    if a.shadow and (a.subagents or a.compact_sooner or a.pause_cold or a.check):
+        print('  --shadow changes nothing about how a session runs, and '
+              '--sonnet-subagents, --haiku-subagents, --compact-sooner, --pause-cold and '
+              '--check do.', file=sys.stderr)
+        return 2
     if a.shadow and a.full:
         print('  --shadow and --full are different answers to the same '
               'question. --shadow refuses nothing.', file=sys.stderr)
         return 2
     level = 'shadow' if a.shadow else ('full' if a.full else 'certain')
     p = (plan_off(user=a.user) if off else
-         plan(level=level, user=a.user, thresholds=thresholds))
+         plan(level=level, user=a.user, thresholds=thresholds,
+              subagents=a.subagents, compact=a.compact_sooner,
+              pause=a.pause_cold, check=a.check, worker=a.worker or ''))
     print('\n'.join(_render_plan(p, off=off)))
     if p.blocked:
         print(f'\n  ! {p.blocked}\n', file=sys.stderr)

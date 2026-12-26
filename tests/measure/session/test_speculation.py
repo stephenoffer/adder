@@ -70,6 +70,89 @@ class TestPhase:
         assert spec.phase_of("Bash", "ls -la adder/") == spec.EXPLORE
         assert spec.phase_of("Bash", "git status") == spec.EXPLORE
 
+    @pytest.mark.parametrize(("command", "phase"), [
+        ("cd /src/latest-build && grep -rn x .", spec.EXPLORE),
+        ("cat tests/test_a.py", spec.EXPLORE),
+        ("cd repo && make check", spec.VALIDATE),
+        ("npm run test:unit", spec.VALIDATE),
+        ("python3 scripts/deploy.py", spec.OTHER),
+        ("git commit -m 'test the build'", spec.OTHER),
+        ("sed -i s/a/b/ x.py", spec.OTHER),
+        ("sed -i.bak s/a/b/ x.py", spec.OTHER),
+        ("cat > a.py <<EOF\nx\nEOF", spec.OTHER),
+        ("ls 2>/dev/null", spec.EXPLORE),
+        ("grep -i foo src/a.py", spec.EXPLORE),
+        ("git -C /r status", spec.EXPLORE),
+        ("npm install eslint", spec.OTHER),
+        ("uv add pytest", spec.OTHER),
+        ("uv run pytest", spec.VALIDATE),
+        ("python3.11 -m pytest -q", spec.VALIDATE),
+        ("timeout 60 pytest", spec.VALIDATE),
+        ("uvx ruff check .", spec.VALIDATE),
+        ("(cd x && pytest)", spec.VALIDATE),
+        ("npm t", spec.VALIDATE),
+        ("./gradlew clean test", spec.VALIDATE),
+        ("mvn -q verify", spec.VALIDATE),
+        ("dotnet test", spec.VALIDATE),
+        ("cargo clippy", spec.VALIDATE),
+        ("python3 deploy.py --env test", spec.OTHER),
+        ("python3 -m pip install pytest", spec.OTHER),
+        ("make -C build clean", spec.OTHER),
+        ("python3 -c \"print('run test now')\"", spec.OTHER),
+        ("cat a > out.py 2>/dev/null", spec.OTHER),
+        ("cat a 1>out.py", spec.OTHER),
+        ("cat a > /dev/null 2>&1", spec.EXPLORE),
+        ("cat a >> /dev/null", spec.EXPLORE),
+        ("cat a>b", spec.OTHER),
+        ("grep 'a > b' f", spec.EXPLORE),
+        ("awk '$3 > 5' f", spec.EXPLORE),
+        ("find . -exec grep foo {} +", spec.EXPLORE),
+        ("find . -exec rm {} +", spec.OTHER),
+        ("sed -Ei s/a/b/ x", spec.OTHER),
+        ("sed -n 1,5p x", spec.EXPLORE),
+        ("git branch new", spec.OTHER),
+        ("git branch -a", spec.EXPLORE),
+        ("git branch --merged main", spec.EXPLORE),
+        ("git branch --list 'a*'", spec.EXPLORE),
+        ("cat file1>out", spec.OTHER),
+        ("ls x 2>err", spec.EXPLORE),
+        ("yarn jest", spec.VALIDATE),
+        ("pnpm exec jest", spec.VALIDATE),
+        ("uv run --extra dev pytest", spec.VALIDATE),
+        ("coverage run -m pytest", spec.VALIDATE),
+        ("coverage run --source x -m pytest", spec.VALIDATE),
+        ("git branch -r --sort=-committerdate", spec.EXPLORE),
+        ("node --test", spec.VALIDATE),
+        ("node app.js --test", spec.OTHER),
+        ("timeout -k 5 -s KILL 60 pytest", spec.VALIDATE),
+        ("timeout --signal KILL 60 pytest", spec.VALIDATE),
+        ("timeout 5 ls", spec.EXPLORE),
+        ("uv run cat a.py > b.py", spec.OTHER),
+        ("timeout 5", spec.OTHER),
+        ("git branch -d --merged", spec.OTHER),
+        ("python3 -B -m pytest", spec.VALIDATE),
+        ("python -W error -m pytest", spec.VALIDATE),
+        ("python deploy.py -m pytest", spec.OTHER),
+        ("npm --prefix web test", spec.VALIDATE),
+        ("uv run --with x pytest", spec.VALIDATE),
+        ("cargo +nightly test", spec.VALIDATE),
+        ("python3", spec.OTHER),
+        ("timeout 60 .venv/bin/python -m pytest -q | tail -3", spec.VALIDATE),
+        ("timeout 60 env X=1 pytest", spec.VALIDATE),
+        ("timeout -s KILL 60 pytest", spec.VALIDATE),
+        ("python3 tests/test_foo.py", spec.VALIDATE),
+        ("python3 latest_foo.py", spec.OTHER),
+        (" ".join(map(str, range(1, 2000))), spec.OTHER),
+        ("timeout " * 2000, spec.OTHER),
+        ("find . -name x -delete", spec.OTHER),
+        ("git branch -D old", spec.OTHER),
+        ("git", spec.OTHER),
+        ("sed --in-place s/a/b/ x", spec.OTHER),
+    ])
+    def test_a_word_in_a_path_is_not_a_test_run(self, command, phase):
+        """`test` anywhere in the text made 67% of one history validation. It was 4%."""
+        assert spec.phase_of("Bash", command) == phase
+
     def test_an_unknown_tool_is_exploration_not_a_crash(self):
         assert spec.phase_of("SomeNewTool", "x") == spec.EXPLORE
 
@@ -192,6 +275,36 @@ class TestRedundancy:
         rep = spec.redundancy(spec.scan(write_jsonl(recs)))
         assert "big.log" in rep.worst[0][0]
 
+    def test_a_different_answer_is_not_a_duplicate(self, write_jsonl):
+        """The tests run again after an edit: the same question, and not a waste."""
+        t = [("Bash", {"command": "pytest -q"})]
+        recs = [r for i, size in ((1, 400), (2, 800), (3, 800))
+                for r in (_assistant(i, t), _results(i, t, size=size))]
+        rep = spec.redundancy(spec.scan(write_jsonl(recs)))
+        assert (rep.repeats, rep.same) == (2, 1)
+        assert rep.repeat_tokens == spec.scan(write_jsonl(recs)).probes[2].result_tokens
+
+    def test_edits_and_searches_of_one_file_are_different_questions(self, write_jsonl):
+        """Six edits that each said "updated" were priced as six of the same."""
+        calls = [("Edit", {"file_path": "a.py", "old_string": f"{i}"}) for i in range(3)]
+        calls += [("Grep", {"path": "a.py", "pattern": f"{i}"}) for i in range(3)]
+        recs = [r for i, c in enumerate(calls, 1) for r in (_assistant(i, [c]), _results(i, [c]))]
+        assert spec.redundancy(spec.scan(write_jsonl(recs))).repeats == 0
+
+    def test_a_command_that_cannot_be_printed_does_not_stop_the_report(
+            self, write_jsonl, isolated_home):
+        t = [("Bash", {"command": "echo \ud800 \x1b[31mred"})]
+        recs = [r for i in (1, 2) for r in (_assistant(i, t), _results(i, t))]
+        text = spec.report(write_jsonl(recs))
+        assert "red" in text and "\x1b" not in text
+        text.encode("utf-8")
+
+    def test_commands_that_only_start_alike_are_two(self, write_jsonl):
+        long = "cd /" + "a" * 300 + " && "
+        recs = [r for i, end in ((1, "ls"), (2, "pwd")) for r in (
+            _assistant(i, [("Bash", {"command": long + end})]), _results(i, [0]))]
+        assert spec.redundancy(spec.scan(write_jsonl(recs))).repeats == 0
+
     def test_probes_with_no_target_are_not_counted_as_repeats(self, write_jsonl):
         tools = [("Read", {})]
         recs = [r for i in (1, 2) for r in (_assistant(i, tools), _results(i, tools))]
@@ -258,17 +371,19 @@ class TestSteerability:
     def test_a_steer_that_collapses_the_search_is_measured(self, write_jsonl):
         recs = []
         turn = 1
-        for _ in range(6):
+        for k in range(2 * spec.MIN_STEERED):
+            # A session is one observation, so enough of them, with two steers each.
+            s = f"s{k // 2}"
             # Busy before: four probes a turn for three turns, then a steer,
             # then one probe a turn.
             for _ in range(3):
                 wide = [("Read", {"file_path": f"{turn}-{k}.py"}) for k in range(4)]
-                recs += [_assistant(turn, wide), _results(turn, wide)]
+                recs += [_assistant(turn, wide, session=s), _results(turn, wide, session=s)]
                 turn += 1
-            recs.append(_human(turn))
+            recs.append(_human(turn, session=s))
             for _ in range(3):
                 one = [("Read", {"file_path": f"{turn}.py"})]
-                recs += [_assistant(turn, one), _results(turn, one)]
+                recs += [_assistant(turn, one, session=s), _results(turn, one, session=s)]
                 turn += 1
         st = spec.steerability(spec.scan(write_jsonl(recs)))
         assert st.measured
@@ -279,6 +394,96 @@ class TestSteerability:
         t = [("Read", {"file_path": "a.py"})]
         recs = [_assistant(1, t), _results(1, t), _human(2)]
         assert not spec.steerability(spec.scan(write_jsonl(recs))).measured
+
+    @pytest.mark.parametrize("last", [[], [("Read", {"file_path": "a.py"})]])
+    def test_a_prompt_after_the_agent_finished_is_not_a_steer(self, write_jsonl, last):
+        """What follows one is always busier, so counting it hid any effect."""
+        t = [("Read", {"file_path": "a.py"})]
+        recs = [_human(0)] + [_assistant(i, t) for i in (1, 2)] + [_assistant(3, last)]
+        recs += [_human(3)] + [_assistant(i, t) for i in range(4, 12)]
+        assert spec.steerability(spec.scan(write_jsonl(recs))).n == len(last)
+
+    def test_a_steer_that_does_nothing_measures_nothing(self):
+        """The turn before had to be busy and the one after did not, so random calls
+        came out as a steer cutting them, with an interval clear of zero."""
+        import random
+
+        rnd = random.Random(7)
+        sc = spec.Scan()
+        for k in range(40):
+            s = f"s{k}"
+            sc.main_turns[s] = list(range(1, 201))
+            busy = [i for i in sc.main_turns[s] if rnd.random() < 0.5]
+            sc.probes += [spec.Probe(s, "Read", "a", spec.EXPLORE, i, False) for i in busy]
+            sc.steers[s] = [i for i in range(10, 190, 12) if i in busy]
+        st = spec.steerability(sc)
+        assert st.n > 200 and st.usual > 0.1
+        assert st.ci[0] < 0 < st.ci[1]
+
+    def test_a_session_that_speeds_up_is_not_an_effect(self):
+        """A steer late in a session was set against its slow start."""
+        # One call a turn, then one more each turn from 151 on, steer or no steer.
+        sc = spec.Scan(main_turns={"s": list(range(1, 201))}, steers={"s": [180]})
+        sc.probes = [spec.Probe("s", "Read", "a", spec.EXPLORE, i, False)
+                     for i in range(1, 201) for _ in range(max(1, i - 149))]
+        st = spec.steerability(sc)
+        assert (st.n, st.usual, st.net) == (1, -3, 0)
+
+    def test_one_session_is_not_enough(self):
+        """Its steers share one comparison, so eight of them are not eight findings."""
+        sc = spec.Scan(main_turns={"s": list(range(1, 101))}, steers={"s": list(range(10, 90, 10))})
+        sc.probes = [spec.Probe("s", "Read", "a", spec.EXPLORE, i, False) for i in range(1, 101)]
+        st = spec.steerability(sc)
+        assert (st.n, st.sessions, st.measured) == (8, 1, False)
+
+    def test_the_comparison_leaves_out_gaps_beside_a_steer(self):
+        """They hold some of its effect, and would hide it."""
+        sc = spec.Scan(main_turns={"s": list(range(1, 41))}, steers={"s": [20]})
+        sc.probes = [spec.Probe("s", "Read", "a", spec.EXPLORE, i, False)
+                     for i in range(1, 41) for _ in range(4 if i <= 20 else 1)]
+        st = spec.steerability(sc)
+        assert (st.n, st.before, st.after) == (1, 4, 1)
+        # The gaps three turns away are clear of it, and the rest are flat.
+        assert st.usual == 0
+
+    def test_a_subagents_turns_are_not_the_conversations(self, write_jsonl):
+        t = [("Read", {"file_path": "a.py"})]
+        recs = [_assistant(i, t, sidechain=i % 2 == 0) for i in range(1, 9)]
+        assert spec.scan(write_jsonl(recs)).main_turns["s"] == [1, 3, 5, 7]
+
+    @pytest.mark.parametrize(("origin", "twice", "steers"), [
+        ("human", False, 1), ("human", True, 1), ("peer", False, 0), (None, False, 0)])
+    def test_a_message_typed_mid_run_is_a_steer(self, write_jsonl, origin, twice, steers):
+        rec = {"type": "attachment", "sessionId": "s", "uuid": "q", "entrypoint": "cli",
+               "attachment": {"type": "queued_command", "commandMode": "prompt",
+                              "prompt": "use the parser", "source_uuid": "u",
+                              **({"origin": {"kind": origin}} if origin else {})}}
+        # Sent again as a `user` record, it is still one message.
+        again = {**_human(1), "uuid": "u"} if twice else {"type": "user"}
+        root = write_jsonl([_assistant(1, [("Read", {"file_path": "a.py"})]), rec, again])
+        assert len(spec.scan(root).steers["s"]) == steers
+
+    def test_messages_in_one_gap_are_one_steer(self, write_jsonl):
+        t = [("Read", {"file_path": "a.py"})]
+        recs = [_assistant(i, t) for i in (1, 2, 3)] + [_human(3)] * 5
+        recs += [_assistant(i, t) for i in range(4, 12)]
+        assert spec.steerability(spec.scan(write_jsonl(recs))).n == 1
+
+    def test_the_words_match_the_interval(self, write_jsonl, monkeypatch, isolated_home):
+        """It said the interval spanned zero beside [-0.50, -0.42]."""
+        root = write_jsonl([_assistant(1, [("Read", {"file_path": "a.py"})])])
+        for ci, said in (((-0.5, -0.4), "more calls after"), ((-0.1, 0.1), "spans zero"),
+                         ((0.4, 0.5), "collapses the search")):
+            monkeypatch.setattr(spec, "steerability",
+                                lambda sc, _ci=ci: spec.Steer(1.0, 1.0, sessions=spec.MIN_STEERED, ci=_ci))
+            text = " ".join(spec.report(root).split())
+            assert [w for w in ("more calls after", "spans zero", "collapses the search")
+                    if w in text] == [said]
+
+    def test_a_scripted_prompt_is_not_a_steer(self, write_jsonl):
+        rec = {**_human(2), "entrypoint": "sdk-py"}
+        root = write_jsonl([_assistant(1, [("Read", {"file_path": "a.py"})]), rec])
+        assert not spec.scan(root).steers
 
     def test_no_steers_at_all(self):
         st = spec.steerability(spec.Scan())
@@ -475,3 +680,21 @@ class TestAResumedSessionIsNotMoreProbes:
         d = write_jsonl([use], name="a.jsonl")
         write_jsonl([res], name="b.jsonl", into=d)
         assert scan(d).result_tokens == 100
+
+
+def test_messages_nobody_signed_are_counted_as_left_out(write_jsonl, isolated_home):
+    def queued(uid, source, **a):
+        return {"type": "attachment", "sessionId": "s", "uuid": uid, "entrypoint": "cli",
+                "attachment": {"type": "queued_command", "commandMode": "prompt",
+                               "prompt": "go on", "source_uuid": source, **a}}
+
+    call = {"type": "assistant", "sessionId": "s", "message": {
+        "id": "m", "model": "claude-opus-5", "content": [
+            {"type": "tool_use", "id": "t", "name": "Read", "input": {"file_path": "a"}}]}}
+    scripted = {"type": "user", "sessionId": "s", "uuid": "u3", "entrypoint": "sdk-py",
+                "message": {"content": "go on"}}
+    root = write_jsonl([call, queued("a", "u1"), queued("b", "u1"), queued("d", "u3"), scripted,
+                        queued("c", "u2", origin={"kind": "human"})])
+    assert spec.scan(root).unsaid == 1
+    assert "Left out: 1 message sent mid-run" in spec.report(root)
+    assert spec.to_json(root)["steerability"]["messages_of_unknown_sender"] == 1

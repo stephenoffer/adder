@@ -15,6 +15,8 @@ from adder.decide.route.select import (
     UNUSABLE_GIVEN_LOSS,
     UNUSABLE_RANGE,
     Need,
+    UnpricedEntryError,
+    _cache_rates,
     blend_p_fail,
     calibrate_unusable_given_loss,
     combos,
@@ -24,9 +26,10 @@ from adder.decide.route.select import (
     rank,
     ratings_overlap,
     sensitivity,
+    verbosity,
     win_probability,
 )
-from adder.pricing.catalog import Catalog, Entry
+from adder.pricing.catalog import AgentScore, Catalog, Entry
 
 OPUS = Entry(key="claude-opus-5", id="anthropic/claude-opus-5", org="Anthropic",
              license="Proprietary", inp=5.0, out=25.0, cache_read=0.5,
@@ -101,6 +104,7 @@ class TestCosting:
         assert c.best == c.delegated and c.placement == "delegate"
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestRanking:
     def test_unrated_models_are_excluded_by_default(self):
         """The cheapest thing in the catalog is usually the least known thing."""
@@ -169,6 +173,7 @@ class TestRanking:
             rank(Need(reference="does-not-exist"), cat=CAT)
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestCombinations:
     def test_a_cascade_costs_the_cheap_run_plus_the_escalations(self):
         need = Need(est_read_tokens=40_000, remaining_turns=100)
@@ -214,6 +219,7 @@ class TestCombinations:
         assert any(c.shape == "single" and c.models == [OPUS.id] for c in plans)
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestBlendedFailureRate:
     """Measured tier history and the arena gap are different questions.
 
@@ -267,6 +273,7 @@ OPUS_CI = Entry(key="claude-opus-5", id="anthropic/claude-opus-5", org="Anthropi
                 elo_hi={"webdev": 1701.0}, verified=True, modalities=("text", "image"))
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestConfidenceIntervals:
     """A 17-point lead between two overlapping intervals is not a lead.
 
@@ -308,6 +315,7 @@ class TestConfidenceIntervals:
         assert any("cannot separate" in r for r in pick.reasons)
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestEffortVariantDisclosure:
     def test_a_rating_earned_at_max_effort_is_flagged_against_default_pricing(self):
         """The arena ranks efforts separately; the price table has one price."""
@@ -385,6 +393,7 @@ class TestResidencyPlumbing:
         assert both.carry == pytest.approx(neither.carry * (100 / 200) * 2.0)
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestPanelHonesty:
     def test_the_panel_shape_does_not_invent_a_quality_number(self):
         """Best-of-N needs independent failures. Runs of one model are not."""
@@ -446,6 +455,7 @@ class TestCalibratingThePrior:
         assert high > low
 
 
+@pytest.mark.usefixtures("pinned_ladder")
 class TestSensitivityToTheUnmeasuredPrior:
     """The useful question about an invented constant is whether it matters."""
 
@@ -532,3 +542,186 @@ class TestAnUnknownContextWindowIsNotAPass:
                    inline_feasible=False, delegate_feasible=False)
         assert c.best == float("inf")
         assert not c.usable
+
+
+class TestAnUnratedReference:
+    """The arena lags a launch; the bar must not vanish while it does."""
+
+    NEW = Entry(key="claude-opus-5.6", id="claude-opus-5-6", org="Anthropic",
+                license="Proprietary", inp=4.0, out=20.0, cache_read=0.2, cache_write=5.0,
+                context=1_000_000, params=("tools", "reasoning"), verified=True)
+    OLD = Entry(key="claude-opus-5", id="claude-opus-5", org="Anthropic",
+                license="Proprietary", inp=5.0, out=25.0, cache_read=0.5, cache_write=6.25,
+                context=1_000_000, params=("tools", "reasoning"), verified=True,
+                elo={"webdev": 1690.0})
+    WEAK = Entry(key="weak", id="v/weak", org="V", license="MIT", inp=0.1, out=0.4,
+                 context=1_000_000, params=("tools",), elo={"webdev": 1200.0})
+
+    def _need(self):
+        return Need(reference="claude-opus-5-6", session_model="claude-opus-5-6")
+
+    def test_the_floor_comes_from_the_rated_predecessor(self):
+        got = rank(self._need(), cat=Catalog([self.NEW, self.OLD, self.WEAK]))
+        assert [p.entry.id for p in got] == ["claude-opus-5"]
+        assert any("no arena rating yet" in w for w in got[0].warnings)
+
+    def test_a_rated_reference_borrows_nothing(self):
+        need = Need(reference="claude-opus-5", session_model="claude-opus-5")
+        got = rank(need, cat=Catalog([self.OLD]))
+        assert not any("no arena rating" in w for p in got for w in p.warnings)
+
+
+class TestOutputPerTask:
+    """Two models at one price per token do not cost the same per task."""
+
+    def _scored(self, e, out):
+        return replace(e, agent=AgentScore(0.1, 0.0, 0.2, out))
+
+    def test_a_wordier_model_is_charged_for_the_words(self):
+        need = Need(est_out_tokens=1_000, context_tokens=50_000)
+        base = self._scored(OPUS, 40_000)
+        terse, wordy = self._scored(OSS, 40_000), self._scored(OSS, 160_000)
+        extra = (cost_of(wordy, need, session=base).inline
+                 - cost_of(terse, need, session=base).inline)
+        assert extra >= 3_000 * OSS.out / 1e6
+
+    def test_an_unmeasured_model_is_taken_at_one(self):
+        assert verbosity(OSS, self._scored(OPUS, 40_000)) == 1.0
+        assert verbosity(self._scored(OSS, 20_000), self._scored(OPUS, 40_000)) == 0.5
+
+
+def test_a_rating_from_another_board_is_not_a_rating():
+    """1,550 on `text` and 1,690 on `webdev` can be the same model."""
+    text = replace(OSS, key="t", id="v/t", elo={"text": 1550.0})
+    picks = rank(Need(reference="claude-opus-5", session_model="claude-opus-5"),
+                 cat=Catalog([OPUS, OSS, text]))
+    assert "v/t" not in {p.entry.id for p in picks}
+
+
+# An unpriced model has no cache rates, and zero is not a stand-in for them.
+#
+# `Entry` keeps prices Optional so that "nobody published a price" and "this model
+# is free" stay apart, and this module's docstring is explicit about the stakes:
+# "a missing cache read rate is the difference between a real saving and a
+# fantasy". `_cache_rates` answered a missing input price with `(0.0, 0.0)`.
+#
+# The candidates are filtered `priced_only`, so the exposure was the *session*
+# model -- the one every delegated summary is carried at, and therefore the one
+# that sets the dominant term. With an unpriced session model a delegated cost
+# came out at $0.05 against a true $8.07: a 175x understatement, in the direction
+# that recommends delegating.
+CANDIDATE = Entry(key="c", id="c", org="X", inp=1.0, out=5.0,
+                  context=1_000_000, params=("tools",))
+PRICED_SESSION = Entry(key="s", id="s", inp=5.0, out=25.0, context=1_000_000)
+UNPRICED = Entry(key="mystery", id="mystery", context=1_000_000)
+NEED = Need(context_tokens=500_000, remaining_turns=400, est_read_tokens=40_000)
+
+
+class TestCacheRatesRefuseToInventAPrice:
+    def test_an_unpriced_entry_raises(self):
+        with pytest.raises(UnpricedEntryError):
+            _cache_rates(UNPRICED)
+
+    def test_the_message_names_the_model(self):
+        with pytest.raises(UnpricedEntryError, match="mystery"):
+            _cache_rates(UNPRICED)
+
+    def test_a_priced_entry_still_returns_rates(self):
+        read, write, assumed = _cache_rates(CANDIDATE)
+        assert read > 0 and write > 0 and assumed
+
+
+class TestAnUnpricedSessionModelIsRefused:
+    def test_cost_of_raises_rather_than_carrying_for_free(self):
+        with pytest.raises(UnpricedEntryError):
+            cost_of(CANDIDATE, NEED, session=UNPRICED)
+
+    def test_a_priced_session_still_prices(self):
+        got = cost_of(CANDIDATE, NEED, session=PRICED_SESSION)
+        assert got.delegated > 0
+
+    def test_the_carry_term_is_the_dominant_one(self):
+        """Guards the premise: if the summary carry were small, none of this
+        would matter."""
+        got = cost_of(CANDIDATE, NEED, session=PRICED_SESSION)
+        sub_only = (NEED.est_read_tokens * CANDIDATE.inp
+                    + NEED.est_out_tokens * CANDIDATE.out) / 1_000_000
+        assert got.delegated > 10 * sub_only
+
+
+class TestTheCliReportsItAsAUserError:
+    def test_an_unpriced_session_model_exits_two(self, capsys):
+        from adder.decide.route import select
+        assert select.main(["x", "--session-model", "openrouter/auto",
+                            "--limit", "1"]) == 2
+
+    def test_an_unknown_session_model_exits_two(self, capsys):
+        from adder.decide.route import select
+        assert select.main(["x", "--session-model", "not-a-model",
+                            "--limit", "1"]) == 2
+        assert "not in the catalog" in capsys.readouterr().err
+
+    def test_an_unknown_reference_exits_two_rather_than_raising(self, capsys):
+        """The default reference is the session model, so a model newer than
+        the snapshot reached `rank` and ended in a KeyError traceback."""
+        from adder.decide.route import select
+        assert select.main(["x", "--reference", "not-a-model",
+                            "--session-model", "claude-opus-5", "--limit", "1"]) == 2
+        err = capsys.readouterr().err
+        assert "reference model" in err and "Traceback" not in err
+
+
+class TestAHarnessWithNoSubagentsIsNotOfferedOne:
+    """`harness.supports_subagents` was declared load-bearing and never read.
+
+    Its own module says why it exists: "Without this the dominant lever in this
+    repo -- delegation -- is not available, and a report that recommends it
+    anyway is recommending a feature the user does not have." Nothing outside
+    `harness.py` consulted the field, so an aider user -- one conversation, no
+    subagent to hand work to -- was quoted a delegated placement and an 8x
+    saving against an inline one, for a placement that does not exist.
+    """
+
+    ENTRY = Entry(key="c", id="c", org="Anthropic", inp=5.0, out=25.0,
+                  context=1_000_000, params=("tools",))
+
+    def _need(self, harness):
+        return Need(context_tokens=300_000, remaining_turns=400,
+                    est_read_tokens=80_000, harness=harness,
+                    session_model="c", reference="c")
+
+    def test_claude_code_can_still_delegate(self):
+        c = cost_of(self.ENTRY, self._need("claude-code"), session=self.ENTRY)
+        assert c.delegate_feasible
+        assert c.placement == "delegate"
+
+    def test_aider_cannot(self):
+        c = cost_of(self.ENTRY, self._need("aider"), session=self.ENTRY)
+        assert not c.delegate_feasible
+
+    def test_so_it_is_priced_inline(self):
+        c = cost_of(self.ENTRY, self._need("aider"), session=self.ENTRY)
+        assert c.placement == "inline"
+        assert c.best == c.inline
+
+    def test_the_cheaper_placement_is_not_quoted_when_unavailable(self):
+        """The delegated number is still computed; it just is not the answer."""
+        c = cost_of(self.ENTRY, self._need("aider"), session=self.ENTRY)
+        assert c.delegated < c.inline
+        assert c.best > c.delegated
+
+    def test_the_reason_says_why(self):
+        c = cost_of(self.ENTRY, self._need("aider"), session=self.ENTRY)
+        assert "no subagent" in c.delegate_blocked
+
+    def test_a_model_with_neither_placement_is_not_a_candidate(self):
+        """Aider does not pin the session, so this needs a window too small."""
+        small = Entry(key="tiny", id="tiny", org="X", inp=1.0, out=2.0,
+                      context=1_000, params=("tools",))
+        c = cost_of(small, self._need("aider"), session=self.ENTRY)
+        assert not c.usable
+
+    def test_every_aider_pick_is_inline(self):
+        picks = rank(Need(context_tokens=200_000, remaining_turns=300,
+                          est_read_tokens=40_000, harness="aider"), limit=5)
+        assert picks and all(p.placement == "inline" for p in picks)

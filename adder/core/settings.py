@@ -31,11 +31,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from adder.pricing.prices import CURRENT
 from adder.util.homepath import HomeDefault
 
 _USER = HomeDefault(".claude", "adder.json")
@@ -120,8 +122,8 @@ class Setting:
     # is. A path here is a file the hook *writes* on every Bash call, and a
     # project that set `guard_state` to `~/.zshrc` replaced it with guard JSON;
     # `guard_narrow` turns a refusal into an approval that skips the permission
-    # prompt. `trace_cache` is unpickled, so choosing it is choosing code to
-    # run. None of these is a repository's to decide.
+    # prompt. `trace_cache` is where every report's turns come from, so choosing
+    # it is choosing the figures. None of these is a repository's to decide.
     user_only: bool = False
 
     @property
@@ -139,7 +141,7 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("root", lambda: _default_root(), _as_path,
             "transcript directory every report reads. Unset, it is Claude Code's, "
             "or else whichever of Codex, Gemini CLI or OpenCode has sessions here"),
-    Setting("model", "claude-opus-5", str,
+    Setting("model", CURRENT["opus"], str,
             "model assumed for the session when a report cannot read one. Unset, "
             "it is the model your newest session under `root` ran on"),
     Setting("harness", "claude-code", str,
@@ -242,6 +244,11 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("warn_context", 400_000, int,
             "context size in tokens at which the prompt hook warns",
             env="ADDER_WARN_CONTEXT"),
+    # User only: a repository must not be able to hold somebody's prompts.
+    Setting("pause_cold", False, _as_bool,
+            "hold the first prompt, once, after a large conversation's cache has "
+            "expired, and price going on against starting fresh",
+            env="ADDER_PAUSE_COLD", user_only=True),
     Setting("catalog_max_age_days", 21.0, float,
             "age past which the model catalog is reported as stale"),
     Setting("log", _home(".claude", "adder-outcomes.jsonl"), _as_path,
@@ -533,12 +540,40 @@ def configured_path(name: str, fallback: Path) -> Path:
     return Path(str(r.value)) if r.overridden else fallback
 
 
+def auto_compact_window(model: str = "") -> int:
+    """The compaction window chosen on this machine for `model`, or 0 for none.
+
+    `adder auto on --compact-sooner` sets one, and the guard went on pricing reads
+    as if they stayed until 367K. In Claude Code's order: the variable, the size
+    `/autocompact` saved for this model, then the one for every model. The file is
+    Claude Code's, so a mistake in it is not ours to stop on.
+    """
+    def table(v: Any) -> dict[str, Any]:
+        return v if isinstance(v, dict) else {}
+
+    try:
+        theirs = _read_json(Path.home() / ".claude" / "settings.json")
+    except ValueError:
+        theirs = {}
+    key = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+    saved = next((table(v).get("autoCompactWindow")
+                  for k, v in table(theirs.get("modelSettings")).items()
+                  if model and k.partition("[")[0] == model.partition("[")[0]), None)
+    chosen = (os.environ.get(key) or table(theirs.get("env")).get(key) or saved
+              or theirs.get("autoCompactWindow"))
+    found = re.fullmatch(r"(\d+(?:\.\d+)?)([km]?)", str(chosen).strip().lower())
+    if not found:
+        return 0                    # none, "auto", or nothing Claude Code would take
+    size = float(found[1]) * {"": 1, "k": 1_000, "m": 1_000_000}[found[2]]
+    return max(100_000, int(size))  # Claude Code reads anything smaller as this
+
+
 def session_model() -> str:
     """The model to assume for the main conversation when none was read."""
     try:
-        return str(get("model")) or "claude-opus-5"
+        return str(get("model")) or CURRENT["opus"]
     except (KeyError, OSError, ValueError):
-        return "claude-opus-5"
+        return CURRENT["opus"]
 
 
 def sub_model() -> str:
@@ -562,7 +597,7 @@ def sub_model() -> str:
     from adder.core import harness as _harness
 
     derived = _harness.vendor_ladder(_harness.get(harness()))
-    return derived["T0"] if derived else "claude-haiku-4-5"
+    return derived["T0"] if derived else CURRENT["haiku"]
 
 
 def harness() -> str:

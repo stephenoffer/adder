@@ -39,14 +39,24 @@ with the provenance of each answer attached. Two properties are load-bearing:
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, replace
 from datetime import date
 from functools import lru_cache
-from pathlib import Path
 
+from adder.pricing import hosts as _hosts
 from adder.pricing import prices as _p
 from adder.pricing import providers as _prov
-from adder.pricing.catalog import Catalog, Entry, load, normalize_key
+from adder.pricing.catalog import (
+    OVERRIDE,
+    Catalog,
+    Entry,
+    Tier,
+    load,
+    normalize_key,
+    self_hosted,
+    served_name,
+)
 from adder.pricing.providers import Provider
 
 M = 1_000_000.0
@@ -92,8 +102,13 @@ class ModelSpec:
     entry: Entry | None = None          # the catalog record, when there was one
 
     # ---- pricing ------------------------------------------------------
-    def rate(self, on: date | None = None, *, speed: str = "standard"):
+    def rate(self, on: date | None = None, *, speed: str = "standard",
+             prompt: int = 0):
         """Input/output rate as of a date. Only the first-party layer is dated.
+
+        `prompt` is the request's whole prompt in tokens, for the models that
+        bill a long one at a second price list. Like the date, only the
+        first-party layer knows about it.
 
         Catalog prices carry no time dimension -- a scrape is a snapshot, not a
         schedule -- so `on` is honoured where it is known and ignored where it
@@ -101,21 +116,38 @@ class ModelSpec:
         an arbitrary date.
         """
         if self.first_party:
-            return _p.resolve(self.id).rate(on, speed=speed)
+            return _p.resolve(self.id).rate(on, speed=speed, prompt=prompt)
         if speed == "fast":
             raise _p.UnsupportedSpeedError(f"{self.id} has no fast mode")
         if self.inp is None or self.out is None:
             raise UnpricedModelError(
                 f"{self.id} has no published price; a cost computed from it "
                 "would be a guess dressed as a measurement")
-        return _p.Rate(self.inp, self.out)
+        t = self._tier(prompt)
+        return _p.Rate(self.inp if t is None or t.inp is None else t.inp,
+                       self.out if t is None or t.out is None else t.out)
+
+    def _tier(self, prompt: int) -> Tier | None:
+        """The long-prompt price list a catalog model bills this request on."""
+        return self.entry.tier(prompt) if self.entry is not None else None
+
+    def _cache_abs(self, name: str, prompt: int) -> float | None:
+        """A published cache rate at this prompt size.
+
+        A tier that raises the input rate and says nothing about the cache
+        leaves the base cache rate standing: that is the source's own rule for a
+        missing key.
+        """
+        t = self._tier(prompt)
+        got = getattr(t, name) if t is not None else None
+        return got if got is not None else getattr(self, f"{name}_abs")
 
     @property
     def priced(self) -> bool:
         return self.inp is not None and self.out is not None
 
     def cache_read_rate(self, on: date | None = None, *,
-                        speed: str = "standard") -> float:
+                        speed: str = "standard", prompt: int = 0) -> float:
         """USD per million tokens to re-read a cached prefix.
 
         Falls all the way through to the *full input rate* when the provider
@@ -129,9 +161,9 @@ class ModelSpec:
         the fast rate understates a fast-mode session by most of the carry
         term, which on these transcripts is ~76% of the bill.
         """
-        inp = self.rate(on, speed=speed).inp
-        if self.cache_read_abs is not None:
-            return self.cache_read_abs
+        inp = self.rate(on, speed=speed, prompt=prompt).inp
+        if (read := self._cache_abs("cache_read", prompt)) is not None:
+            return read
         mult = self.provider.cache_read_mult
         if self.first_party:
             own = _p.resolve(self.id).cache_read_mult
@@ -141,14 +173,14 @@ class ModelSpec:
         return inp * mult
 
     def cache_write_rate(self, ttl: str | None = None, on: date | None = None,
-                         *, speed: str = "standard") -> float:
+                         *, speed: str = "standard", prompt: int = 0) -> float:
         """USD per million tokens to put a prefix into the cache.
 
         Under automatic caching this equals the input rate: there is no premium
         because there was no decision. Under explicit caching it carries the
         provider's TTL-dependent premium.
         """
-        inp = self.rate(on, speed=speed).inp
+        inp = self.rate(on, speed=speed, prompt=prompt).inp
         if not self.provider.caches:
             return inp
         # An absolute published write rate only describes the provider's
@@ -157,7 +189,7 @@ class ModelSpec:
         # scales with the input rate.
         if (self.cache_write_abs is not None and speed == "standard"
                 and (ttl is None or ttl == self.provider.default_ttl)):
-            return self.cache_write_abs
+            return self._cache_abs("cache_write", prompt)
         return inp * self.provider.write_mult(ttl)
 
     def batch_mult(self) -> float | None:
@@ -225,7 +257,7 @@ def _cache_key() -> tuple:
         os.environ.get("ADDER_CATALOG", ""),
         os.environ.get("ADDER_HOME", ""),
         os.environ.get("ADDER_PROVIDERS", ""),
-        str(Path.cwd()),
+        os.getcwd(),       # not `Path.cwd()`: this is asked once per turn, and that is slower
     )
 
 
@@ -246,6 +278,7 @@ def reset_cache() -> None:
     refresh`, which changes the file underneath a live process.
     """
     _catalog_for.cache_clear()
+    _offers_for.cache_clear()
     _resolve_cached.cache_clear()
     _first_party_cached.cache_clear()
 
@@ -274,15 +307,155 @@ def _from_first_party(model: str) -> ModelSpec | None:
     )
 
 
+@lru_cache(maxsize=8)
+def _offers_for(key: tuple) -> _hosts.Offers:
+    # A pinned catalog replaces every price source, or it would pin nothing.
+    return _hosts.Offers({}) if os.environ.get("ADDER_CATALOG") else _hosts.load_offers()
+
+
+def offers() -> _hosts.Offers:
+    """Per-provider prices, cached on the same key as the catalog."""
+    return _offers_for(_cache_key())
+
+
+def sold_by(provider: str, model: str) -> str | None:
+    """The id to price a model by when a log names its provider, or None."""
+    return _hosts.sold_by(offers(), provider, model)
+
+
+def _from_offer(name: str, offer: Entry, e: Entry | None) -> ModelSpec:
+    """A model at the price of the provider the id names."""
+    # An id that resolves back to this same price. `moonshotai/kimi-k3` would not:
+    # that is the gateway's name for it, at the gateway's price.
+    own = offers().maker(offer.id)
+    mid = offer.id if own is not None and own[0] == name else (
+        f"{_hosts.PROVIDERS.get(name, (name,))[0]}/{offer.id}")
+    claude = _from_first_party(served_name(offer.id))
+    if claude is not None:
+        if (offer.inp, offer.out) == (claude.inp, claude.out):
+            return claude               # list price, and that table is dated
+        # Bedrock's regional endpoints bill 1.1x. Same model, same cache rules.
+        return replace(claude, id=mid, inp=offer.inp, out=offer.out,
+                       cache_read_abs=offer.cache_read, cache_write_abs=offer.cache_write,
+                       verified=False, first_party=False, entry=offer,
+                       source=f"{offer.sources[0]}: {name}", age_days=offer.age_days())
+    org = e.org if e is not None else ""
+    # No cached rate on a provider's own price list means no discount there. The
+    # maker's multiplier would invent one.
+    prov = _prov.for_model(e.id if e else offer.id, org)
+    # The name stays: log readers take the maker's counting convention from it.
+    prov = (_sanity_checked_provider(prov, offer) if offer.cache_read is not None
+            else replace(_prov.UNKNOWN, name=prov.name))
+    write, storage = split_write_and_storage(prov, offer)
+    return ModelSpec(
+        id=mid, org=org, provider=prov, inp=offer.inp, out=offer.out,
+        cache_read_abs=offer.cache_read, cache_write_abs=write, cache_storage_abs=storage,
+        context=offer.context, max_output=offer.max_output, cache_min=prov.cache_min,
+        efforts=prov.efforts if e is not None and e.supports_reasoning else (),
+        source=f"{offer.sources[0]}: {name}", age_days=offer.age_days(), entry=offer)
+
+
+# How a caller asks for a model, on the end of its name.
+_ENDING = re.compile(r"(?:\[\w+\]|-(?:\d{8}|minimal|low|medium|high|xhigh|max|thinking|"
+                     r"instruct|it|preview|chat|latest))$")
+
+
+def _maker(model: str) -> tuple[str, Entry] | None:
+    """The maker's price for a bare name, or for that name and an effort or a date.
+
+    `kimi-k3-high` fell through to the gateway's price for `kimi-k3`. The ending is
+    dropped only while both names are one catalog row: `gpt-3.5-turbo-instruct` is
+    its own model at three times the price.
+    """
+    name = model.strip().lower()
+    row = catalog().get(name)
+    if row is not None and row.id.lower().split("/")[-1] == name:
+        return offers().maker(name)         # listed under this very name
+    while (own := offers().maker(name)) is None:
+        m = _ENDING.search(name)
+        if m is None or catalog().get(name) != row:
+            return None
+        name = name[:m.start()]
+    return own if row is None or catalog().get(name) == row else None
+
+
+def _sold(model: str) -> tuple[bool, ModelSpec | None]:
+    """(settled, price) for an id that says who sold it.
+
+    Settled with no price when the seller is known and its price is not. Another
+    host's price in that place is a wrong number with a source on it.
+    """
+    if (own := _maker(model)) is not None:
+        return True, _from_offer(*own, catalog().get(model))
+    seller = offers().seller(model)
+    if seller is None:
+        return False, None
+    name, rest, sure = seller
+    found = offers().find(model)
+    if found is not None and not _other_snapshot(rest, found[1].id):
+        return True, _from_offer(*found, catalog().get(model))
+    plain = served_name(model)
+    if plain.startswith("claude") and not plain.endswith("-fast"):
+        # Only while an ending is left to take off: `claude-opus-5@` asked for itself
+        # without end.
+        shorter = plain != model.lower() or _unhinted(_unsized(plain)) != plain
+        claude = _from_first_party(plain) or (_from_catalog(plain) if shorter else None)
+        # Every cloud sells Claude at list, except Bedrock outside `global.`.
+        listed = name not in ("amazon-bedrock", "azure") or rest.startswith("global.") or (
+            name == "azure" and "/" not in rest)
+        return True, claude if listed else None
+    return sure, None
+
+
+def _other_snapshot(asked: str, offered: str) -> bool:
+    """Is this a dated release that sells at another price than the undated one?
+
+    `gpt-4o-2024-05-13` costs twice what `gpt-4o` does, and dropping the date to
+    find a row priced it at half.
+    """
+    a, b = (catalog().get(x.split("/")[-1]) for x in (asked, offered))
+    return (a is not None and b is not None and a.priced and b.priced
+            and (a.inp, a.out) != (b.inp, b.out))
+
+
+def _unsized(model: str) -> str:
+    return re.sub(r"\[\w+\]$", "", model.strip())         # Claude Code's `[1m]`
+
+
+def _unhinted(model: str) -> str:
+    """Without one routing hint. One, because `:thinking` also ends real catalog ids."""
+    return _ROUTE_HINT.sub("", model)
+
+
 def _from_catalog(model: str) -> ModelSpec | None:
-    cat = catalog()
-    e = cat.get(model)
+    model = _unsized(model)
+    e = _find(catalog(), model)
+    # `deepseek/deepseek-v4-pro` is the catalog's own id, so it is a gateway's
+    # model and not a purchase from DeepSeek. Also how a user's own price wins.
+    plain = _unhinted(model)
+    listed = e is not None and e.priced and (
+        (e.id.lower() == plain.lower() and ("/" in plain or "openrouter" not in e.sources))
+        or (OVERRIDE in e.sources and "/" not in plain and served_name(plain) == plain.lower()))
+    if not listed and not self_hosted(model):
+        if model.lower().endswith(":batch"):
+            return None                 # half price, and nothing here says so
+        settled, spec = _sold(plain)
+        if settled:
+            return spec
+        if e is not None and e.id.startswith("~"):
+            return None                 # a gateway alias that moves between models
     if e is None:
-        e = _best_prefix(cat, model)
-    if e is None:
-        return None
+        # A gateway's `claude-opus-5.6-fast` with only the standard row listed.
+        # `prices` has the fast rate, or knows there is none.
+        name = plain.split("/")[-1]
+        return _from_first_party(name) if "-fast" in name else None
+    if _p.is_known(e.id):
+        # `anthropic/claude-haiku-5.5`, the way a gateway spells it. The catalog
+        # copy of a Claude row has one rate and no fast mode or date. Asked by the
+        # name given: the catalog's key drops endings, `-search` among them.
+        return _from_first_party(served_name(plain))
     prov = _sanity_checked_provider(_prov.for_model(e.id or model, e.org), e)
-    write_abs, storage = _split_write_and_storage(prov, e)
+    write_abs, storage = split_write_and_storage(prov, e)
     return ModelSpec(
         id=e.id or model, org=e.org, provider=prov,
         inp=e.inp, out=e.out,
@@ -295,6 +468,50 @@ def _from_catalog(model: str) -> ModelSpec | None:
         source=", ".join(e.sources) or "catalog",
         age_days=e.age_days(), entry=e,
     )
+
+
+# Routing hints a gateway takes on the end of a slug. Same model, same list price.
+_ROUTE_HINT = re.compile(r":(nitro|floor|exacto|online|extended|thinking)$")
+# How a rebuild of the same weights names itself.
+_QUANT = re.compile(
+    r"[-_.](?:(?:nv|mx)?fp(?:4|6|8|16)|bf16|int[48]|[2-8]bit|awq|gptq|gguf|mlx|"
+    r"exl[23]|auto-?round|oq[1-8]|i?q[1-8](?:_[a-z0-9]+)*|"
+    r"abliterated|uncensored)(?=$|[-_.:])")
+# What may follow a matched name and still mean that model. A list of the endings
+# that do *not* was out of date the day a vendor coined another one: `kimi-k3-us`
+# took `kimi-k3`'s price and `o3-deep-research` took `o3`'s, at a fifth of its own.
+_SAME_MODEL = re.compile(r"(?:\[\w+\]|[-_.:](?:instruct|it|preview|chat|thinking))+$")
+
+
+def _whose_bill(model: str) -> bool:
+    """Is this id one that no published price can be assumed for?"""
+    return self_hosted(model) or _QUANT.search(
+        _ROUTE_HINT.sub("", model.lower().strip())) is not None
+
+
+def _find(cat: Catalog, model: str) -> Entry | None:
+    """The catalog entry for an id, through every spelling of one model.
+
+    Tried in order: the name as given, the name without its routing hint, then
+    the longest prefix. A self-hosted id stops at its own entry: `ollama/x`
+    matching the hosted `x` billed a workstation at an API's prices.
+
+    So does a named build. `glm-5.3-nvfp4` says how the weights were packed and
+    not who served them, and the prefix match gave 123,447 such turns the hosted
+    list price. A build a host does sell is in the catalog under its own name.
+    """
+    if (e := cat.get(model)) is not None or _whose_bill(model):
+        return e
+    name = _ROUTE_HINT.sub("", model.lower().strip())
+    free = name.endswith(":free")
+    name = name.removesuffix(":free")
+    # Fireworks writes 3.2 as `3p2`.
+    name = re.sub(r"(?<=\d)p(?=\d)", ".", name)
+    e = cat.get(name) or _best_prefix(cat, name)
+    if e is not None and free:
+        return replace(e, id=f"{e.id}:free", inp=0.0, out=0.0, cache_read=0.0,
+                       cache_write=0.0, tiers=())
+    return e
 
 
 def _sanity_checked_provider(prov: Provider, e: Entry) -> Provider:
@@ -333,7 +550,7 @@ def _sanity_checked_provider(prov: Provider, e: Entry) -> Provider:
     )
 
 
-def _split_write_and_storage(prov: Provider, e: Entry) -> tuple[float | None, float | None]:
+def split_write_and_storage(prov: Provider, e: Entry) -> tuple[float | None, float | None]:
     """Tell a cache *write* rate apart from a cache *storage* rate.
 
     Aggregators put both in one field. Google's `cache_write` is per-million
@@ -350,14 +567,15 @@ def _split_write_and_storage(prov: Provider, e: Entry) -> tuple[float | None, fl
     w = e.cache_write
     if w is None:
         return None, None
-    # Under automatic caching the write rate *is* the input rate, by
-    # construction -- there is no premium because there was no decision to
-    # make. So any published "cache write" number for such a provider is
-    # describing something else, and the only something else anyone bills is
-    # storage. Below the input rate it is carried as storage; above it, it is
-    # not a term this model recognises and is dropped rather than guessed at.
+    # Under automatic caching a "cache write" below the input rate cannot be a
+    # write: the prompt was billed at least once to get there. It is storage.
+    # Above the input rate it is a real premium. This used to drop that case, on
+    # the grounds that automatic caching never charges for a write; OpenAI has
+    # billed 1.25x since GPT-6, and every GPT-6 write was priced a fifth low.
     if prov.cache_style == _prov.AUTOMATIC:
-        return None, (w if e.inp is not None and w < e.inp else None)
+        if e.inp is None or w < e.inp:
+            return None, w if e.inp is not None else None
+        return w, None
     if e.cache_read is not None and w < e.cache_read:
         return None, w
     return w, None
@@ -390,11 +608,11 @@ def _best_prefix(cat: Catalog, model: str) -> Entry | None:
 
     So two guards:
 
-    1. **Version boundary.** The unmatched remainder may name a variant
-       (`-turbo`, `-mini`) but never a new version number. `gpt-9-turbo` does
-       not resolve as `gpt`, because `9` says it is a different generation
-       whose price nobody here knows. Dated and effort suffixes are already
-       stripped by `normalize_key`, so this only ever rejects real ambiguity.
+    1. **Known endings only.** The unmatched remainder has to be one that never
+       changes the model (`_SAME_MODEL`: `-instruct`, `[1m]`). A new version, a
+       sibling product or an ending nobody has seen yet is unpriced, and
+       `adder doctor` names it. Dated and effort suffixes are already stripped
+       by `normalize_key`.
     2. **No floating aliases.** They are never a prefix target. Their whole
        nature is that the model behind them changes without the key changing.
     """
@@ -407,14 +625,7 @@ def _best_prefix(cat: Catalog, model: str) -> Entry | None:
             continue
         if not key.startswith(e.key):
             continue
-        rest = key[len(e.key):]
-        if rest[:1] not in ("-", ".", "_", ":", "["):
-            continue                       # matched mid-token, e.g. `gpt-5` in `gpt-50`
-        # `[1m]` is a context variant of the same model; its digit is not a
-        # generation, and without this every catalog model lost its `[1m]` form.
-        if rest[:1] != "[" and rest[1:2].isdigit():
-            continue                       # a different generation, not a variant
-        if _is_floating_alias(e):
+        if not _SAME_MODEL.match(key[len(e.key):]) or _is_floating_alias(e):
             continue
         if best is None or len(e.key) > len(best.key):
             best = e
@@ -422,8 +633,38 @@ def _best_prefix(cat: Catalog, model: str) -> Entry | None:
 
 
 @lru_cache(maxsize=2048)
-def _resolve_cached(model: str, key: tuple) -> ModelSpec:
-    spec = _from_first_party(model) or _from_catalog(model)
+def _resolve_cached(model: str, key: tuple) -> ModelSpec | None:
+    # None for a miss, not a raise: `lru_cache` does not keep an exception, so
+    # an unlisted model re-scanned the whole catalog on each of its turns.
+    return _from_first_party(model) or _from_catalog(model)
+
+
+# How a turn is named when its model has a price and its speed does not.
+FAST_MODE_ON = "fast mode on "
+
+
+def how_to_price(models: list[str]) -> list[str]:
+    """What to run about models with no price, a line for each kind there is.
+
+    A refresh never lists a model somebody runs themselves.
+    """
+    own = [m for m in models if _whose_bill(m) and not m.startswith(FAST_MODE_ON)]
+    fast = [m for m in models if m.startswith(FAST_MODE_ON)]
+    listed = [m for m in models if m not in own and m not in fast]
+    return ([f"`adder models local {own[0]} --per-hour USD --input-tps N --output-tps N "
+             "--context N` turns what its hardware costs into a rate"] if own else []) + (
+           [f"`adder models refresh`, or give {listed[0]} a rate in .adder/catalog.json"]
+           if listed else []) + (
+           [f"adder knows no rate for {fast[0]}, and a catalog entry cannot add one"]
+           if fast else [])
+
+
+def _resolve_or_raise(model: str) -> ModelSpec:
+    spec = _resolve_cached(model, _cache_key())
+    if spec is None and _whose_bill(model):
+        raise UnknownModelError(
+            f"{model!r} looks self-hosted, so it has no list price; "
+            f"`adder models local {model}` turns what your hardware costs into one")
     if spec is None:
         raise UnknownModelError(
             f"unknown model {model!r}: not in the first-party table and not in "
@@ -444,7 +685,7 @@ def resolve(model: str) -> ModelSpec:
     # before the key is built: the key calls `getcwd`, and a `plan` replay
     # resolves models 1.5M times -- 25 of its 40 seconds were that syscall.
     spec = _first_party_cached(model)
-    return spec if spec is not None else _resolve_cached(model, _cache_key())
+    return spec if spec is not None else _resolve_or_raise(model)
 
 
 @lru_cache(maxsize=512)
@@ -479,8 +720,9 @@ def provider_for(model: str) -> Provider:
 # Convenience wrappers mirroring the `prices` surface, but universal
 # ---------------------------------------------------------------------------
 
-def rate(model: str, on: date | None = None, *, speed: str = "standard"):
-    return resolve(model).rate(on, speed=speed)
+def rate(model: str, on: date | None = None, *, speed: str = "standard",
+         prompt: int = 0):
+    return resolve(model).rate(on, speed=speed, prompt=prompt)
 
 
 def context_limit(model: str) -> int | None:

@@ -561,3 +561,81 @@ class TestTheProjectOverrideIsFoundFromASubdirectory:
         deep.mkdir(parents=True)
         monkeypatch.chdir(deep)
         assert project_override().name == "catalog.json"
+
+
+def test_the_snapshot_holds_no_batch_prices():
+    """Half price because it is asynchronous, which an agent's next turn is not."""
+    from adder.pricing.catalog import BUNDLED
+
+    assert ":batch" not in BUNDLED.read_text(encoding="utf-8")
+
+
+_GLM = {"key": "glm-5.3", "id": "z-ai/glm-5.3", "inp": 99.0, "out": 99.0}
+
+
+class TestTimePasses:
+    """What is true on the day of a release and false a few months later."""
+
+    @staticmethod
+    def _cache(tmp_path, monkeypatch, stamp, *rows):
+        import json
+        monkeypatch.setenv("ADDER_HOME", str(tmp_path / "home"))
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "home").mkdir(exist_ok=True)
+        (tmp_path / "home" / "catalog.json").write_text(json.dumps({
+            "schema": 1, "provenance": {"refreshed_at": stamp} if stamp else {},
+            "models": [{"fetched_at": stamp, "sources": ["openrouter"], **r} for r in rows]}))
+
+    def test_an_old_refresh_does_not_override_a_newer_release(self, tmp_path, monkeypatch):
+        self._cache(tmp_path, monkeypatch, "2026-01-01T00:00:00+00:00", _GLM,
+                    {"key": "only-here", "id": "x/only-here", "inp": 1.0, "out": 2.0})
+        cat = load()
+        assert cat.get("z-ai/glm-5.3").inp != 99.0
+        assert cat.get("x/only-here").inp == 1.0           # still the only source
+        assert not cat.provenance["refreshed_at"].startswith("2026-01-01")
+
+    @pytest.mark.parametrize("stamp", ["2099-01-01T00:00:00+00:00", None])
+    def test_a_newer_or_undated_cache_wins(self, tmp_path, monkeypatch, stamp):
+        self._cache(tmp_path, monkeypatch, stamp, _GLM)
+        assert load().get("z-ai/glm-5.3").inp == 99.0
+
+    def test_the_bundled_snapshot_agrees_with_the_claude_table(self, tmp_path, monkeypatch):
+        from adder.pricing.catalog import claude_drift
+        monkeypatch.setenv("ADDER_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        assert claude_drift() == []
+
+    def test_a_launch_a_reprice_and_a_new_family_are_named(self, tmp_path, monkeypatch):
+        from adder.pricing.catalog import claude_drift
+
+        def row(name, inp, out, read):
+            return {"key": name, "id": f"anthropic/{name}", "inp": inp, "out": out,
+                    "cache_read": read}
+        self._cache(tmp_path, monkeypatch, "2099-01-01T00:00:00+00:00",
+                    row("claude-opus-97", 6, 30, .6), row("claude-nova-1", 1, 5, .1),
+                    row("claude-opus-3.9", 15, 75, 1.5),          # older than the table
+                    row("claude-opus-4.8", 5, 25, .25))           # only the cached rate moved
+        got = "\n".join(claude_drift())
+        assert "claude-opus-97 ($6/$30) is newer" in got and "claude-nova-1" in got
+        assert "claude-opus-4-8 is $5/$25, $0.5 cached here" in got
+        assert "opus-3" not in got and len(got.splitlines()) == 3
+
+    @pytest.mark.parametrize("junk", ["mine", ["a"], 3])
+    def test_provenance_of_the_wrong_shape_is_ignored(self, tmp_path, monkeypatch, junk):
+        import json
+        monkeypatch.setenv("ADDER_HOME", str(tmp_path / "home"))
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".adder").mkdir()
+        (tmp_path / ".adder" / "catalog.json").write_text(json.dumps(
+            {"schema": 1, "provenance": junk, "models": [_GLM]}))
+        assert load().get("z-ai/glm-5.3").inp == 99.0
+
+    def test_a_dated_or_fast_launch_is_named_and_a_free_row_is_not(self, tmp_path, monkeypatch):
+        from adder.pricing.catalog import claude_drift
+        self._cache(tmp_path, monkeypatch, "2099-01-01T00:00:00+00:00",
+                    {"key": "a", "id": "anthropic/claude-sonnet-97-20990101", "inp": 2, "out": 9},
+                    {"key": "b", "id": "anthropic/claude-opus-97-fast", "inp": 2, "out": 9},
+                    {"key": "c", "id": "anthropic/claude-opus-5.6:free", "inp": 0, "out": 0},
+                    {"key": "d", "id": "anthropic/claude-opus-5.6-mini", "inp": 1, "out": 5})
+        got = claude_drift()
+        assert [g.split(" ")[0] for g in got] == ["claude-sonnet-97-20990101", "claude-opus-97-fast"]

@@ -45,6 +45,51 @@ class TestSimulate:
         expected = sum(t.context for t in s.turns) * 5 * 0.1 / 1e6
         assert simulate(s, Intervention()) == pytest.approx(expected, rel=1e-6)
 
+    def test_a_compaction_takes_content_away(self):
+        """It never did, and $16,000 of real reads simulated to $176,127."""
+        s = _sess(100)
+        s.turns += _sess(100).turns
+        real = sum(t.context for t in s.turns) * 5 * 0.1 / 1e6
+        assert simulate(s, Intervention()) == pytest.approx(real, rel=1e-6)
+        assert simulate(s, Intervention(terseness=1.0)) == pytest.approx(
+            25_000 * 200 * 5 * 0.1 / 1e6)
+
+    @pytest.mark.parametrize("change", ["opens full", "changes model"])
+    def test_the_replay_is_what_the_reads_cost(self, change):
+        if change == "opens full":
+            s = _sess(80, base=200_000)
+            s.turns += _sess(80, base=40_000).turns
+        else:
+            s = _sess(50)
+            for t in s.turns[10:]:
+                t.model = "claude-haiku-4-5"
+        real = sum(t.context * t.rates().cache_read for t in s.turns) / 1e6
+        assert simulate(s, Intervention()) == pytest.approx(real, rel=1e-6)
+
+    def test_a_fork_starts_from_what_it_kept(self):
+        """Its parent opened on 200K and it on 40K: it was replayed from the 200K."""
+        s = _sess(20, step=2_000, base=40_000)
+        s.opened = _sess(1, base=200_000).turns[0]
+        real = sum(t.context for t in s.turns) * 5 * 0.1 / 1e6
+        assert simulate(s, Intervention()) == pytest.approx(real, rel=1e-6)
+
+    def test_subagents_alone_are_no_conversation(self):
+        s = _sess(50)
+        for t in s.turns:
+            t.sidechain = True
+        assert simulate(s, Intervention()) == 0.0
+
+    def test_the_prediction_leaves_subagents_out_too(self):
+        """Only the conversation is replayed, so only its pool can be compared."""
+        s = _sess(400)
+        [(_, sim, alone)] = evaluate({"s": s}, [Intervention(delegation=0.25)])
+        side = _sess(400)
+        for t in side.turns:
+            t.sidechain, t.agent_id = True, "a"
+        s.turns += side.turns
+        [(_, sim2, pred)] = evaluate({"s": s}, [Intervention(delegation=0.25)])
+        assert (sim2, pred) == (pytest.approx(sim), pytest.approx(alone))
+
     def test_terseness_reduces_cost(self):
         s = _sess(200)
         assert simulate(s, Intervention(terseness=0.5)) < simulate(s, Intervention())

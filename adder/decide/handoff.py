@@ -47,7 +47,7 @@ about. It never emits message text -- paths and commands only, the same rule
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 
@@ -56,7 +56,6 @@ from adder.core.filters import root_of as _root_of
 from adder.measure.argtypes import positive_int
 from adder.pricing.cost import Rates
 from adder.pricing.prices import CACHE_READ_MULT
-from adder.pricing.registry import rate
 
 M = 1_000_000.0
 
@@ -79,6 +78,7 @@ class Budget:
     read_mult: float
     opening_floor: int
     warm_share: float
+    ttl: str = "1h"       # which cache-write rate the brief is stored at
 
     @property
     def viable(self) -> bool:
@@ -153,23 +153,29 @@ def max_handoff(*, context: int, remaining: float, model: str,
 
 
 def budget(sess, *, remaining: float, read_mult: float | None = None,
-           ttl: str = "1h", on: date | None = None) -> Budget:
-    """The brief budget for one live session, priced off its own opening."""
+           ttl: str = "1h", on: date | None = None,
+           limit: int | None = None) -> Budget:
+    """The brief budget for one live session, priced off its own opening.
+
+    `limit` is `LiveReport.brief_limit`, for a caller that has the report: it knows
+    of the compactions to come and what the new session starts with.
+    """
     from adder.measure.window.prefix import Opening
 
     if not getattr(sess, "turns", None):
-        return Budget(0, 0, remaining, _settings.session_model(), read_mult, 0, 0.0)
+        return Budget(0, 0, remaining, _settings.session_model(), read_mult, 0, 0.0, ttl)
     # The conversation's own last turn. `Opening.from_session` reads the first
     # main-chain turn; taking the last one from the raw list would describe a
     # subagent's context and model when a session ends inside a delegation.
     last = sess.main_turns[-1]
     op = Opening.from_session(sess)
-    tokens = max_handoff(context=last.context, remaining=remaining,
+    tokens = max_handoff(context=last.context,
+                         remaining=remaining,
                          model=last.model, read_mult=read_mult, opening=op,
                          ttl=ttl, on=on)
-    return Budget(tokens=tokens, context=last.context, remaining=remaining,
-                  model=last.model, read_mult=read_mult,
-                  opening_floor=op.floor_tokens, warm_share=op.warm_share)
+    return Budget(tokens=tokens if limit is None else limit, context=last.context,
+                  remaining=remaining, model=last.model, read_mult=read_mult,
+                  opening_floor=op.floor_tokens, warm_share=op.warm_share, ttl=ttl)
 
 
 @dataclass
@@ -248,7 +254,8 @@ def items_from(path: Path | str, *, keep_single_commands: bool = False
 
 def plan(sess, path: Path | str | None, *, remaining: float,
          read_mult: float | None = None, top: int = DEFAULT_ITEMS,
-         ttl: str = "1h", on: date | None = None) -> tuple[Budget, list[Item]]:
+         ttl: str = "1h", on: date | None = None,
+         limit: int | None = None) -> tuple[Budget, list[Item]]:
     """The budget and the brief for one session.
 
     `read_mult` defaults to None, not to `CACHE_READ_MULT`. Defaulting to
@@ -258,7 +265,8 @@ def plan(sess, path: Path | str | None, *, remaining: float,
     cheaper than it is -- which is the side of the equation that argues against
     restarting.
     """
-    b = budget(sess, remaining=remaining, read_mult=read_mult, ttl=ttl, on=on)
+    b = budget(sess, remaining=remaining, read_mult=read_mult, ttl=ttl, on=on,
+               limit=limit)
     return b, (items_from(path)[:top] if path is not None else [])
 
 
@@ -294,7 +302,8 @@ def measured_handoffs(sessions) -> Measured:
     """
     from adder.util.stats import median
 
-    firsts = [s.main_turns[0].context for s in sessions.values() if s.turns]
+    firsts = [s.main_turns[0].context for s in sessions.values()
+              if s.turns and not s.opened]
     if not firsts:
         return Measured()
     floor = int(median(firsts))
@@ -343,11 +352,8 @@ def report(b: Budget, items: list[Item], measured: Measured | None = None) -> st
     return "\n".join(lines)
 
 
-def _write_cost(b: Budget, *, ttl: str = "1h", on: date | None = None) -> float:
-    from adder.pricing.prices import CACHE_WRITE_MULT
-
-    return (b.tokens * rate(b.model, on).inp
-            * CACHE_WRITE_MULT.get(ttl, 1.25) / M)
+def _write_cost(b: Budget, *, on: date | None = None) -> float:
+    return b.tokens * Rates.for_model(b.model, ttl=b.ttl, on=on).cache_write / M
 
 
 # Turns assumed to remain for a hypothetical `--context` with no `--remaining`.
@@ -390,7 +396,12 @@ def main(argv: list[str] | None = None) -> int:
 
     from adder.core.trace import load_sessions
     from adder.measure.session.live import analyse as analyse_live
-    from adder.measure.session.live import current_session, current_transcript
+    from adder.measure.session.live import (
+        current_session,
+        current_transcript,
+        newest_file,
+        unpriced,
+    )
 
     ap = argparse.ArgumentParser(
         prog="adder handoff",
@@ -424,7 +435,8 @@ def main(argv: list[str] | None = None) -> int:
     a.root = str(_root_of(a))
     if a.context is not None:
         remaining = a.remaining if a.remaining is not None else HYPOTHETICAL_REMAINING
-        tokens_ = max_handoff(context=a.context, remaining=remaining, model=a.model)
+        tokens_ = max_handoff(context=a.context, remaining=remaining, model=a.model,
+                              ttl=str(_settings.get("ttl")))
         if a.json:
             print(json.dumps({"context": a.context, "model": a.model,
                               "remaining": remaining,
@@ -449,16 +461,26 @@ def main(argv: list[str] | None = None) -> int:
 
     sess = current_session(a.cwd, a.root)
     if sess is None:
+        f = newest_file(a.cwd, a.root)
+        missing = unpriced(f) if f else ""
+        why = (f"no price for {missing}" if missing
+               else "no transcript for this directory")
         if a.json:
-            print(json.dumps({"error": "no transcript for this directory"}))
+            print(json.dumps({"error": why}))
             return 1
-        print("  No transcript found for this directory yet.")
+        print(f"  This session runs on {missing}, which has no price in this build."
+              if missing else "  No transcript found for this directory yet.")
         return 1
 
     live = analyse_live(sess)
-    remaining = a.remaining if a.remaining is not None else live.carry_turns
+    if a.remaining is not None:
+        live = replace(live, expected_remaining=float(a.remaining),
+                       projected_remaining=int(a.remaining))
+    remaining = live.carry_turns
     b, items = plan(sess, current_transcript(a.cwd, a.root), remaining=remaining,
-                    read_mult=live.read_mult, top=a.top)
+                    read_mult=live.read_mult, top=a.top,
+                    limit=live.brief_limit(),
+                    ttl=live.ttl)
     measured = measured_handoffs(load_sessions(Path(a.root).expanduser()))
 
     if a.json:

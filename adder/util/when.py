@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 
 _ISO = re.compile(
     r"""^\s*
@@ -47,6 +48,10 @@ def _offset(tz: str) -> timezone:
     return timezone(sign * delta)
 
 
+# Small and still worth it: a report asks one turn for its time several times in
+# a row -- the window filter four, each priced figure once more -- so the last
+# few thousand strings answer most calls. 3.0M parses of 540K turns, before.
+@lru_cache(maxsize=4096)
 def parse_iso(text: str) -> datetime:
     """An ISO-8601 timestamp as a `datetime`, the same on Python 3.10 and 3.11.
 

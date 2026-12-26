@@ -306,3 +306,104 @@ class TestNothingFound:
         _, w = load(a, use_cache=False)
         msg = nothing_found(a, w)
         assert "2030-01-01" in msg and "--since" in msg
+
+
+def test_a_file_last_written_before_the_window_is_not_read(tmp_path):
+    """And one written since is, whatever its records say."""
+    import os
+    from datetime import date, datetime
+
+    from adder.core.trace import transcripts
+
+    old, new, db = (tmp_path / n for n in ("old.jsonl", "new.jsonl", "log.json"))
+    for f, day in ((old, 1), (new, 20), (db, 1)):
+        f.write_text("{}")
+        stamp = datetime(2026, 6, day, 12).timestamp()
+        os.utime(f, (stamp, stamp))
+    got = transcripts(tmp_path, window=Window(since=date(2026, 6, 10)))
+    assert set(got) == {new, db}
+    assert set(transcripts(tmp_path)) == {old, new, db}
+
+
+@pytest.mark.parametrize(("hours_before", "kept"), [(23, True), (25, False)])
+def test_the_file_floor_is_one_day_before_the_window(tmp_path, hours_before, kept):
+    import os
+    from datetime import datetime
+
+    from adder.core.trace import transcripts
+
+    f = tmp_path / "a.jsonl"
+    f.write_text("{}\n")
+    at = datetime(2026, 6, 10).timestamp() - hours_before * 3600
+    os.utime(f, (at, at))
+    assert bool(transcripts(tmp_path, window=Window(since=date(2026, 6, 10)))) is kept
+
+
+def test_a_half_hour_offset_keeps_the_unpriced_turn_on_its_day(monkeypatch, write_jsonl):
+    """18:45Z is 00:15 on the 21st in India. Rounded to the hour it was 23:30
+    on the 20th, and the turn left the tally without a word."""
+    import time
+
+    from adder.core.trace import load_sessions
+
+    monkeypatch.setenv("TZ", "Asia/Kolkata")
+    time.tzset()
+    try:
+        root = write_jsonl([{"type": "assistant", "sessionId": "s",
+                             "timestamp": "2026-12-20T18:45:00Z",
+                             "message": {"id": "a", "model": "nope-1",
+                                         "usage": {"input_tokens": 10}}}])
+        unknown: dict[str, int] = {}
+        load_sessions(root, use_cache=False, unknown=unknown,
+                      keep=Window(since=date(2026, 12, 21)).keeps_turn)
+        assert unknown == {"nope-1": 1}
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_a_report_says_what_it_could_not_price(write_jsonl, capsys):
+    from adder.core.filters import load
+
+    def rec(uid, model):
+        return {"type": "assistant", "sessionId": "s", "timestamp": "2026-12-20T10:00:00Z",
+                "message": {"id": uid, "model": model, "usage": {"input_tokens": 10}}}
+
+    p = argparse.ArgumentParser()
+    add_arguments(p)
+    root = write_jsonl([rec("a", "nope-1"), rec("b", "<synthetic>"),
+                        rec("c", "claude-opus-5-6")])
+    load(p.parse_args([str(root)]), use_cache=False)
+    out = capsys.readouterr()
+    assert out.out == "" and "1 turns have no price" in out.err and "nope-1" in out.err
+
+
+@pytest.mark.parametrize("command", ["savings", "plan", "agents", "carry", "prefix",
+                                     "horizon", "tools", "sessions", "simulate", "regret", "bench"])
+def test_every_report_names_the_turns_it_leaves_out(command, write_jsonl, capsys,
+                                                    isolated_home, monkeypatch):
+    from adder.cli import main
+
+    def rec(uid, model):
+        return {"type": "assistant", "sessionId": "s", "timestamp": "2026-12-20T10:00:00Z",
+                "message": {"id": uid, "model": model, "usage": {"input_tokens": 10}}}
+
+    monkeypatch.setenv("ADDER_CACHE", "0")
+    root = write_jsonl([rec("a", "nope-1"), rec("b", "claude-opus-5-6")])
+    main([command, str(root)])
+    assert "nope-1" in capsys.readouterr().err
+
+
+def test_only_the_windows_own_unpriced_turns_are_named(write_jsonl, capsys):
+    from adder.core.filters import load
+
+    def rec(day, model):
+        return {"type": "assistant", "sessionId": "s", "timestamp": f"2026-12-{day}T12:00:00Z",
+                "message": {"id": model, "model": model, "usage": {"input_tokens": 10}}}
+
+    p = argparse.ArgumentParser()
+    add_arguments(p)
+    root = write_jsonl([rec(10, "nope-old"), rec(20, "nope-new")])
+    load(p.parse_args([str(root), "--since", "2026-12-15"]), use_cache=False)
+    err = capsys.readouterr().err
+    assert "nope-new" in err and "nope-old" not in err

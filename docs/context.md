@@ -63,9 +63,12 @@ not:
   been wrong.
 
 Reporting them together would tell someone their test runs are waste. Only the
-first is offered as a saving. On this machine that is **$6.88 across 31
-identities**, against **199K tokens** of superseded copies that no call could
-have avoided.
+first is offered as a saving. A file read again counts too, but only the lines the
+same context still held. The next slice of a long file is new, a subagent does not
+hold what its parent read, and a compaction drops the earlier copy. On this machine
+that is **$26 of $50,942** (December 2026), against **30.8M tokens** of superseded
+copies that no call could have avoided. It used to say $8,998, by getting all three
+of those wrong.
 
 ### When "write it down" is wrong
 
@@ -100,15 +103,15 @@ threshold is small (a few dozen turns at the measured multipliers), which
 means the common failure is not compacting too often. It is carrying a full
 context for hundreds of turns because compaction felt destructive.
 
-Measured here: 9 compactions, median survival **6%** (not the 35% the model
-conservatively assumes), net **+$1,857**. Against that, 18 sessions carried a
-near-full context and never compacted at all — **$718** of avoidable carry.
+Measured here: 682 compactions, median survival **26%** (not the 35% the model
+conservatively assumes), net **+$12,348** on $50,942 of spend. Against that, some
+sessions carried a near-full context and never compacted at all: **$345** of
+avoidable carry.
 
-The missed-compaction figure is simulated turn by turn against what actually
-happened, because a compacted context *refills*. Pricing freed tokens as a
-constant saving over 348 turns invents money: the un-compacted session is
-pinned against the ceiling and cannot grow, the compacted one regrows into the
-gap, and the gap closes. `Miss.saving` models that; the naive version was 16%
+Both figures follow the context turn by turn, because a compacted context
+*refills*. Pricing freed tokens as a constant saving invents money: the
+un-compacted session is pinned against the ceiling and cannot grow, the
+compacted one regrows into the gap, and the gap closes. `Miss.saving` models that; the naive version was 16%
 higher.
 
 What is not priced anywhere here is what compaction deletes. A detail that

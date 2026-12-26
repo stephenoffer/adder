@@ -17,7 +17,7 @@ from datetime import date
 
 import pytest
 
-from adder.core.trace import Session, Turn
+from adder.core.trace import Session, Turn, iter_file
 
 INTRO = date(2026, 8, 10)      # inside Sonnet 5's introductory window
 AFTER = date(2026, 9, 1)       # after it reverts
@@ -187,3 +187,80 @@ class TestTheParseCacheFollowsThePriceList:
         priced["claude-opus-5"] = True
         got = trace.load_sessions(tmp_path, use_cache=True)
         assert sum(len(s.turns) for s in got.values()) == 1
+
+
+LONG_PROMPT_MODEL = "claude-haiku-5-5"
+
+
+def _long_turn(model=LONG_PROMPT_MODEL, *, read=150_000, geo="", **kw):
+    return Turn("s", "p", model, uncached_in=1_000, cache_read=read, cache_write=2_000,
+                out=800, thinking=300, sidechain=False, ts="2026-12-20T10:00:00Z",
+                geo=geo, **kw)
+
+
+class TestLongPrompts:
+    def test_a_warm_long_turn_bills_at_the_long_rate(self):
+        t = _long_turn()
+        assert t.cost() == pytest.approx(
+            (1_000 * 0.50 + 150_000 * 0.05 + 2_000 * 0.625 + 800 * 2.50) / 1e6)
+
+    def test_every_part_uses_the_same_rate(self):
+        t = _long_turn(cache_write_1h=500)
+        assert t.input_cost() + t.output_cost() == pytest.approx(t.cost())
+        assert t.thinking_cost() == pytest.approx(300 * 2.50 / 1e6)
+
+
+class TestResidency:
+    def test_us_inference_is_a_tenth_more_on_everything(self):
+        us, anywhere = _long_turn(geo="us"), _long_turn()
+        assert us.cost() == pytest.approx(1.1 * anywhere.cost())
+        assert us.output_cost() == pytest.approx(1.1 * anywhere.output_cost())
+
+    @pytest.mark.parametrize("geo,mult", [("us", 1.1), ("global", 1.0),
+                                          ("not_available", 1.0), (None, 1.0)])
+    def test_it_is_read_off_the_record(self, write_jsonl, geo, mult):
+        root = write_jsonl([{
+            "type": "assistant", "sessionId": "s", "timestamp": "2026-12-20T10:00:00Z",
+            "message": {"id": "m", "model": "claude-opus-5-6",
+                        "usage": {"input_tokens": 1_000_000, "output_tokens": 0,
+                                  "inference_geo": geo}}}])
+        [t] = iter_file(next(root.glob("*.jsonl")))
+        assert t.cost() == pytest.approx(4.0 * mult)
+
+
+def test_fast_mode_with_no_fast_rate_is_unpriced_not_fatal(write_jsonl):
+    """One such record used to take the whole report down."""
+    from adder.core.trace import load_sessions
+
+    def rec(uid, speed):
+        return {"type": "assistant", "sessionId": "s", "timestamp": "2026-12-20T10:00:00Z",
+                "message": {"id": uid, "model": "claude-sonnet-5-6",
+                            "usage": {"input_tokens": 1_000_000, "speed": speed}}}
+
+    unknown: dict[str, int] = {}
+    s = load_sessions(write_jsonl([rec("a", "fast"), rec("b", "standard")]),
+                      use_cache=False, unknown=unknown)
+    assert unknown == {"fast mode on claude-sonnet-5-6": 1}
+    assert s["s"].cost == pytest.approx(2.0)
+
+
+def test_rewrite_waste_agrees_with_the_turns_own_bill():
+    """A US-pinned turn's rebuild was quoted without the 1.1x it was billed."""
+    t = Turn("s", "p", "claude-opus-5-6", uncached_in=0, cache_read=0, cache_write=1_000_000,
+             out=0, thinking=0, sidechain=False, ts="2026-12-20T10:00:00Z", ttl="5m", geo="us")
+    assert t.rewrite_waste() == pytest.approx(t.cost() - 1.1 * 0.20)
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "us.anthropic.claude-opus-5-6"])
+def test_us_inference_is_surcharged_once(model):
+    """A regional Bedrock id is already priced at 1.1x; the field added it again."""
+    t = Turn("s", "p", model, uncached_in=1_000_000, cache_read=0, cache_write=0, out=0,
+             thinking=0, sidechain=False, ts="2026-12-20T10:00:00Z", geo="us")
+    assert t.cost() == pytest.approx(4.4)
+
+
+def test_rewrite_waste_prices_each_ttl_bucket():
+    t = Turn("s", "p", "claude-opus-5-6", uncached_in=0, cache_read=0, cache_write=1_000_000,
+             out=0, thinking=0, sidechain=False, ts="2026-12-20T10:00:00Z", ttl="5m",
+             cache_write_1h=400_000)
+    assert t.rewrite_waste() == pytest.approx(0.6 * 5.0 + 0.4 * 8.0 - 0.20)

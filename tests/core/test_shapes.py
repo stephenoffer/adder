@@ -677,3 +677,55 @@ class TestOneQuantileEstimator:
     def test_degenerate_inputs(self):
         assert _quantile([], 0.9) == 0
         assert _quantile([42], 0.9) == 42
+
+
+def test_calls_can_be_limited_to_some_sessions(write_jsonl):
+    from adder.core.shapes import iter_calls
+
+    def rec(sid, uid, inp):
+        return {"type": "assistant", "sessionId": sid, "message": {
+            "model": "m", "content": [{"type": "tool_use", "id": uid, "name": "T",
+                                       "input": inp}]}}
+
+    root = write_jsonl([rec("a", "1", {}), rec("b", "2", {}),
+                        rec("a", "3", {"sessionId": "zzz"})])
+    got = [(c[0], c[3]) for c in iter_calls(root, sessions={"a"})]
+    assert got == [("a", {}), ("a", {"sessionId": "zzz"})]
+
+
+def test_a_file_named_after_another_session_is_not_searched(tmp_path):
+    from adder.core.shapes import iter_calls
+
+    a, b = (f"{c * 8}-0000-4000-8000-000000000000" for c in "ab")
+
+    def call(sid):
+        return {"type": "assistant", "sessionId": sid, "message": {"model": "claude-opus-5", "content": [
+            {"type": "tool_use", "id": sid, "name": "Bash", "input": {"command": "ls"}}]}}
+
+    root = tmp_path / "p"
+    sub = root / a / "subagents"
+    sub.mkdir(parents=True)
+    import json
+    (root / f"{a}.jsonl").write_text(json.dumps(call(a)) + "\n")
+    (sub / "agent-1.jsonl").write_text(json.dumps({**call(a), "agentId": "1"}) + "\n")
+    (root / f"{b}.jsonl").write_text(json.dumps(call(a)) + "\n" + json.dumps(call(b)) + "\n")
+    (root / "notes.jsonl").write_text(json.dumps(call(a)) + "\n")
+    # Its own file, its subagent's, and one whose name says nothing.
+    assert [r[0] for r in iter_calls(root, sessions={a})] == [a, a, a]
+    assert len(list(iter_calls(root))) == 5
+
+
+@pytest.mark.parametrize("bad", [7, "ls", ["ls"], None])
+def test_a_calls_input_is_a_mapping_whatever_the_record_holds(write_jsonl, bad):
+    from adder.core.shapes import iter_calls
+
+    root = write_jsonl([{"type": "assistant", "sessionId": "a", "message": {
+        "model": 7, "content": [{"type": "tool_use", "id": "1", "name": "Bash",
+                                 "input": bad}]}}])
+    assert [(c[1], c[3]) for c in iter_calls(root)] == [("7", {})]
+
+
+def test_a_line_that_is_not_an_object_is_skipped(write_jsonl):
+    from adder.core.shapes import iter_calls
+
+    assert list(iter_calls(write_jsonl([["tool_use"], "tool_use"]))) == []

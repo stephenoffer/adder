@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import date
+from itertools import pairwise
 
 from adder.core.filters import day_of
 from adder.core.trace import Session, Turn, project_name
@@ -84,13 +85,10 @@ def _cause(turn: Turn, prev: Turn | None,
                     f"{tokens(turn.cache_write)} written to open the context; "
                     f"there was no prior cache to read, so this is the cost of "
                     f"starting, not of losing one")
-        from adder.pricing.cost import cache_miss_cost
-
         # Priced on the turn's own date, like the cost beside it in the same
         # finding. `on=None` means *today*, so a turn recorded before a rate
         # change was reported with a waste figure it was never billed.
-        when = turn.pricing_date(on)
-        waste = cache_miss_cost(turn.cache_write, turn.model, turn.ttl, when)
+        waste = turn.rewrite_waste(on)
         # The read multiplier is this provider's, not Anthropic's 0.10x. On an
         # endpoint with no prompt cache the alternative to rewriting is paying
         # full input rate, and quoting a discount that does not exist names a
@@ -100,9 +98,9 @@ def _cause(turn: Turn, prev: Turn | None,
         return ("prefix rebuild",
                 f"{tokens(turn.cache_write)} rewritten at {turn.ttl} rates "
                 f"instead of read at {mult:.2f}x — {money(waste)} of pure overhead")
-    if prev is not None and turn.context - prev.context >= JUMP_TOKENS:
+    if prev is not None and turn.admitted_since(prev) >= JUMP_TOKENS:
         return ("context jump",
-                f"context grew {tokens(turn.context - prev.context)} in one turn "
+                f"context grew {tokens(turn.admitted_since(prev))} in one turn "
                 f"({tokens(prev.context)} → {tokens(turn.context)})")
     if turn.speed == "fast":
         return ("fast mode", "billed at 2x standard rates for latency")
@@ -169,18 +167,13 @@ def scan(sessions: dict[str, Session], *, on: date | None = None,
         # `prev` is the previous turn *in the same context*. A subagent turn
         # belongs to a different window, so using it as the predecessor labels
         # the following main-chain turn a "context jump" when nothing was
-        # admitted. Each chain is compared against itself.
-        prev_main: Turn | None = None
-        prev_side: Turn | None = None
+        # admitted. Each chain is compared against itself, and each subagent is a
+        # chain: pooled, one's opening turn was explained by another's last.
+        before = {id(b): a for chain in s.chains for a, b in pairwise(chain)}
         for i, t in enumerate(s.turns):
             c = t.cost(on)
             costs.append(c)
-            prev = prev_side if t.sidechain else prev_main
-            rows.append((s, i, t, prev, c))
-            if t.sidechain:
-                prev_side = t
-            else:
-                prev_main = t
+            rows.append((s, i, t, before.get(id(t)), c))
 
     total = sum(costs)
     med = median(costs)

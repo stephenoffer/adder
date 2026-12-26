@@ -59,6 +59,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shlex
 import sys
 import time
@@ -78,6 +79,7 @@ from adder.core.shapes import (
     shape,
 )
 from adder.pricing.cost import Rates, admitted_token_cost, placement_cost
+from adder.pricing.registry import is_priced
 from adder.util.homepath import HomeDefault
 from adder.util.text import est_tokens
 
@@ -982,6 +984,33 @@ def needs_pricing(tool: str, tool_input: dict, *, sizes: SizeModel | None=None, 
     floor = cfg.min_tokens_for(tool) if cfg is not None else min_tokens
     return sizes.predict_tool(tool, tool_input).p90 >= floor
 
+def _todays_carry(model: str):
+    """How long a result really stays, for a caller that did not measure it."""
+    from adder.measure.window.carry import Carry
+    # A model with no price raises here; it is only an error once priced.
+    with contextlib.suppress(LookupError, ValueError):
+        return Carry.today(model)
+    return None
+
+
+def _rereads(carry, remaining_turns: int, context_tokens: int) -> float:
+    """Turns that will re-read what is admitted now, for the sentence that says so."""
+    return (carry.expected_reads(remaining_turns, context_tokens=context_tokens)
+            if carry else remaining_turns)
+
+
+def judge(tool: str, tool_input: dict, **how) -> Verdict:
+    """`decide`, for a live hook: a model with no price is a reason to say nothing.
+
+    Raising skipped the line after it, which remembers the read, so on such a model
+    the second read of a file was never recognised as one.
+    """
+    try:
+        return decide(tool, tool_input, **how)
+    except LookupError:
+        return Verdict(False, f"no price for {how.get('model')}")
+
+
 def decide(tool: str, tool_input: dict, *, model: str, remaining_turns: int, cfg: Settings | None=None, sizes: SizeModel | None=None, state: GuardState | None=None, carry=None, context_tokens: int=0, p_redo: float=0.0, cwd: str | None=None) -> Verdict:
     """Should the guard speak about this call, and what should it say?
 
@@ -989,6 +1018,7 @@ def decide(tool: str, tool_input: dict, *, model: str, remaining_turns: int, cfg
     lookup, the file mtimes and the state file; this supplies the judgement,
     which is the part that was previously impossible to test.
     """
+    carry = carry or _todays_carry(model)
     tool_input = tool_input or {}
     cfg = cfg or Settings.resolve()
     state = state or GuardState()
@@ -1011,12 +1041,12 @@ def decide(tool: str, tool_input: dict, *, model: str, remaining_turns: int, cfg
                 would = cfg.would_refuse and _refusable(dup_target, state)
                 refusing, shadowing = would and cfg.enforcing, would and cfg.shadowing
                 if est.p90 >= cfg.min_tokens_for('Read') or would:
-                    saving = admitted_token_cost(est.p90, model, remaining_turns, carry=carry, context_tokens=context_tokens)
+                    saving = _price_or_none(est.mean, model, remaining_turns, carry=carry, context_tokens=context_tokens)
                     name = Path(str(fp)).name
                     if refusing or shadowing:
                         msg = f'[adder] Not re-read: {name} {why}. Use the copy you have. Re-issue this exact call if you need it anyway.'
                     else:
-                        msg = f'[read guard] {name} {why}. Reading it admits ~{est.p90:,} tokens again for ~${saving:,.2f} and no new information.'
+                        msg = f'[read guard] {name} {why}. Reading it admits ~{est.mean:,} tokens again for ~${saving:,.2f} and no new information.'
                     over = 0.0 if shadowing else _advice_cost(msg, model, remaining_turns, carry, context_tokens)
                     return _ledger_gate(Verdict(True, 'duplicate read of an unchanged file', kind='duplicate', message=msg, tokens=est.p90, inline=saving, saving=saving, overhead=over, advice_taken=cfg.advice_taken, estimate=est, deny=refusing, certain=True, target=dup_target, shadow=shadowing), state, cfg, 'Read')
     if tool == 'Bash':
@@ -1042,17 +1072,19 @@ def decide(tool: str, tool_input: dict, *, model: str, remaining_turns: int, cfg
     est = sizes.predict_tool(tool, tool_input)
     tokens = est.p90
     if tool in ('Task', 'Agent'):
-        return _brief_gate(tool, tool_input, tokens, est, model, remaining_turns, cfg, state, carry, context_tokens)
+        return _brief_gate(tool, tool_input, est.mean, est, model, remaining_turns, cfg, state, carry, context_tokens)
     floor = cfg.min_tokens_for(tool)
     if tokens < floor:
         return Verdict(False, f'predicted {tokens:,} tok, below the {floor:,} floor for {tool}', tokens=tokens, estimate=est)
-    inline = admitted_token_cost(tokens, model, remaining_turns, carry=carry, context_tokens=context_tokens)
+    # The bad case decides whether to look. What it costs is the usual case.
+    usual = est.mean
+    inline = admitted_token_cost(usual, model, remaining_turns, carry=carry, context_tokens=context_tokens)
     if inline < cfg.min_cost:
         return Verdict(False, f'${inline:,.2f} to carry, below the ${cfg.min_cost:.2f} floor', kind='size', tokens=tokens, inline=inline, estimate=est)
     # The refusal forces a turn: the model has to issue the Agent call the
     # read was refused in favour of, and that turn re-reads the whole context.
-    dispatch = context_tokens * Rates.for_model(model).cache_read / 1000000.0
-    _, sub, placement = placement_cost(tokens_read=tokens, summary_tokens=max(200, tokens // 10), remaining_turns=remaining_turns, main_model=model, p_redo=p_redo, carry=carry, context_tokens=context_tokens, dispatch=dispatch)
+    dispatch = context_tokens * Rates.for_model(model, prompt=context_tokens).cache_read / 1000000.0
+    _, sub, placement = placement_cost(tokens_read=usual, summary_tokens=max(200, usual // 10), remaining_turns=remaining_turns, main_model=model, p_redo=p_redo, carry=carry, context_tokens=context_tokens, dispatch=dispatch)
     if not placement.ok and placement.saving == 0.0:
         return Verdict(False, placement.reason, kind='size', tokens=tokens, inline=inline, delegated=sub, estimate=est)
     saving = inline - sub
@@ -1088,7 +1120,7 @@ def decide(tool: str, tool_input: dict, *, model: str, remaining_turns: int, cfg
     if refusing:
         msg = f'[adder] Not run as written: this {tool} admits {est.describe()} at ~${inline:,.2f} of carry, against ~${sub:,.2f} delegated. Instead, {how}. Re-issue this exact call if you need all of it.'
     else:
-        msg = f'[read guard] This {tool} admits {est.describe()} to a context re-read ~{remaining_turns:,.0f} more times: ~${inline:,.2f} to carry, vs ~${sub:,.2f} delegated to a subagent. If you need one fact from it, {how}.'
+        msg = f'[read guard] This {tool} admits {est.describe()} to a context re-read ~{_rereads(carry, remaining_turns, context_tokens):,.0f} more times: ~${inline:,.2f} to carry, vs ~${sub:,.2f} delegated to a subagent. If you need one fact from it, {how}.'
     over = _advice_cost(msg, model, remaining_turns, carry, context_tokens)
     return _ledger_gate(Verdict(True, 'predicted carry exceeds the cost of saying so', kind='size', message=msg, ask=cfg.block and tokens >= cfg.hard_tokens, tokens=tokens, inline=inline, delegated=sub, saving=saving, overhead=over, advice_taken=cfg.advice_taken, estimate=est, deny=refusing, target=target), state, cfg, tool)
 
@@ -1123,7 +1155,7 @@ def _brief_gate(tool: str, tool_input: dict, tokens: int, est, model: str, remai
     if refusing:
         msg = f'[adder] Not delegated as written: returns from here have run {est.describe()}, which costs ~${inline:,.2f} to carry. Re-issue it asking for under {BRIEF_TARGET_TOKENS:,} tokens — the findings, not the transcript — for ~${bounded:,.2f}.'
     else:
-        msg = f'[read guard] Subagent returns here have run {est.describe()}, admitted to a context re-read ~{remaining_turns:,.0f} more times: ~${inline:,.2f} to carry. Ask it for under {BRIEF_TARGET_TOKENS:,} tokens — the findings, not the transcript — and that becomes ~${bounded:,.2f}.'
+        msg = f'[read guard] Subagent returns here have run {est.describe()}, admitted to a context re-read ~{_rereads(carry, remaining_turns, context_tokens):,.0f} more times: ~${inline:,.2f} to carry. Ask it for under {BRIEF_TARGET_TOKENS:,} tokens — the findings, not the transcript — and that becomes ~${bounded:,.2f}.'
     reason, said, claims = 'a subagent return larger than a brief', '', 1
     if tier.fire:
         # Priced on the joined text, not on the two halves: what the session
@@ -1208,13 +1240,13 @@ def _duplicate_gate(tool_input: dict, hits: list[tuple[ReadTarget, str]], model:
     refusing, shadowing = would and cfg.enforcing, would and cfg.shadowing
     if est.p90 < cfg.min_tokens_for('Bash') and not would:
         return None
-    saving = admitted_token_cost(est.p90, model, remaining_turns, carry=carry, context_tokens=context_tokens)
+    saving = _price_or_none(est.mean, model, remaining_turns, carry=carry, context_tokens=context_tokens)
     name = Path(hits[0][0].path).name
     more = f', as are the {len(hits) - 1} other files it reads' if len(hits) > 1 else ''
     if refusing or shadowing:
         msg = f'[adder] Not run: {name} {why}{more}. The copy this context already holds is the same bytes — use it. Re-issue this exact call if you need it anyway.'
     else:
-        msg = f'[read guard] {name} {why}{more}. Running this admits ~{est.p90:,} tokens again for ~${saving:,.2f} and no new information.'
+        msg = f'[read guard] {name} {why}{more}. Running this admits ~{est.mean:,} tokens again for ~${saving:,.2f} and no new information.'
     over = 0.0 if shadowing else _advice_cost(msg, model, remaining_turns, carry, context_tokens)
     v = _ledger_gate(Verdict(True, 'shell re-read of a file the context already holds', kind='duplicate', message=msg, tokens=est.p90, inline=saving, saving=saving, overhead=over, advice_taken=cfg.advice_taken, estimate=est, deny=refusing, certain=True, target=target, shadow=shadowing), state, cfg, 'Bash')
     return v if v.fire else None
@@ -1244,7 +1276,7 @@ def _aggregate_gate(sh: str, running: int, calls: int, model: str, remaining_tur
     if refusing:
         msg = f'[adder] Not run: `{sh}` has already admitted ~{running:,} tokens over {calls:,} calls this session, ~${inline:,.2f} of carry. Each was small; the total is not. Read it once, delegate it, or keep the results out of context — or re-issue to run it anyway.'
     else:
-        msg = f'[read guard] `{sh}` has run {calls:,} times this session and admitted ~{running:,} tokens ({per_call:,} a call) into a context re-read ~{remaining_turns:,.0f} more times — ~${inline:,.2f} of carry. Each call was small; the total is not. Read it once, delegate it, or keep the results out of the main context.'
+        msg = f'[read guard] `{sh}` has run {calls:,} times this session and admitted ~{running:,} tokens ({per_call:,} a call) into a context re-read ~{_rereads(carry, remaining_turns, context_tokens):,.0f} more times — ~${inline:,.2f} of carry. Each call was small; the total is not. Read it once, delegate it, or keep the results out of the main context.'
     over = _advice_cost(msg, model, remaining_turns, carry, context_tokens)
     saving = inline * 0.5
     return _ledger_gate(Verdict(True, 'one command shape has admitted more than the floor', kind='aggregate', message=msg, tokens=running, inline=inline, saving=saving, overhead=over, advice_taken=cfg.advice_taken, deny=refusing, target=target), state, cfg, 'Bash')
@@ -1257,7 +1289,19 @@ def _advice_cost(message: str, model: str, remaining_turns: int, carry, context_
     turns is real money at Opus rates, and it is money the guard spends whether
     or not its advice is taken.
     """
-    return admitted_token_cost(est_tokens(message), model, remaining_turns, carry=carry, context_tokens=context_tokens)
+    return _price_or_none(est_tokens(message), model, remaining_turns, carry=carry, context_tokens=context_tokens)
+
+
+def _price_or_none(n_tokens: int, model: str, remaining_turns: int, **how) -> float:
+    """`admitted_token_cost`, or 0 for a model with no price.
+
+    Only for what does not rest on the price. Refusing a read the context already
+    holds is right on any model, and looking its price up raised.
+    """
+    try:
+        return admitted_token_cost(n_tokens, model, remaining_turns, **how)
+    except LookupError:
+        return 0.0
 
 def _ledger_gate(v: Verdict, state: GuardState, cfg: Settings, tool: str='') -> Verdict:
     """The guard's own solvency test, applied before it is allowed to speak.
@@ -1277,7 +1321,7 @@ def _ledger_gate(v: Verdict, state: GuardState, cfg: Settings, tool: str='') -> 
         return Verdict(False, f'already advised {state.fires} times this session', kind=v.kind, tokens=v.tokens, inline=v.inline, delegated=v.delegated, saving=v.saving, overhead=v.overhead, advice_taken=cfg.advice_taken, estimate=v.estimate)
     if tool and state.fires_by_tool.get(tool, 0) >= cfg.max_fires_for(tool):
         return Verdict(False, f'already advised {state.fires_by_tool.get(tool, 0)} times about {tool} this session', kind=v.kind, tokens=v.tokens, inline=v.inline, delegated=v.delegated, saving=v.saving, overhead=v.overhead, advice_taken=cfg.advice_taken, estimate=v.estimate)
-    if v.net <= 0:
+    if v.net <= 0 and not (v.deny and v.certain and v.tokens and not (v.inline or v.overhead)):
         return Verdict(False, f'saying so costs ${v.overhead:,.4f} to carry and is worth ${v.saving * cfg.advice_taken:,.4f}', kind=v.kind, tokens=v.tokens, inline=v.inline, delegated=v.delegated, saving=v.saving, overhead=v.overhead, advice_taken=cfg.advice_taken, estimate=v.estimate)
     return v
 
@@ -1395,7 +1439,7 @@ def observe(tool: str, tool_input: dict, state: GuardState, verdict: Verdict, *,
             state.wrote[key] = time.time() if now is None else now
             content = tool_input.get('content')
             if isinstance(content, str):
-                state.wrote_hash[key] = _sha256(content.encode('utf-8'))
+                state.wrote_hash[key] = _sha256(content.encode('utf-8', 'surrogatepass'))
             else:
                 state.wrote_hash.pop(key, None)
             state.reads.pop(key, None)
@@ -1547,7 +1591,7 @@ def load_fires(path: Path | None=None) -> list[dict]:
             for line in fh:
                 try:
                     row = json.loads(line)
-                except (json.JSONDecodeError, ValueError):
+                except (ValueError, RecursionError):
                     continue
                 if isinstance(row, dict) and row.get('session'):
                     out.append(row)
@@ -1670,7 +1714,12 @@ def uptake(root=None, *, log: Path | None=None) -> Uptake:
     if not fires:
         return Uptake()
     calls: dict[str, list[tuple[str, str, str, bool, str]]] = {}
-    for session, _model, tool, inp, ts in iter_calls(root or DEFAULT_ROOT):
+    # Only the sessions something fired in, from files written since the first
+    # fire. This parsed every tool call on disk to look up a few of them.
+    first = min((_num(f.get('ts')) for f in fires if _iso(f.get('ts'))), default=0.0)
+    for session, _model, tool, inp, ts in iter_calls(
+            root or DEFAULT_ROOT, sessions={str(f.get('session') or '') for f in fires},
+            written_since=max(0.0, first - 86_400)):
         cmd = (inp or {}).get('command') or ''
         calls.setdefault(session, []).append((ts, tool, _leading(inp) if tool == 'Bash' else '', is_bounded(cmd) if tool == 'Bash' else bool((inp or {}).get('limit')), Path(str((inp or {}).get('file_path') or '')).name))
     judged = changed = 0
@@ -1736,6 +1785,7 @@ class Replay:
     biggest: list[tuple[float, str]] = field(default_factory=list)
     refusals: int = 0
     prevented: float = 0.0
+    unpriced: int = 0          # calls on a model with no price, left out of the rest
 
     @property
     def net(self) -> float:
@@ -1776,78 +1826,174 @@ def replay(root=None, *, cfg: Settings | None=None, sizes: SizeModel | None=None
     Read-only: it never writes state, so replaying does not disturb a live
     session's memory.
     """
+    cfg = cfg or Settings.resolve()
+    return replay_each([(cfg, cfg.advice_taken if advice_taken is None else advice_taken)],
+                       root, sizes=sizes, top=top)[0]
+
+
+def replay_each(runs: list[tuple[Settings, float]], root=None, *,
+                sizes: SizeModel | None=None, top: int=8) -> list[Replay]:
+    """`replay` for several (settings, uptake) pairs, over one read of the transcripts.
+
+    Reading them is nearly all of the time, and `adder validate` asks twice.
+    """
     from adder.core.shapes import DEFAULT_ROOT, iter_calls, load_model
     from adder.measure.session.horizon import load as load_horizon
-    cfg = cfg or Settings.resolve()
     # The tier clause is switched off for the replay, and this is not a detail.
     # `bench` already models what routing delegated work to a cheaper tier is
     # worth, as its own rung ("+ the tier agents"); counting the sentence that
     # argues for it here as well would book one dollar twice and inflate every
     # ratio taken against the null configuration. What this function measures is
     # the read guard.
-    cfg = replace(cfg, route=False)
+    arms = [(replace(cfg, route=False), taken, Replay(), {}) for cfg, taken in runs]
     sizes = sizes or load_model()
-    taken = cfg.advice_taken if advice_taken is None else advice_taken
     # Fitted to the corpus being replayed, not to the default one. The replay
     # walks `iter_calls(root)` and priced every one of those calls with a
     # horizon built from `~/.claude/projects` -- two different workloads in one
     # number, and now that the horizon cache is keyed by root the mismatch is
     # exact rather than merely likely.
     horizon = load_horizon(root or DEFAULT_ROOT)
-    rep = Replay()
-    states: dict[str, GuardState] = {}
     seen_turns: dict[str, int] = {}
     for session, model, tool, inp, _ts in iter_calls(root or DEFAULT_ROOT, by_context=True):
-        rep.calls += 1
-        state = states.get(session)
-        if state is None:
-            state = states[session] = GuardState()
-            rep.sessions += 1
-        i = seen_turns[session] = seen_turns.get(session, 0) + 1
-        remaining = horizon.mean_remaining(i)
-        if not needs_pricing(tool, inp, sizes=sizes, state=state, cfg=cfg):
-            observe(tool, inp, state, Verdict(False, 'below floor'), sizes=sizes)
-            continue
-        rep.priced += 1
-        v = decide(tool, inp, model=model, remaining_turns=int(remaining), cfg=cfg, sizes=sizes, state=state)
-        if ':' in session and not v.certain:
-            # The live rule for a subagent context: only a duplicate is acted
-            # on, because anything priced is priced on the parent's horizon.
-            v = Verdict(False, 'subagent: only a certain duplicate is acted on')
-        observe(tool, inp, state, v, sizes=sizes)
-        if not v.fire:
-            continue
-        rep.fires += 1
-        rep.by_kind[v.kind] = rep.by_kind.get(v.kind, 0) + 1
-        # A refusal is booked whole and a sentence is booked discounted, which
-        # is the same rule `Verdict.uptake` applies live. Keeping the two in
-        # separate fields rather than summing them here is the point: it is
-        # what lets the report say how much of its own headline is an
-        # assumption.
-        if v.deny:
-            rep.refusals += 1
-            rep.prevented += v.saving
-            credited = v.saving
-        else:
-            rep.saving += v.saving * taken
-            credited = v.saving * taken
-        rep.overhead += v.overhead
-        rep.biggest.append((credited, f'{v.kind}: {v.message[13:110]}'))
-    rep.biggest.sort(reverse=True)
-    rep.biggest = rep.biggest[:top]
-    return rep
+        priced = is_priced(model)
+        if priced:
+            i = seen_turns[session] = seen_turns.get(session, 0) + 1
+            remaining = int(horizon.mean_remaining(i))
+        for cfg, taken, rep, states in arms:
+            if not priced:
+                # Raw calls, so nothing has dropped these yet. One raised out of
+                # `decide` and took `adder guard` and `adder validate` with it.
+                rep.unpriced += 1
+                continue
+            _replay_call(rep, states, session, model, tool, inp, remaining,
+                         cfg=cfg, sizes=sizes, taken=taken)
+    for _, _, rep, _ in arms:
+        rep.biggest.sort(reverse=True)
+        rep.biggest = rep.biggest[:top]
+    return [rep for _, _, rep, _ in arms]
+
+
+def _replay_call(rep: Replay, states: dict[str, GuardState], session: str, model: str,
+                 tool: str, inp: dict, remaining: int, *, cfg: Settings,
+                 sizes: SizeModel, taken: float) -> None:
+    """One recorded call, as the guard would have judged it under `cfg`."""
+    rep.calls += 1
+    state = states.get(session)
+    if state is None:
+        state = states[session] = GuardState()
+        rep.sessions += 1
+    if not needs_pricing(tool, inp, sizes=sizes, state=state, cfg=cfg):
+        observe(tool, inp, state, Verdict(False, 'below floor'), sizes=sizes)
+        return
+    rep.priced += 1
+    v = decide(tool, inp, model=model, remaining_turns=remaining, cfg=cfg, sizes=sizes, state=state)
+    if ':' in session and not v.certain:
+        # The live rule for a subagent context: only a duplicate is acted
+        # on, because anything priced is priced on the parent's horizon.
+        v = Verdict(False, 'subagent: only a certain duplicate is acted on')
+    observe(tool, inp, state, v, sizes=sizes)
+    if not v.fire:
+        return
+    rep.fires += 1
+    rep.by_kind[v.kind] = rep.by_kind.get(v.kind, 0) + 1
+    # A refusal is booked whole and a sentence is booked discounted, which
+    # is the same rule `Verdict.uptake` applies live. Keeping the two in
+    # separate fields rather than summing them here is the point: it is
+    # what lets the report say how much of its own headline is an
+    # assumption.
+    if v.deny:
+        rep.refusals += 1
+        rep.prevented += v.saving
+        credited = v.saving
+    else:
+        rep.saving += v.saving * taken
+        credited = v.saving * taken
+    rep.overhead += v.overhead
+    rep.biggest.append((credited, f'{v.kind}: {v.message[13:110]}'))
+
+
 # Inside the package, not under `.claude/`. The wheel prunes `.claude/`, so for
 # four releases the hook this path names existed only in a git checkout and every
 # `pip install` user was handed an install snippet pointing at nothing.
 HOOK_RELPATH = 'adder/decide/hooks/pretooluse_read_guard.py'
-# Every spelling of "the read guard is declared here" that this tool has ever
-# written. Three, because the command form changed twice: an absolute script
-# path, `-m <module>`, and `adder hook read-guard` -- the last so a
-# project-scope install names something that resolves on somebody else's
-# machine. `installed_in` matching only the first meant that after the change
-# an installed guard reported as absent, which is the same as reporting that
-# nothing is preventing spend when something is.
-HOOK_MARKERS: tuple[str, ...] = ('pretooluse_read_guard', 'hook read-guard')
+
+def commands(settings: object) -> list[str]:
+    """Every hook command a settings file declares. Any shape, never raises."""
+    hooks = settings.get('hooks') if isinstance(settings, dict) else None
+    return [str(e.get('command', ''))
+            for groups in (hooks.values() if isinstance(hooks, dict) else ())
+            for g in (groups if isinstance(groups, list) else ()) if isinstance(g, dict)
+            for e in (g.get('hooks') if isinstance(g.get('hooks'), list) else ())
+            if isinstance(e, dict)]
+
+
+def ships_hook(path: Path) -> bool:
+    """Is this a place adder itself keeps a hook script?
+
+    In the package, or in a checkout's `.claude/hooks`, where releases before 0.2
+    kept them. An absolute path to one that is gone is a checkout that moved,
+    except under the user's own `~/.claude`, where we never put a script.
+    """
+    if path.parts[-4:-1] == ('adder', 'decide', 'hooks'):
+        return True
+    if path.parts[-3:-1] != ('.claude', 'hooks') or not path.is_absolute():
+        return False
+    root = path.parents[2]
+    return (root / 'adder' / 'decide').is_dir() or (
+        not os.path.lexists(path) and root.resolve() != Path.home().resolve())
+
+
+def runs_hook(command: str, script: str, module: str, name: str) -> bool:
+    """Does this command end up running this hook of ours, whoever wrote it?
+
+    Answers "is it installed", for `on`, `status` and `doctor`. It is not licence
+    to touch the line: `auto._as_written` is, and `off` used this one, so it
+    deleted hooks of the user's own that shared a script's name or wrapped it.
+    """
+    if (re.search(rf'(?<![\w.]){re.escape(module)}(?![\w.])', command)
+            or re.search(rf'(?<![\w.-])adder(\.exe)?["\']? hook {re.escape(name)}(?![\w-])', command)):
+        return True
+    lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    try:
+        words = list(lex)
+    except ValueError:
+        return False
+    for word in words:
+        if word != command and ' ' in word and runs_hook(word, script, module, name):
+            return True                                          # bash -c '...'
+        if not word.endswith('.py'):
+            continue
+        here = re.sub(r'\$\{?CLAUDE_PROJECT_DIR\}?', lambda _: os.getcwd(), word)
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            path = Path(os.path.expandvars(here)).expanduser()
+            # One that is gone counts only where the path is spelled out: through a
+            # variable, the answer would depend on where this was asked.
+            if (path.name == script and ships_hook(path)
+                    and (path == Path(word) or path.exists())):
+                return True
+            if _wraps(path.read_text(encoding='utf-8', errors='replace'), script, module):
+                return True
+    return False
+
+
+def _wraps(source: str, script: str, module: str) -> bool:
+    """Does this script import our hook, or name it to `runpy`? Parsed, so that a
+    comment about it does not count."""
+    import ast
+    try:
+        nodes = list(ast.walk(ast.parse(source)))
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    package, _, leaf = module.rpartition('.')
+    return any(
+        (isinstance(n, ast.Import) and any(a.name == module for a in n.names))
+        or (isinstance(n, ast.ImportFrom) and (
+            n.module == module or (n.module == package and any(a.name == leaf for a in n.names))))
+        or (isinstance(n, ast.Constant) and isinstance(n.value, str) and (
+            n.value == module or n.value.endswith(f'adder/decide/hooks/{script}')))
+        for n in nodes)
+
 
 def hook_path(repo: Path | None=None) -> Path:
     """Absolute path to the shipped hook, for the install snippet.
@@ -1899,11 +2045,9 @@ def installed_in(cwd=None) -> list[Path]:
             blob = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        try:
-            text = json.dumps(blob)
-        except (TypeError, ValueError):
-            continue
-        if any(m in text for m in HOOK_MARKERS):
+        if any(runs_hook(c, 'pretooluse_read_guard.py',
+                         'adder.decide.hooks.pretooluse_read_guard', 'read-guard')
+               for c in commands(blob)):
             found.append(path)
     return found
 
@@ -2154,15 +2298,15 @@ def capture_gap(cfg: Settings | None=None) -> list[str]:
     """Why the guard captures less of a lever than the lever is worth.
 
     Two commands price the duplicate-read lever and they disagree by about 4x
-    on the same corpus. Both are right, and printing two correct numbers in two
+    on the same corpus. Neither is wrong, and printing two correct numbers in two
     different reports with nothing between them is the same as printing one
     wrong one: the reader has no way to know they are not the same quantity.
 
     `adder savings` measures the **pool** -- every token admitted to a context
-    that already held it, over the whole corpus. `adder bench` prices the
-    **guard**, which is a hook with a memory, a budget and a rule about not
-    refusing twice. The list below is the difference, item by item, with this
-    machine's own settings in it. None of these are defects; three of them are
+    that already held it, over the whole corpus. `adder bench` counts only the
+    results that brought nothing new, which a refusal could prevent. The list
+    below is why the **guard** collects less again: it is a hook with a memory, a
+    budget and a rule about not refusing twice. This machine's settings are in it. None of these are defects; three of them are
     the safety properties that make refusing survivable at all.
     """
     cfg = cfg or Settings.resolve()
@@ -2394,6 +2538,8 @@ def report(root=None, *, learn: bool=False, explain: str | None=None, replay_it:
             out += [kv('calls', 'none found')]
         else:
             out += [kv('tool calls replayed', f'{r.calls:,} across {r.sessions:,} sessions'), kv('cost a parse', f'{r.lookup_rate:.2%} of calls'), kv('times it would speak', f'{r.fires:,} ({r.fire_rate:.2%} of calls)'), kv('by kind', ', '.join((f'{k} {n:,}' for k, n in sorted(r.by_kind.items()))) or '—'), kv(f'saving at {cfg.advice_taken:.0%} uptake', money(r.saving)), kv('cost of saying it', money(r.overhead)), kv('net', money(r.net))]
+            if r.unpriced:
+                out.append(kv('left out', f'{r.unpriced:,} calls on a model with no price'))
             if r.refusals:
                 out += [kv('of which refused', f'{r.refusals:,} calls that would not have happened'), kv('prevented outright', money(r.prevented) + '   no uptake assumption'), kv('assumed share', f'{r.assumed_share:.0%} of the total rests on the uptake prior')]
             if r.biggest:
@@ -2499,10 +2645,11 @@ def main(argv: list[str] | None=None) -> int:
         from adder.core.shapes import SizeModel, load_model
         sizes = SizeModel.learn(a.root) if a.learn else load_model()
         cfg = Settings.resolve()
-        out = {'installed': [str(w) for w in installed_in()], 'model': {'calls': sizes.calls, 'shapes': len(sizes.shapes), 'age_s': None if sizes.age_s == float('inf') else sizes.age_s}, 'ledger': ledger(cfg.state_path), 'uptake': {'fires': uptake(a.root).fires, 'rate': round(uptake(a.root).rate, 4), 'measured': uptake(a.root).measured}, 'settings': {'min_tokens': cfg.min_tokens, 'min_cost': cfg.min_cost, 'block': cfg.block, 'advice_taken': cfg.advice_taken, 'max_fires': cfg.max_fires}}
+        up = uptake(a.root)
+        out = {'installed': [str(w) for w in installed_in()], 'model': {'calls': sizes.calls, 'shapes': len(sizes.shapes), 'age_s': None if sizes.age_s == float('inf') else sizes.age_s}, 'ledger': ledger(cfg.state_path), 'uptake': {'fires': up.fires, 'rate': round(up.rate, 4), 'measured': up.measured}, 'settings': {'min_tokens': cfg.min_tokens, 'min_cost': cfg.min_cost, 'block': cfg.block, 'advice_taken': cfg.advice_taken, 'max_fires': cfg.max_fires}}
         if a.replay:
             r = replay(a.root, cfg=cfg, sizes=sizes)
-            out['replay'] = {'calls': r.calls, 'sessions': r.sessions, 'priced': r.priced, 'fires': r.fires, 'by_kind': r.by_kind, 'fire_rate': round(r.fire_rate, 5), 'lookup_rate': round(r.lookup_rate, 5), 'saving': round(r.saving, 4), 'overhead': round(r.overhead, 4), 'net': round(r.net, 4), 'refusals': r.refusals, 'prevented': round(r.prevented, 4), 'assumed_share': round(r.assumed_share, 4)}
+            out['replay'] = {'calls': r.calls, 'unpriced': r.unpriced, 'sessions': r.sessions, 'priced': r.priced, 'fires': r.fires, 'by_kind': r.by_kind, 'fire_rate': round(r.fire_rate, 5), 'lookup_rate': round(r.lookup_rate, 5), 'saving': round(r.saving, 4), 'overhead': round(r.overhead, 4), 'net': round(r.net, 4), 'refusals': r.refusals, 'prevented': round(r.prevented, 4), 'assumed_share': round(r.assumed_share, 4)}
         print(json.dumps(out, indent=2))
         return 0
     print(report(a.root, learn=a.learn, explain=a.explain, replay_it=a.replay))

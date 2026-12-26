@@ -594,6 +594,17 @@ class Estimate:
     source: str             # "shape", "head", "stat", "prior", "declared"
 
     @property
+    def mean(self) -> int:
+        """The size to put a price on; `p90` is only for deciding whether to look.
+
+        The guard priced p90, and a bad case is not what a call costs on average:
+        292,096 shell results here had a p90 of 1,978 tokens and came to 1,013.
+        This weighting (Swanson's, with the median standing in for the low end)
+        gives 1,032 there, and 720 against 680 for a subagent's reply.
+        """
+        return round(0.7 * self.p50 + 0.3 * self.p90)
+
+    @property
     def measured(self) -> bool:
         """Whether this rests on evidence rather than on the shipped prior.
 
@@ -912,7 +923,7 @@ def iter_results(root: Path | str = DEFAULT_ROOT, *,
     pending: dict[str, tuple[str, dict]] = {}
     seen_use: set[str] = set()
     answered: set[str] = set()
-    for path in transcripts(root):
+    for path in transcripts(root, window=window):
         try:
             fh = path.open(encoding="utf-8", errors="replace")
         except OSError:
@@ -923,7 +934,7 @@ def iter_results(root: Path | str = DEFAULT_ROOT, *,
                     continue
                 try:
                     d = json.loads(line)
-                except (json.JSONDecodeError, ValueError):
+                except (ValueError, RecursionError):
                     continue
                 if window is not None and not window.keeps_record(d, path.parent.name):
                     continue
@@ -938,7 +949,7 @@ def iter_results(root: Path | str = DEFAULT_ROOT, *,
                         if uid in seen_use:
                             continue
                         seen_use.add(uid)
-                        pending[uid] = (str(b.get("name") or "?"), b.get("input") or {})
+                        pending[uid] = (str(b.get("name") or "?"), mapping(b, "input"))
                     elif b.get("type") == "tool_result":
                         uid = str(b.get("tool_use_id") or "")
                         if not uid or uid in answered:
@@ -951,8 +962,13 @@ def iter_results(root: Path | str = DEFAULT_ROOT, *,
                         yield tool, inp, est_tokens(flatten_text(b.get("content")))
 
 
+_SESSION_NAME = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+_SESSION_ID = re.compile(r'"sessionId":\s*"([^"]*)"')
+
+
 def iter_calls(root: Path | str = DEFAULT_ROOT, *, window=None,
-               by_context: bool = False) -> Iterable[tuple[str, str, str, dict, str]]:
+               by_context: bool = False, sessions: set[str] | None = None,
+               written_since: float = 0.0) -> Iterable[tuple[str, str, str, dict, str]]:
     """Yield `(session, model, tool, input, timestamp)` for every call, in order.
 
     `iter_results` pairs a call with its answer and is the right shape for
@@ -964,8 +980,25 @@ def iter_calls(root: Path | str = DEFAULT_ROOT, *, window=None,
     the parent's session id they are recorded under. A replay of the guard
     needs it for the reason the live hook does: a subagent's context is not
     its parent's, and pooling them books refusals that would have been wrong.
+
+    `sessions` keeps only those conversations, checked before the record is
+    parsed. `written_since` (epoch seconds) skips files last written earlier.
+    A file named after another conversation is not opened: reading 34,000 of
+    them to find 16 sessions was half of `adder doctor`. History copied into a
+    forked session's file (4 files in 6,000) is left to the file it came from.
     """
-    for path in transcripts(root):
+    for path in transcripts(root, window=window):
+        if sessions is not None:
+            owners = [n for n in (path.stem, *(p.name for p in path.parents))
+                      if _SESSION_NAME.match(n)]
+            if owners and sessions.isdisjoint(owners):
+                continue
+        if written_since:
+            try:
+                if path.stat().st_mtime < written_since:
+                    continue
+            except OSError:
+                continue
         try:
             fh = path.open(encoding="utf-8", errors="replace")
         except OSError:
@@ -976,16 +1009,22 @@ def iter_calls(root: Path | str = DEFAULT_ROOT, *, window=None,
             for line in fh:
                 if '"tool_use"' not in line:
                     continue
+                # All of them: a tool's own input may carry a `sessionId` too.
+                if (sessions is not None and (ids := _SESSION_ID.findall(line))
+                        and sessions.isdisjoint(ids)):
+                    continue
                 try:
                     d = json.loads(line)
-                except (json.JSONDecodeError, ValueError):
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(d, dict):
                     continue
                 if window is not None and not window.keeps_record(d, path.parent.name):
                     continue
                 if d.get("type") != "assistant":
                     continue
                 msg = mapping(d, "message")
-                model = msg.get("model") or model
+                model = str(msg.get("model") or model)
                 content = msg.get("content")
                 if not isinstance(content, list):
                     continue
@@ -1001,7 +1040,7 @@ def iter_calls(root: Path | str = DEFAULT_ROOT, *, window=None,
                             continue
                         seen.add(uid)
                     yield (session, model, str(b.get("name") or "?"),
-                           b.get("input") or {}, d.get("timestamp") or "")
+                           mapping(b, "input"), d.get("timestamp") or "")
 
 
 def refresh(root: Path | str = DEFAULT_ROOT, *, path: Path | None = None,

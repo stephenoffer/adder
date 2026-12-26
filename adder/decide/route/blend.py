@@ -65,6 +65,7 @@ import json
 import sys
 from dataclasses import dataclass, field
 
+from adder.core import settings as _settings
 from adder.util import render
 from adder.util.stats import share
 
@@ -247,13 +248,13 @@ class Report:
 def analyse(
     tasks: list[Task],
     *,
-    model: str = "claude-opus-5",
+    model: str | None = None,
     ttl_s: float = DEFAULT_TTL_S,
     task_s: float = DEFAULT_TASK_S,
 ) -> Report:
     from adder.pricing.cost import Rates
 
-    r = Rates.for_model(model)
+    r = Rates.for_model(model or _settings.session_model())
     kw = {"in_rate": r.inp, "cache_read_rate": r.cache_read,
           "cache_write_rate": r.cache_write, "out_rate": r.out,
           "task_s": task_s}
@@ -381,7 +382,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("path", nargs="?", type=Path,
                     help="JSONL queue: group, prefix_tokens, own_tokens, out_tokens")
-    ap.add_argument("--model", default="claude-opus-5")
+    ap.add_argument("--model", default=_settings.session_model())
     ap.add_argument("--ttl", type=float, default=DEFAULT_TTL_S,
                     help="seconds a prefix survives unused (default 300)")
     ap.add_argument("--task-seconds", type=float, default=DEFAULT_TASK_S,

@@ -35,6 +35,7 @@ results are written only to the `--out` path you name.
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -43,13 +44,15 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from adder.evaluate.replay.trial_tasks import BY_ID, TASKS, Task
+from adder.evaluate.replay.trial_hard import HARD
+from adder.evaluate.replay.trial_tasks import LONG, TASKS, Task
 
-BASELINE_MODEL = "claude-opus-5"
+BASELINE_MODEL = "claude-opus-5-5"
 # The ceiling per session. A run that hits it is a failure for that arm, which
 # is the honest reading: the work did not get done for that money.
 SESSION_CAP_USD = 4.0
-TIMEOUT_S = 1_200
+TIMEOUT_S = 2_400
+BY_ID: dict[str, Task] = {t.id: t for t in TASKS + LONG + HARD}
 
 
 @dataclass(frozen=True)
@@ -68,11 +71,18 @@ class Arm:
     # tests the agent was shown, never the hidden ones: a user sees the first,
     # and deciding on the second would be grading with the answer key.
     escalate: str = ""
+    # Claude Code's `autoCompactWindow`. Haiku 5.5 costs five times as much once
+    # a prompt passes 100K tokens, so its arms are kept under that.
+    window: int | None = None
+    # `auto on --check`: the model plans, and a Haiku worker that the visible
+    # tests hold to account does the work.
+    checked: bool = False
+    worker: str = "haiku"
 
 
 ARMS: dict[str, Arm] = {
     "baseline": Arm("baseline", BASELINE_MODEL),
-    "adder-sonnet": Arm("adder-sonnet", "claude-sonnet-5", "medium", True, True),
+    "adder-sonnet": Arm("adder-sonnet", "claude-sonnet-5-6", "medium", True, True),
     "adder-opus55": Arm("adder-opus55", "claude-opus-5-5", "medium", True, True),
 }
 # The terseness `plan` prices at 30% of output, written as an instruction. Not
@@ -81,20 +91,28 @@ TERSE = ("Work tersely. Do not narrate what you are about to do or summarise wha
          "you did; do not restate code or file contents; read only the parts of "
          "files you need. Your final message is one or two sentences.")
 CANDIDATES: dict[str, Arm] = {
-    "adder-sonnet-terse": Arm("adder-sonnet-terse", "claude-sonnet-5", "medium",
+    "adder-sonnet-terse": Arm("adder-sonnet-terse", "claude-sonnet-5-6", "medium",
                               True, True, TERSE),
     # One continuous session, like the baseline. On `sprawl` a restart per part
     # cost more than it saved: 16 openings of a ~21K-token prefix, against a
     # baseline whose narrow reads never let its context grow. `plan` solves a
     # 34-turn cadence from exactly that trade-off; a restart every part is not
     # what it recommends, and this arm measures the gap.
-    "adder-sonnet-cont": Arm("adder-sonnet-cont", "claude-sonnet-5", "medium",
+    "adder-sonnet-cont": Arm("adder-sonnet-cont", "claude-sonnet-5-6", "medium",
                              True, False, TERSE),
-    # Haiku 4.5 rejects `effort`, so neither Haiku arm sets one.
-    "adder-haiku": Arm("adder-haiku", "claude-haiku-4-5", None, True, True, TERSE),
-    "adder-haiku-cont": Arm("adder-haiku-cont", "claude-haiku-4-5", None, True, False, TERSE),
-    "adder-cascade": Arm("adder-cascade", "claude-haiku-4-5", None, True, True, TERSE,
-                         escalate="claude-sonnet-5"),
+    # The Haiku arms run at the model's default effort.
+    "adder-haiku": Arm("adder-haiku", "claude-haiku-5-5", None, True, True, TERSE,
+                       window=100_000),
+    "adder-haiku-cont": Arm("adder-haiku-cont", "claude-haiku-5-5", None, True, False, TERSE,
+                            window=100_000),
+    "adder-cascade": Arm("adder-cascade", "claude-haiku-5-5", None, True, True, TERSE,
+                         escalate="claude-sonnet-5-6", window=100_000),
+    "adder-checked": Arm("adder-checked", BASELINE_MODEL, None, True, checked=True),
+    "adder-checked-sonnet": Arm("adder-checked-sonnet", BASELINE_MODEL, None, True, checked=True,
+                                worker="sonnet"),
+    # One Haiku session rather than one per part, for the reason given above.
+    "adder-cascade-cont": Arm("adder-cascade-cont", "claude-haiku-5-5", None, True, False,
+                              TERSE, escalate="claude-sonnet-5-6", window=100_000),
 }
 ALL_ARMS: dict[str, Arm] = {**ARMS, **CANDIDATES}
 
@@ -175,6 +193,12 @@ def settings_for(arm: Arm, state: Path) -> dict:
     from adder.decide import auto
 
     blob, _ = auto.merge({})
+    if arm.checked:
+        blob, _ = auto.merge(blob, which=auto.CHECK_HOOKS)
+        for h in auto.CHECK_HOOKS:           # the check comes from this run's own file
+            blob["hooks"][h["event"]][0]["hooks"][0]["command"] += f" {shlex.quote(str(state / 'checks.json'))}"
+    if arm.window:
+        blob["autoCompactWindow"] = arm.window
     return blob
 
 
@@ -200,6 +224,8 @@ def command(arm: Arm, prompt: str, settings: Path, cap: float) -> list[str]:
            "--max-budget-usd", f"{cap:.2f}", "--permission-mode", "acceptEdits",
            "--allowedTools", "Read", "Edit", "Write", "Glob", "Grep",
            f"Bash({py}:*)", "Bash(python3:*)", "Bash(ls:*)", "Bash(cat:*)"]
+    if arm.checked:
+        cmd.append("Agent")
     if arm.effort:
         cmd += ["--effort", arm.effort]
     if arm.system:
@@ -220,6 +246,8 @@ def grade(work: Path, task: Task) -> tuple[bool, str]:
     r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
                         "tests", "tests_hidden"], cwd=work, capture_output=True,
                        text=True, timeout=300)
+    # Not left for a later run beside this one to read.
+    shutil.rmtree(work / "tests_hidden", ignore_errors=True)
     last = (r.stdout.strip().splitlines() or [r.stderr.strip()[-200:]])[-1]
     return r.returncode == 0, last
 
@@ -239,15 +267,24 @@ def run_one(task: Task, arm: Arm, repeat: int, *, cap: float = SESSION_CAP_USD,
     state.mkdir()
     _write(work, task.files)
     if arm.adder:
-        from adder.decide.auto import AGENTS, agents_dir
+        from adder.decide.auto import AGENTS, WORKER, WORKER_SONNET, agent_text, agents_dir
 
         dst = work / ".claude" / "agents"
         dst.mkdir(parents=True)
         for name in AGENTS:
             if (agents_dir() / name).is_file():
                 shutil.copy(agents_dir() / name, dst / name)
+        if arm.checked:
+            name = WORKER_SONNET if arm.worker == "sonnet" else WORKER
+            (dst / name).write_text(agent_text(name), encoding="utf-8")
     settings = state / "settings.json"
     settings.write_text(json.dumps(settings_for(arm, state)), encoding="utf-8")
+    if arm.checked:
+        (state / "checks.json").write_text(json.dumps({"checks": {
+            str(work.resolve()): {
+                "command": f"{sys.executable} -m pytest -q -p no:cacheprovider tests",
+                "worker": arm.worker}}}),
+            encoding="utf-8")
     cost, turns, sessions, note = 0.0, 0, 0, ""
     for prompt in prompts(task, arm):
         session_cap = min(cap, spend_left - cost)
@@ -261,6 +298,10 @@ def run_one(task: Task, arm: Arm, repeat: int, *, cap: float = SESSION_CAP_USD,
             out = json.loads(done.stdout or "{}")
         except (subprocess.TimeoutExpired, json.JSONDecodeError) as e:
             note = f"session failed: {type(e).__name__}"
+            if isinstance(e, subprocess.TimeoutExpired):
+                # What it spent is unknown. Counted as nothing, it was money the
+                # budget could not see.
+                cost, note = cost + session_cap, note + ", cost counted at its cap"
             break
         why = _infra_failure(out)
         if why:
@@ -276,6 +317,8 @@ def run_one(task: Task, arm: Arm, repeat: int, *, cap: float = SESSION_CAP_USD,
         prompt = (_preamble() + "An earlier session attempted the tasks below and "
                   "left tests failing. Finish them:\n" + body)
         session_cap = min(cap, spend_left - cost)
+        # Its own settings: the window is there for the cheap model's price.
+        settings.write_text(json.dumps(settings_for(up, state)), encoding="utf-8")
         if session_cap > 0.05:
             try:
                 done = subprocess.run(command(up, prompt, settings, session_cap),
@@ -289,9 +332,11 @@ def run_one(task: Task, arm: Arm, repeat: int, *, cap: float = SESSION_CAP_USD,
                 sessions += 1
                 cost += float(out.get("total_cost_usd") or 0.0)
                 turns += int(out.get("num_turns") or 0)
-                note = "escalated"
+                note = "escalated" + (f" after: {note}" if note else "")
             except (subprocess.TimeoutExpired, json.JSONDecodeError) as e:
                 note = f"escalation failed: {type(e).__name__}"
+                if isinstance(e, subprocess.TimeoutExpired):
+                    cost, note = cost + session_cap, note + ", cost counted at its cap"
     passed, last = grade(work, task)
     return Result(task.id, arm.name, repeat, passed and not note.startswith("budget"),
                   round(cost, 6), sessions, turns, round(time.monotonic() - start, 1),
@@ -393,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
           f"${a.session_cap:.2f} a session and ${a.budget:.2f} in all.\n")
     if not a.run:
         for t, arm, _ in plan_[:len(tasks) * len(arms)]:
-            print(f"    {t.id:<12}{arm.name:<16}{arm.model:<18}"
+            print(f"    {t.id:<12}{arm.name:<20}{arm.model:<18}"
                   f"{len(prompts(t, arm))} session(s)")
         print("\n  DRY RUN. Add --run --out results.jsonl to spend money.\n")
         return 0
@@ -426,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
         spent += res.cost
         with a.out.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(asdict(res)) + "\n")
-        print(f"  {t.id:<12}{arm.name:<16}{'PASS' if res.passed else 'FAIL':<6}"
+        print(f"  {t.id:<12}{arm.name:<20}{'PASS' if res.passed else 'FAIL':<6}"
               f"${res.cost:>7.3f}  {res.turns:>3} turns  {res.detail[:60]}")
     leaked = {p for p in _transcripts_listing() - before if "adder-trial" in p}
     if leaked:

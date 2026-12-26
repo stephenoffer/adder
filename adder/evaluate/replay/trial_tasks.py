@@ -1079,4 +1079,3 @@ TASKS: tuple[Task, ...] = (LEDGER, INVENTORY, DEPS, TEXTKIT, CACHEKIT)
 # parts, each building on the last. Not in the default suite, because one
 # baseline run of it costs what the rest of the suite does.
 LONG: tuple[Task, ...] = (TASKLOG, SPRAWL)
-BY_ID: dict[str, Task] = {t.id: t for t in TASKS + LONG}

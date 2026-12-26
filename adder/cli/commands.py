@@ -122,6 +122,9 @@ COMMANDS: tuple[Command, ...] = (
     Command("frontier", "adder.decide.route.frontier", "Decide",
             '["<task>"] [--board B] [--context TOK] [--json]',
             "the cost-quality frontier, with domination decided by intervals"),
+    Command("work", "adder.decide.work.run", "Decide",
+            '"<task>" [--check CMD] [--models LIST] [--list]',
+            "run a task on the cheapest good model you have, and move it if it struggles"),
     Command("models", "adder.decide.route.models", "Decide", "[list|show|ladder|local|refresh]",
             "the cross-provider catalog: what exists, at what price and rating"),
     # Evaluate — check that a lever is real before trusting it.

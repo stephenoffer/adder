@@ -149,6 +149,10 @@ SETTINGS: tuple[Setting, ...] = (
             "aider, openhands, opencode, custom, or any. Harnesses that pin the "
             "main session to one vendor make other vendors subagent-only. Unset, "
             "it follows `root`: a Codex root means codex"),
+    Setting("models", "", str,
+            "the models `adder work` may use, comma-separated, as your agent names "
+            "them; `agent:model` says which agent runs one. Empty means whatever the "
+            "installed agents say they can run", user_only=True),
     Setting("classify_terms", "", str,
             "vocabulary this project has that the shipped classifier does not, "
             "as `cheap=map_batches,placement group; hard=autoscaler,preemption`. "

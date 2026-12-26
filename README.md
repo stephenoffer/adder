@@ -66,6 +66,12 @@ cannot finish while your tests fail, on any model you name. It has been run in b
 stand-in for the model, so what it saves there is unmeasured.
 [agents.md](docs/agents.md) has the split.
 
+**To put work on a cheaper model from any of them,** `adder work --check "pytest -q" "<task>"`
+picks the cheapest good model your installed agents can use, by Arena rating and price, runs the
+task on it, and moves to a better one if it gets stuck or your tests fail. `adder work --list`
+shows the order without running anything. It needs no Claude model, and what it saves is not
+measured yet ([models.md](docs/models.md#running-a-task-on-the-model-that-wins)).
+
 ## What it is worth
 
 Replaying 539,837 recorded turns across 9,233 real sessions (December 2026):

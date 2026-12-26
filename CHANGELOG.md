@@ -11,6 +11,12 @@ without a stated reason is a regression, not a change.
 
 ## [Unreleased]
 
+- **`adder work "<task>"` runs a task on the cheapest good model you have, with any of eight
+  agents.** It asks the installed ones what they can run, ranks that by Arena rating and
+  expected cost, runs the task, and moves it to a better model when the first is stuck, out
+  of room, or fails `--check`. The rules for "stuck" would have stopped 15 of 4,029 past
+  subagent runs. Tested with the real programs and a stand-in model; no saving is claimed
+  ([models.md](docs/models.md#running-a-task-on-the-model-that-wins)).
 - **Five more agents are read.** `adder trace copilot` (GitHub Copilot CLI), `cline`,
   `goose`, `kilo` and `pi`. Each reader was compared with a session its released program
   wrote against a stand-in model with known token counts. A call that Pi forks share is

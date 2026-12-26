@@ -80,6 +80,8 @@ adder/
   decide/     measurement -> choice:  route/  track/  guard.py  handoff.py
               delegate.py (the tier a delegated step should run on)
               auto.py (the one module that writes a file the user did not name)
+              work/ (`adder work`: starts an agent on the model that wins and
+              watches it; the one command here that spends money)
               hooks/, agents/ and skills/ — the payload `auto on` installs
               and the plugin points at, in the package because the wheel
               prunes `.claude/`. `hooks/hooks.json` is generated from

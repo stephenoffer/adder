@@ -218,6 +218,66 @@ adder models local ollama/qwen3-coder:30b --per-hour 1.20 \
 It prints an entry to put in `.adder/catalog.json`. The price is only as good as
 the throughput you give it, and it assumes the machine is busy.
 
+## Running a task on the model that wins
+
+`adder pick` ranks the catalog, and most of the catalog needs an account you do not
+have. `adder work` ranks what you do have, and then runs the task on it:
+
+```bash
+adder work --list "rename parse_iso across the package"     # shows the order, runs nothing
+adder work --check "pytest -q" "rename parse_iso across the package"
+```
+
+It needs no Claude model. It starts one of Claude Code, Codex, Copilot CLI, Goose, Kilo
+Code, OpenCode, Pi or Qwen Code, whichever are on your PATH, with your own login. So that
+your agent does this by itself, paste what `adder work --print-rule` prints into
+`AGENTS.md`.
+
+**Which models.** OpenCode, Kilo Code and Pi print their list. Codex keeps the one its
+server sent. For Claude Code it is Anthropic's current models. Copilot CLI, Goose and Qwen
+Code have no list, so it is the model you used last. To choose them yourself, set `models`
+in `~/.claude/adder.json` or pass `--models "codex:gpt-6.2-sol,z-ai/glm-5.4"`.
+
+**Which one first.** The yardstick is the best model you have on Arena's coding board. A
+model rated within 150 points of it can be used for ordinary work, more for easy work and
+less for hard. Of those, the lowest expected cost wins: its own price, plus the chance of
+redoing the work times the best model's price. Models with no price, or no rating on the
+same board as the others, are left out and listed with the reason. Both parts are
+estimates, and a rating is a vote on answers, not a test of your task.
+
+**When it moves the task.** adder reads the agent's output as it works and stops it when:
+
+| | how often that happened in 4,029 past subagent runs |
+|---|---|
+| the same call fails 3 times in a row | 0.10% |
+| 8 calls in a row fail | 0.25% |
+| one call fails 5 times in all, whatever happens in between | 0.07% |
+| the context passes 85% of what the model holds | not measured |
+
+Together the first three would have stopped 15 of those runs, 0.4%. Nobody checked whether
+those 15 were really stuck. The runs are from one machine and nearly all on Claude models,
+so expect more on weaker ones.
+
+The task also moves if it takes over 30 minutes, or if `--check` fails when the model says
+it is done. The next model is a better rated one, or one with a bigger window if room was
+the problem, and is told what happened. Three models are tried at most.
+Kilo Code runs without its undo snapshots here: stopping it could leave them locked, and
+the next run waiting.
+
+**What it does not do.** It does not switch the model of the conversation you are in. It
+does not undo edits, so begin from a clean tree if you may want to. Without `--check`,
+nothing says whether the work is right. No saving is claimed for it: it was tested with
+the eight real programs and a stand-in for the model, not on paid tasks.
+
+**Permissions.** A worker may edit files, and run the check where the agent can allow one
+command (Claude Code, Copilot CLI, Qwen Code). Codex keeps its workspace sandbox. OpenCode
+and Kilo Code follow your own settings. Goose and Pi do not ask, whatever you pass.
+`--allow-all` lifts the limits of the others.
+
+**Cost.** The figure is tokens at list price, not your bill. Copilot CLI prints no input
+count, and a Codex or Goose run that was stopped prints none, so those say "cost not
+reported" and `--max-cost` cannot stop them part-way.
+
 ## Combinations
 
 The cheapest way to clear a quality bar is often not one model. `adder pick

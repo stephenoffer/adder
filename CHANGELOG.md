@@ -25,6 +25,9 @@ without a stated reason is a regression, not a change.
   install from GitHub, which was run. The README is rewritten: it no longer says most of a bill
   is avoidable, since the best combination replayed comes to 1.89x, and it says which commands start
   a model or use the network.
+- **The README leads with the measured trials.** It adds the two December ones together:
+  Sonnet 5.6 with adder passed 28 of 28 for 2.8x less than Opus 5.5, which passed 27. No run was
+  repeated and no figure changed. Savings on a whole bill are now percentages.
 - **`adder auto off` left its hooks behind on Windows** when adder ran from a checkout: the
   `:` in `D:\adder` read as two folders, so it took the lines for the user's own. `auto on`
   could not bring them up to date either. Tested with a Windows path, not on Windows.

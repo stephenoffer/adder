@@ -245,6 +245,13 @@ prevented it from finding them, and no transcript was kept to check. One more se
 with a Sonnet worker, was cut off by a lost connection before it could be graded. It was run again,
 and is in neither the table nor the total.
 
+**The two December trials together.** `adder-sonnet-cont` and the baseline ran the same 28 sessions
+over ten tasks. Sonnet passed 28 of 28 for $5.06 and Opus 5.5 passed 27 of 28 for $13.94, which is
+2.8x less (19 runs at $0.079 and 9 at $0.395, against 19 at $0.205 and 9 at $1.116). The 95%
+interval on the pass rates runs from 9 points worse to 18 better, so it shows no loss rather than a gain. Most of
+the saving is the model; the arm also has adder's hooks, medium effort and a request to be
+brief that adder does not install.
+
 To repeat it: `adder trial --arms
 baseline,adder-checked,adder-checked-sonnet,adder-sonnet-cont,adder-cascade-cont
 --tasks rx,sqlmini,sheet --repeats 3`, then `--run --out F`.

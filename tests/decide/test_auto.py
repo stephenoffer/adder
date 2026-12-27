@@ -338,6 +338,16 @@ class TestRemoving:
     """`off` has to be exact. An activation people cannot undo is one they will
     not try in the first place."""
 
+    def test_a_checkout_on_a_windows_drive_is_one_folder(self, monkeypatch):
+        """Its `:` read as two folders, so `off` left every hook in place."""
+        monkeypatch.setattr(auto.os, 'pathsep', ';')
+        ours, two = (f"PYTHONPATH='{p}' /usr/bin/python3 -P -m {HOOKS[0]['module']}"
+                     for p in (r'D:\code\adder', r'D:\code\adder;D:\mine'))
+        entry = {'hooks': [{'type': 'command', 'command': ours}]}
+        kept = {'hooks': {'PreToolUse': [{'hooks': [{'type': 'command', 'command': two}]}]}}
+        assert auto.unmerge({'hooks': {'PreToolUse': [entry]}})[0] == {}
+        assert auto.unmerge(kept)[0] == kept
+
     def test_it_removes_what_merge_added(self):
         out, changed = unmerge(merge({})[0])
         assert len(changed) == len(HOOKS)

@@ -438,10 +438,12 @@ def _as_written(command: str, h: dict) -> bool:
     except ValueError:
         return False
     if words and words[0].startswith("PYTHONPATH="):
-        where = Path(words[0].partition("=")[2])
-        # Only ever one checkout, or nothing. It may have moved since.
-        if ":" in words[0] or (str(where) != "." and where.is_dir()
-                               and not (where / "adder" / "decide").is_dir()):
+        entries = words[0].partition("=")[2]
+        where = Path(entries)
+        # Only ever one checkout, or nothing. It may have moved since. Split on `:`, a
+        # Windows drive read as two, and `off` left every hook it had been asked to remove.
+        if os.pathsep in entries or (str(where) != "." and where.is_dir()
+                                     and not (where / "adder" / "decide").is_dir()):
             return False
         words = words[1:]
     portable = [ADDER_EXE, "hook", h["name"]]

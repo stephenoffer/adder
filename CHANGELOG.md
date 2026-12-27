@@ -20,6 +20,9 @@ without a stated reason is a regression, not a change.
   `--max-cost` let others follow. Stopped during the check, it exited 0 as if done, and
   stopped twice, or just as an agent started, it could leave that agent running. Found and
   re-measured with stand-ins for the model and the agents; no paid run was made.
+- **`adder auto off` left its hooks behind on Windows** when adder ran from a checkout: the
+  `:` in `D:\adder` read as two folders, so it took the lines for the user's own. `auto on`
+  could not bring them up to date either. Tested with a Windows path, not on Windows.
 - **`adder doctor` takes about a third less time, and its figures are the same.** Over 26 GB and
   34,600 files: 10:29 to 6:43 on a busy laptop, 354 to 241 seconds of CPU. It worked out each
   turn's rates again for every figure, searched the transcript directory six times, opened every

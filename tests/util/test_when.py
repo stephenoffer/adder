@@ -60,3 +60,17 @@ class TestRejects:
     def test_a_non_string_is_a_type_error(self):
         with pytest.raises(TypeError):
             parse_iso(None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("text", [
+    "2026-01-02T24:00:00.000Z",      # Python 3.14 reads this as the next day
+    "2026-13-02T03:04:05.678Z", "2026-W01-1T03:04:05.67Z", "2026-01-02T03:04:05.67xZ",
+])
+def test_the_quick_path_takes_nothing_the_pattern_refuses(text):
+    with pytest.raises(ValueError):
+        parse_iso(text)
+
+
+def test_the_quick_path_agrees_with_the_pattern():
+    # One digit more goes by the pattern.
+    assert parse_iso("2026-01-02T03:04:05.678Z") == parse_iso("2026-01-02T03:04:05.6780Z")

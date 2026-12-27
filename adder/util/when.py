@@ -18,6 +18,7 @@ inherited; nothing in a transcript is written that way.
 
 from __future__ import annotations
 
+import contextlib
 import re
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -67,6 +68,13 @@ def parse_iso(text: str) -> datetime:
     """
     if not isinstance(text, str):
         raise TypeError(f"parse_iso() argument must be str, not {type(text).__name__}")
+    # What Claude Code writes, `2026-01-02T03:04:05.678Z`, is nearly every stamp there is.
+    # Every version's `fromisoformat` reads that much, and in a fraction of the time.
+    # Python 3.14 takes hour 24 as the next day, and the pattern below never has.
+    if (len(text) == 24 and text[23] == "Z" and text[19] == "." and text[10] == "T"
+            and text[4] == text[7] == "-" and text[11:13] != "24"):
+        with contextlib.suppress(ValueError):
+            return datetime.fromisoformat(text[:23] + "+00:00")
     m = _ISO.match(text)
     if m is None:
         raise ValueError(f"Invalid isoformat string: {text!r}")

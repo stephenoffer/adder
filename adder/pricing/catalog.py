@@ -361,6 +361,8 @@ class Entry:
 
     def tier(self, prompt: int) -> Tier | None:
         """The long-prompt price list in force for a request this size, if any."""
+        if not self.tiers:
+            return None
         return max((t for t in self.tiers if prompt > t.over),
                    key=lambda t: t.over, default=None)
 

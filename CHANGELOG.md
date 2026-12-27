@@ -11,6 +11,12 @@ without a stated reason is a regression, not a change.
 
 ## [Unreleased]
 
+- **`adder doctor` takes about a third less time, and its figures are the same.** Over 26 GB and
+  34,600 files: 10:29 to 6:43 on a busy laptop, 354 to 241 seconds of CPU. It worked out each
+  turn's rates again for every figure, searched the transcript directory six times, opened every
+  file a second time to name its format, and parsed Claude Code's request logs, which no report
+  reads. Every report that prices turns gains from the first. The `formats` check also stops
+  calling a file unread when its first turn comes after 50 other records: 20 files here.
 - **`adder work "<task>"` runs a task on the cheapest good model you have, with any of eight
   agents.** It asks the installed ones what they can run, ranks that by Arena rating and
   expected cost, runs the task, and moves it to a better model when the first is stuck, out

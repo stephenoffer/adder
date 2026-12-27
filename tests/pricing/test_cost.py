@@ -485,3 +485,47 @@ class TestTheGateBoundaries:
         """`delta <= 0`: the same level is not a reduction."""
         _, d = effort_saving(1_000, OPUS, from_effort="high", to_effort="high")
         assert not d.ok
+
+
+class TestRatesAreKept:
+    """`for_model` keeps what it works out; what a turn costs must not depend on order."""
+
+    def test_a_long_prompt_does_not_get_the_short_ones_rate(self):
+        from adder.pricing.cost import Rates
+
+        day = date(2026, 12, 1)
+        got = [Rates.for_model("claude-haiku-5-5", on=day, prompt=n).inp
+               for n in (1, 100_000, 100_001, 1)]
+        assert got == [0.10, 0.10, 0.50, 0.10]
+
+    def test_ttl_day_and_speed_each_count(self, scheduled_intro):
+        from adder.pricing.cost import Rates
+
+        before, after = (Rates.for_model("claude-sonnet-5", on=d).inp
+                         for d in (date(2026, 8, 31), date(2026, 9, 1)))
+        assert before != after
+        day = date(2026, 12, 1)
+        five, hour = (Rates.for_model("claude-opus-5", on=day, ttl=t).cache_write
+                      for t in ("5m", "1h"))
+        plain, fast = (Rates.for_model("claude-opus-5", on=day, speed=s).inp
+                       for s in ("standard", "fast"))
+        assert (five, hour, plain, fast) == (6.25, 10.0, 5.0, 10.0)
+
+    def test_a_changed_price_table_is_not_answered_from_before(self, monkeypatch):
+        from dataclasses import replace
+
+        from adder.pricing import prices
+        from adder.pricing.cost import Rates
+
+        day = date(2026, 12, 1)
+        was = Rates.for_model("claude-opus-5", on=day)
+        dearer = replace(prices.MODELS["claude-opus-5"], base=prices.Rate(7, 70))
+        monkeypatch.setitem(prices.MODELS, "claude-opus-5", dearer)
+        assert (was.inp, Rates.for_model("claude-opus-5", on=day).inp) == (5, 7)
+
+    def test_a_model_made_for_the_asking_is_not_kept(self):
+        from adder.pricing.cost import Rates
+
+        for _ in range(3):
+            assert Rates.for_model("claude-opus-5-fast", on=date(2026, 12, 1)).inp == 10
+        assert not resolve("claude-opus-5-fast").quoted

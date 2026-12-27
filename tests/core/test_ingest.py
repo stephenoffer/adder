@@ -904,3 +904,14 @@ def test_a_span_is_priced_as_the_host_it_names():
     assert ingest.turn_from(_span(a), session="s").model == "ollama/gpt-5"
     a = {**GENAI, "gen_ai.provider.name": "aws.bedrock", "gen_ai.response.model": "claude-opus-5"}
     assert "opus-5" in ingest.turn_from(_span(a), session="s").model
+
+
+def test_a_file_already_known_to_be_claude_codes_is_not_opened_again(tmp_path, monkeypatch):
+    known, other = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    for p in (known, other):
+        p.write_text(json.dumps({"type": "assistant", "message": {"id": "m"}}))
+    opened = []
+    head = ingest._head_records
+    monkeypatch.setattr(ingest, "_head_records", lambda p, n: opened.append(p) or head(p, n))
+    assert ingest.classify_files([known, other], claude={known}) == ({"claude-code": 2}, [])
+    assert opened == [other]

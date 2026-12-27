@@ -47,7 +47,7 @@ git clone https://github.com/stephenoffer/adder && cd adder
 ```
 
 How long a report takes depends on how much history there is. `adder doctor` reads
-every transcript, and took 10 to 12 minutes over 26 GB on a busy laptop.
+every transcript, and took 7 minutes over 26 GB on a busy laptop.
 `adder doctor --since 7d` skips files untouched since then. adder needs nothing but
 Python 3.10+. There are no dependencies at all, deliberately, so it
 works on a machine with no reachable package index.

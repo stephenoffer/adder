@@ -870,7 +870,24 @@ def check_ladder() -> Check:
     )
 
 
-def check_formats(root, sessions, *, window=None) -> Check:
+def _claude_files():
+    """For `read_records`: the files Claude Code wrote, going by a turn in each.
+
+    It names a file after the session or the subagent. One turn in a log of some other
+    name does not say what the rest of that log is.
+    """
+    from adder.core.ingest import CLAUDE_CODE, sniff
+
+    found: set[Path] = set()
+    while (item := (yield False)) is not None:
+        path, d = item
+        if (d is not None and path not in found and sniff(d) == CLAUDE_CODE
+                and path.stem in (d.get("sessionId"), f"agent-{d.get('agentId')}")):
+            found.add(path)
+    return found
+
+
+def check_formats(root, sessions, *, window=None, claude=()) -> Check:
     """What adder thinks it just read, and whether anything went unread.
 
     Everything else in this report assumes the transcripts parsed. For a
@@ -895,7 +912,7 @@ def check_formats(root, sessions, *, window=None) -> Check:
     if not paths:
         return Check("formats", True, "no transcripts to classify", skipped=True)
 
-    tally, silent = classify_files(paths)
+    tally, silent = classify_files(paths, claude=claude)
     n = sum(tally.values())
     shapes = ", ".join(f"{c:,} {k}" for k, c in
                        sorted(tally.items(), key=lambda kv: -kv[1]))
@@ -967,8 +984,9 @@ def run(root: Path | str, sessions=None, *, on: date | None = None,
         sessions = load_sessions(Path(root).expanduser(), unknown=unknown)
     total = sum(s.cost_on(on) for s in sessions.values())
     # Three checks need the raw records, and reading them is most of the wait.
-    used, again, health = read_records(
-        root, [tools.reader(sessions), reread.reader(), quality.reader()], window=window)
+    used, again, health, claude = read_records(
+        root, [tools.reader(sessions), reread.reader(), quality.reader(), _claude_files()],
+        window=window)
 
     checks = [
         check_spend(sessions, total),
@@ -992,7 +1010,7 @@ def run(root: Path | str, sessions=None, *, on: date | None = None,
         check_ledger(),
         check_evidence(),
         check_horizon(sessions),
-        check_formats(root, sessions, window=window),
+        check_formats(root, sessions, window=window, claude=claude),
         check_ladder(),
     ]
     # Actionable and expensive first; skipped last. A stable order matters
@@ -1065,6 +1083,13 @@ def report(checks: list[Check]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from adder.core.trace import listed_once
+
+    with listed_once():
+        return _main(argv)
+
+
+def _main(argv: list[str] | None) -> int:
     import argparse
 
     from adder.core import settings

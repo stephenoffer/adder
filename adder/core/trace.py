@@ -29,6 +29,7 @@ import pickle
 import statistics
 from collections import defaultdict
 from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from itertools import pairwise
@@ -1131,6 +1132,24 @@ def transcripts(root: Path | str = DEFAULT_ROOT, *, window=None) -> list[Path]:
     return [p for p in found if recent(p)]
 
 
+# What `_transcripts` found, by root, while `listed_once` is in force.
+_LISTED: ContextVar[dict[Path, list[Path]] | None] = ContextVar("listed", default=None)
+
+
+@contextlib.contextmanager
+def listed_once() -> Iterator[None]:
+    """Search each directory for transcripts once, however many reports ask, until done.
+
+    `doctor` searched 7,000 directories six times. Also so its checks agree: one that
+    looks later finds files the first did not.
+    """
+    token = _LISTED.set({})
+    try:
+        yield
+    finally:
+        _LISTED.reset(token)
+
+
 def _transcripts(root: Path | str) -> list[Path]:
     root = Path(root).expanduser()
     if root == _ROOT.at_import:
@@ -1142,6 +1161,15 @@ def _transcripts(root: Path | str) -> list[Path]:
         root = root_for(str(root)) or root
     if root.is_file():
         return [root]
+    listed = _LISTED.get()
+    if listed is None:
+        return _search(root)
+    if root not in listed:
+        listed[root] = _search(root)
+    return list(listed[root])
+
+
+def _search(root: Path) -> list[Path]:
     try:
         found = list(root.rglob("*.jsonl"))
         # Foreign logs are not all named `.jsonl`: an OpenAI or OTel export is

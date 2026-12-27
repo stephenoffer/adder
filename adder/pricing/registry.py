@@ -42,7 +42,7 @@ import os
 import re
 from dataclasses import dataclass, replace
 from datetime import date
-from functools import lru_cache
+from functools import cached_property, lru_cache
 
 from adder.pricing import hosts as _hosts
 from adder.pricing import prices as _p
@@ -102,6 +102,29 @@ class ModelSpec:
     entry: Entry | None = None          # the catalog record, when there was one
 
     # ---- pricing ------------------------------------------------------
+    @cached_property
+    def quoted(self) -> dict:
+        """Rates already worked out for this model, for `cost.Rates.for_model` to reuse.
+
+        Kept on the spec so that whatever replaces the spec drops them too.
+        """
+        return {}
+
+    def price_list(self, prompt: int) -> tuple | None:
+        """What stands for `prompt` in a key: two prompts with this equal cost the same.
+
+        None where the rates cannot be kept: `claude-opus-5-fast` is not a row of the
+        table, and is made afresh each time it is looked up.
+        """
+        if self.first_party:
+            m = _p.MODELS.get(self.id)
+            if m is None:
+                return None
+            self.quoted.setdefault((id(m),), m)     # held, so its id cannot be reused
+            return id(m), m.long is not None and prompt > m.long_over
+        t = self._tier(prompt)
+        return (None if t is None else t.over,)
+
     def rate(self, on: date | None = None, *, speed: str = "standard",
              prompt: int = 0):
         """Input/output rate as of a date. Only the first-party layer is dated.

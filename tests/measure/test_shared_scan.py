@@ -43,3 +43,23 @@ def test_each_reader_gets_what_it_would_get_alone(tmp_path):
     assert alone[1] == (2, [(f, n) for f in ("a.jsonl", "b.jsonl") for n in (1, 2, 3)])
     assert read_records(tmp_path, [_reader(False), _reader(True)]) == alone
     assert read_records(tmp_path, [_reader(True), _reader(False)]) == alone[::-1]
+
+
+def test_the_log_of_what_was_sent_reaches_only_a_reader_that_wants_everything(tmp_path):
+    sent = json.dumps({"type": "api-request-blob", "message": {"role": "user"}, "n": 1},
+                      separators=(",", ":"))
+    said = json.dumps({"type": "user", "n": 2, "text": "caf\u00e9"}, ensure_ascii=False).encode()
+    (tmp_path / "a.jsonl").write_bytes(b"\n".join(
+        [sent.encode(), said, said.replace(b"\xc3\xa9", b"\xff").replace(b"2", b"3")]))
+    some, every = read_records(tmp_path, [_reader(False), _reader(True)])
+    # A byte that is not UTF-8 costs that character and not the record.
+    assert some == (1, [("a.jsonl", 2), ("a.jsonl", 3)])
+    assert every == (1, [("a.jsonl", 1), ("a.jsonl", 2), ("a.jsonl", 3)])
+
+
+def test_a_line_may_end_in_any_of_the_three_ways(tmp_path):
+    rows = [json.dumps({"type": "user", "n": n}).encode() for n in (1, 2, 3)]
+    for name, end in (("a", b"\n"), ("b", b"\r\n"), ("c", b"\r")):
+        (tmp_path / f"{name}.jsonl").write_bytes(end.join(rows))
+    _, seen = read_records(tmp_path, [_reader(False)])[0]
+    assert seen == [(f"{f}.jsonl", n) for f in "abc" for n in (1, 2, 3)]

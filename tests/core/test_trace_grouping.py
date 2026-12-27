@@ -692,3 +692,19 @@ def test_a_token_count_too_big_for_a_float_is_not_one():
     from adder.core.trace import _count
 
     assert _count(10 ** 400) == 0 and _count(7) == 7
+
+
+def test_a_directory_is_searched_once_while_listed_once_is_in_force(tmp_path, monkeypatch):
+    from adder.core import trace
+
+    (tmp_path / "a.jsonl").write_text("")
+    searched = []
+    search = trace._search
+    monkeypatch.setattr(trace, "_search", lambda r: searched.append(r) or search(r))
+    with trace.listed_once():
+        first = trace.transcripts(tmp_path)
+        first.clear()                               # a caller's own list, to do as it likes
+        assert len(trace.transcripts(tmp_path)) == 1
+    assert len(searched) == 1
+    (tmp_path / "b.jsonl").write_text("")
+    assert len(trace.transcripts(tmp_path)) == 2

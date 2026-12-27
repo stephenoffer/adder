@@ -52,7 +52,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Container, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -1088,7 +1088,8 @@ def _head_records(path: Path, n: int) -> Iterator[dict]:
         yield from islice(iter_records(path), n)
 
 
-def classify_files(paths: Iterable[Path], *, sample: int = 50
+def classify_files(paths: Iterable[Path], *, sample: int = 50,
+                   claude: Container[Path] = ()
                    ) -> tuple[dict[str, int], list[Path]]:
     """Modal record shape per file, and the files that carried no usage at all.
 
@@ -1103,6 +1104,9 @@ def classify_files(paths: Iterable[Path], *, sample: int = 50
     is what keeps this affordable to run over a whole history on every
     `adder doctor`. A proxy log genuinely interleaving providers is the case
     this under-reports, and `detect_formats` is the per-record answer for it.
+
+    `claude` is the files a caller has already read a Claude Code turn in. `adder doctor`
+    has just read them all, and opening each again was a sixth of its work.
     """
     tally: dict[str, int] = {}
     silent: list[Path] = []
@@ -1112,6 +1116,9 @@ def classify_files(paths: Iterable[Path], *, sample: int = 50
         agent = _native(p)
         if agent:
             tally[agent] = tally.get(agent, 0) + 1
+            continue
+        if p in claude:
+            tally[CLAUDE_CODE] = tally.get(CLAUDE_CODE, 0) + 1
             continue
         seen: dict[str, int] = {}
         for d in _head_records(p, sample):

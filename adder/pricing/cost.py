@@ -125,13 +125,23 @@ class Rates:
         gets no write premium, because it has no write decision.
         """
         spec = resolve(model)
+        # A history has hundreds of thousands of turns on a few hundred price lists, and
+        # `doctor` worked each turn's out about twenty times. Not kept with no date,
+        # which means today, and today ends.
+        which = spec.price_list(prompt) if on is not None else None
+        key = (ttl, on, speed, which) if which is not None else None
+        if key is not None and key in spec.quoted:
+            return spec.quoted[key]
         r = spec.rate(on, speed=speed, prompt=prompt)
-        return Rates(
+        rates = Rates(
             inp=r.inp, out=r.out,
             cache_read=spec.cache_read_rate(on, speed=speed, prompt=prompt),
             cache_write=spec.cache_write_rate(ttl, on, speed=speed, prompt=prompt),
             storage=spec.cache_storage_abs or 0.0,
         )
+        if key is not None:
+            spec.quoted[key] = rates
+        return rates
 
     @staticmethod
     def claude(model: str, *, ttl: str = "5m", on: date | None = None,

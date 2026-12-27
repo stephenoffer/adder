@@ -542,3 +542,17 @@ def test_the_transcripts_are_read_once_and_every_check_agrees(tmp_path, monkeypa
         monkeypatch.setattr(m, "scan", lambda *a, **k: pytest.fail("read it again"))
     doctor.run(tmp_path, {"s": make_session(5)})
     assert calls == [1]
+
+
+def test_one_claude_turn_does_not_make_a_proxys_log_claude_codes(tmp_path):
+    from adder.core.scan import read_records
+
+    turn = {"type": "assistant", "sessionId": "s", "message": {"id": "m"}}
+    call = {"id": "1", "model": "gpt-5", "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+    (tmp_path / "proxy.jsonl").write_text("\n".join(map(json.dumps, [call] * 6 + [turn])))
+    (tmp_path / "s.jsonl").write_text(json.dumps(turn))
+    (tmp_path / "agent-a1.jsonl").write_text(json.dumps(turn | {"agentId": "a1"}))
+    claude = read_records(tmp_path, [doctor._claude_files()])[0]
+    assert {p.name for p in claude} == {"s.jsonl", "agent-a1.jsonl"}
+    check = doctor.check_formats(tmp_path, {}, claude=claude)
+    assert "2 claude-code" in check.headline and "1 openai-chat" in check.headline

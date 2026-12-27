@@ -12,9 +12,9 @@ from __future__ import annotations
 import contextlib
 import itertools
 import json
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from adder.core.trace import forked_from, transcripts
 
@@ -25,7 +25,11 @@ Reader = Generator[bool, Any, Any]
 
 # Everything a report reads is one of these. Close to half the bytes in a
 # transcript directory are attachments and request logs.
-_KINDS = ('"assistant"', '"user"', '"compact_boundary"', '"queued_command"')
+_KINDS = (b'"assistant"', b'"user"', b'"compact_boundary"', b'"queued_command"')
+
+# Claude Code's log of what it sent. It quotes the conversation, so it holds the words
+# above, and no report reads it. It was a sixth of everything parsed here.
+_SENT = b'{"type":"api-request-blob"'
 
 
 # Set on a record that a fork copied and another file has too. Not dropped here: what
@@ -83,6 +87,15 @@ def _record(line: str) -> dict | None:
     return d if isinstance(d, dict) else None
 
 
+def _lines(fh: IO[bytes]) -> Iterator[bytes]:
+    """The lines of a file, ended any of the three ways text mode takes for an ending."""
+    for line in fh:
+        if b"\r" in line:
+            yield from line.splitlines()
+        else:
+            yield line
+
+
 def _forked_file(path: Path) -> str:
     """The conversation this file was forked from, or ""."""
     if "subagents" in path.parts:
@@ -103,21 +116,18 @@ def read_records(root: Path | str, readers: list[Reader], *, window=None) -> lis
         # Every reader has to be sent it, so the list comes before the `any`.
         wants = [r.send((path, None)) for r in readers]
         try:
-            fh = path.open(encoding="utf-8", errors="replace")
+            fh = path.open("rb")            # decoded below, where a line is wanted
         except OSError:
             continue
         with fh:
-            for line in fh:
+            for line in _lines(fh):
                 # One reader asking for everything must not change what another
                 # sees, so each is sent only what it would read alone.
-                kind = any(k in line for k in _KINDS)
+                kind = any(k in line for k in _KINDS) and not line.startswith(_SENT)
                 if not kind and not any(wants):
                     continue
-                try:
-                    d = json.loads(line)
-                except (ValueError, RecursionError):
-                    continue
-                if not isinstance(d, dict):
+                d = _record(line.decode("utf-8", "replace"))
+                if d is None:
                     continue
                 d[COPY] = copies.has(d, path)       # before the window can hide one
                 if window is not None and not window.keeps_record(d, path.parent.name):

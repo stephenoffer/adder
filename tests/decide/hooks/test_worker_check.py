@@ -218,7 +218,8 @@ def test_a_hook_ended_during_the_cleanup_still_cleans_up(project, monkeypatch, c
     was = signal.signal(signal.SIGTERM, mine)
     try:
         with pytest.raises(SystemExit):
-            worker_check.run_check(f"echo $$ > pid; {command}", project, 0.5)
+            # Long enough for a busy machine to have written the pid.
+            worker_check.run_check(f"echo $$ > pid; {command}", project, 2.0)
         assert signal.getsignal(signal.SIGTERM) is mine
     finally:
         signal.signal(signal.SIGTERM, was)
@@ -269,6 +270,7 @@ def test_the_check_does_not_see_adders_own_path(project, monkeypatch):
     assert worker_check.run_check(f'{sys.executable} -c "{code}"', project) == ""
 
 
+@pytest.mark.skipif(os.name != "posix", reason="SIGHUP")
 def test_a_signal_already_ignored_does_not_end_the_check(project):
     was = signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:

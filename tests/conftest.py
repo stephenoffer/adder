@@ -46,6 +46,7 @@ def _no_real_home(request, tmp_path_factory, monkeypatch):
     if request.node.get_closest_marker("transcripts") is None:
         home = tmp_path_factory.mktemp("home")
         monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))    # what Windows reads instead
     settings.clear_arguments()
     native.forget_latest_model()
     yield
@@ -136,6 +137,7 @@ def isolated_home(tmp_path, monkeypatch):
     home = tmp_path / "home"
     (home / ".claude").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setattr(trace, "CACHE_PATH", home / ".adder-trace-cache")
     monkeypatch.setattr(settings, "USER_FILE", home / "adder.json")
     monkeypatch.setenv("ADDER_LOG", str(home / "outcomes.jsonl"))

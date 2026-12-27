@@ -97,6 +97,7 @@ class TestHomeIsReadWhenAsked:
         from adder.core.settings import resolve
 
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         monkeypatch.chdir(tmp_path)
         for name in ("size_model", "root", "guard_state", "home", "trace_cache",
                      "log", "ledger", "uptake_cache"):
@@ -107,6 +108,7 @@ class TestHomeIsReadWhenAsked:
         from adder.core.shapes import default_model_path
 
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         assert default_model_path() == tmp_path / ".claude" / ".adder-sizes.json"
 
     def test_the_fixture_moves_the_learned_model(self, isolated_home):
@@ -129,6 +131,7 @@ class TestNoConstantIsPinnedToImportTimeHome:
     @pytest.fixture
     def moved(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         monkeypatch.chdir(tmp_path)
         for var in ("ADDER_LOG", "ADDER_LEDGER", "ADDER_TRACE_CACHE", "ADDER_UPTAKE_CACHE"):
             monkeypatch.delenv(var, raising=False)

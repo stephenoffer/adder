@@ -215,6 +215,7 @@ def test_an_agent_that_cannot_be_given_the_task_leaves_stopping_as_it_was(pi, ca
     assert not got.started and run._STOPS.held is None
 
 
+@pytest.mark.skipif(os.name != "posix", reason="SIGHUP")
 def test_a_signal_already_ignored_stays_ignored():
     was = signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:

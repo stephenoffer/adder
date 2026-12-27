@@ -2,7 +2,8 @@
 
 Every report is computed locally from transcript files. No API key, no model
 calls, and no network, with exactly one exception: `adder models refresh`, which
-is opt-in and named as such below.
+is opt-in and named as such below. `adder work`, `adder trial --run` and `adder ab
+--run` are not reports: they start an agent or a model, on your account.
 
 Generated from the command table in `adder/cli/commands.py`;
 `tests/repo/test_invariants.py` fails if a command is missing here.
@@ -157,7 +158,8 @@ when two machines produce different numbers from the same transcripts.
 model catalog and the per-provider price list, writes them to your user cache, and touches nothing else. With
 `--hosts <model>` it fetches that model's provider list instead, for `adder hosts`. It never
 runs implicitly, and `ADDER_OFFLINE=1` makes it refuse outright. Every other
-command works from a machine with no network at all.
+command works from a machine with no network at all, except the three that start an agent
+or a model (`work`, `trial --run`, `ab --run`), which needs its own.
 
 `adder hook --print-config codex` (or `gemini`, `qwen`) prints a re-read guard for
 those agents; see [agents.md](agents.md).

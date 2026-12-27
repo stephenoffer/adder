@@ -31,7 +31,7 @@ here.
   `~/.claude/` or elsewhere outside a path the user explicitly named. The tool
   is read-only over user data by design; a violation of that is a bug of the
   highest severity.
-- Any **network call outside `adder/sources.py`**, or any call inside it that
+- Any **network call outside `adder/pricing/sources.py`**, or any call inside it that
   fires without an explicit user command, or that ignores `ADDER_OFFLINE=1`.
 - **Transcript content leaking off the machine** by any path — a report that
   posts data, a log that writes prompts somewhere world-readable, an error
@@ -59,9 +59,11 @@ For anyone auditing before running it:
 - **Reads:** `~/.claude/projects/**/*.jsonl` (or a `root` you pass), plus its
   own catalog cache.
 - **Writes:** stdout, and only paths you name explicitly (`--out`, `--log`).
-  The bundled snapshot in `adder/data/` is never written at runtime.
-- **Network:** only `adder models refresh` / `adder.sources`, only when invoked
+  The bundled snapshot in `adder/pricing/data/` is never written at runtime.
+- **Network:** only `adder models refresh` / `adder.pricing.sources`, only when invoked
   directly, and never when `ADDER_OFFLINE=1` is set.
+- **Starting an agent or a model:** only `adder work`, `adder trial --run` and `adder ab
+  --run`, when you run them. That agent uses its own login and talks to its own provider.
 - **Credentials:** none. The tool has no API key, reads no keychain, and sends
   no authenticated request.
 

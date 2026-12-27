@@ -63,7 +63,7 @@ compactions on this history instead of 1,182.
 
 `--pause-cold` takes the restarts that cost least. A conversation idle for an hour has
 lost its cache, so its next turn writes all of its context again. That happened 1,606
-times here and cost $3,896. Most of those were not somebody coming back: a long
+times here and cost $3,896. In the conversations the hook would ask about, it was over $3 each time. Most of those were not somebody coming back: a long
 command had finished, a background task reported in, or it was a script. The hook can
 ask only where a person typed the next prompt, and the replay counts only those: about
 340 over 109 days, in conversations over 100K tokens that Claude Code had not
@@ -88,6 +88,12 @@ under three guesses at what a compaction keeps and what is read back in after on
 median over all 788 compactions here and is what `bench` uses; the 40 made between
 180K and 250K kept 75K. What an agent loses in a compaction and never reads back is
 not priced.
+
+On a Pro or Max plan nobody bills these dollars. They are what the same tokens cost at API
+list price, and the saving arrives as room before the limit: 99% of the input tokens in each
+five-hour window here were context already read once. `adder limits` reports your windows in
+tokens. Subagent output is a lower bound throughout: from mid-September Claude Code stopped
+writing the final usage record for most subagent messages, and `adder trace` counts how many.
 
 ## Why this page used to say 2.8x
 

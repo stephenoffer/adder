@@ -6,11 +6,14 @@ prompt, on a named model, and print what it does as JSON lines. So one table is 
 to start any of them, and one small reader each to follow it.
 
 Each reader was written from what the released program printed while a stand-in model
-drove it. Three things in those streams are easy to get wrong:
+drove it. Four things in those streams are easy to get wrong:
 
 * Copilot CLI marks a command that exited 1 as `success: true`. The exit code is only in
   the text, and in its telemetry category.
 * Qwen Code prints Claude Code's records, but its input count includes the cached part.
+* Claude Code puts the output count of a message that has only begun on each `assistant`
+  record: 1 for a reply of 5,000. The real one is in the partial messages, and its bill for
+  the whole run, subagents included, is in the last record.
 * Codex and Goose report tokens once, at the end, so a run that is stopped has no cost.
 
 No agent here stopped by itself when the stand-in repeated one failing command: they went
@@ -48,6 +51,15 @@ class Usage:
     context: int = 0
     # Claude Code repeats a message's usage on every content block, under one id.
     id: str = ""
+    # Of `written`, what is kept for an hour, which costs more to write.
+    hour: int = 0
+
+
+@dataclass(frozen=True)
+class Billed:
+    """What the agent says the whole run cost, at list price. It replaces the sum."""
+
+    usd: float
 
 
 @dataclass(frozen=True)
@@ -55,7 +67,7 @@ class Said:
     text: str
 
 
-Event = Step | Usage | Said
+Event = Step | Usage | Billed | Said
 Reader = Callable[[dict[str, Any], dict[str, str]], Iterator[Event]]
 
 
@@ -103,7 +115,31 @@ def _claude(d: dict[str, Any], calls: dict[str, str], *, inclusive: bool = False
             fresh = max(0, fresh - cached)
         # A subagent's context is not the one this run has to fit in.
         held = 0 if d.get("parent_tool_use_id") else fresh + cached + written
-        yield Usage(fresh, cached, _int(u.get("output_tokens")), written, held, str(m.get("id") or ""))
+        hour = _int(_dict(u.get("cache_creation")).get("ephemeral_1h_input_tokens"))
+        yield Usage(fresh, cached, _int(u.get("output_tokens")), written, held,
+                    str(m.get("id") or ""), min(hour, written))
+
+
+def _claude_code(d: dict[str, Any], calls: dict[str, str]) -> Iterator[Event]:
+    if d.get("type") == "stream_event":
+        ev = _dict(d.get("event"))
+        begun = f"begun {d.get('parent_tool_use_id') or ''}"
+        if ev.get("type") == "message_start":
+            calls[begun] = json.dumps(_dict(ev.get("message")))
+        # At the start too: by then what it read is billed, and the reply can take minutes.
+        if ev.get("type") in ("message_start", "message_delta") and begun in calls:
+            m = json.loads(calls[begun])
+            # What it leaves null has not changed.
+            now = {k: v for k, v in _dict(ev.get("usage")).items() if v is not None}
+            usage = _dict(m.get("usage")) | now
+            yield from _claude({"type": "assistant", "message": {"id": m.get("id"), "usage": usage},
+                                "parent_tool_use_id": d.get("parent_tool_use_id")}, calls)
+    elif d.get("type") == "result":
+        usd = d.get("total_cost_usd")
+        if isinstance(usd, (int, float)) and usd >= 0:
+            yield Billed(float(usd))
+    else:
+        yield from _claude(d, calls)
 
 
 def _qwen(d: dict[str, Any], calls: dict[str, str]) -> Iterator[Event]:
@@ -216,6 +252,8 @@ class Runner:
     lists: tuple[str, ...] | None = None
     # Set for the run, unless the user has set them already.
     env: tuple[tuple[str, str], ...] = ()
+    # Its tokens come once, with the work done. Stopping it over them saves nothing.
+    bills_last: bool = False
 
     def command(self, model: str, prompt: str, *, check: str = "", allow_all: bool = False) -> list[str]:
         allowed = self.anything if allow_all else self.edits + (
@@ -226,14 +264,17 @@ class Runner:
 
 
 RUNNERS: dict[str, Runner] = {r.name: r for r in (
-    Runner("claude-code", "claude", _claude, ("--output-format", "stream-json", "--verbose"), ("-p",),
+    Runner("claude-code", "claude", _claude_code,
+           ("--output-format", "stream-json", "--verbose", "--include-partial-messages"), ("-p",),
            ("--permission-mode", "acceptEdits"), ("--dangerously-skip-permissions",),
            lambda c: ("--allowedTools", f"Bash({c})")),
     Runner("codex", "codex", _codex, ("exec", "--json"), (),
-           ("--sandbox", "workspace-write"), ("--dangerously-bypass-approvals-and-sandbox",)),
+           ("--sandbox", "workspace-write"), ("--dangerously-bypass-approvals-and-sandbox",),
+           bills_last=True),
     Runner("copilot-cli", "copilot", _copilot, ("--output-format", "json"), ("-p",),
            ("--allow-tool=write",), ("--allow-all-tools",), lambda c: (f"--allow-tool=shell({c})",)),
-    Runner("goose", "goose", _goose, ("run", "--output-format", "stream-json"), ("-t",)),
+    Runner("goose", "goose", _goose, ("run", "--output-format", "stream-json"), ("-t",),
+           bills_last=True),
     # Kilo Code locks its undo snapshots at every step. Stopped at the wrong moment, it left
     # the next run in that folder waiting: 4 of 8 with snapshots, 0 of 8 without.
     Runner("kilo-code", "kilo", _opencode, ("run", "--format", "json"), (), (), ("--auto",),

@@ -11,6 +11,15 @@ without a stated reason is a regression, not a change.
 
 ## [Unreleased]
 
+- **`adder work` could spend more than it said, or than you allowed.** Claude Code 2.1.358
+  prints a message's output count before the message is written, so a $0.0026 run was shown
+  as $0.0001, and `--max-cost` compared itself with that. Cache kept for an hour was priced
+  as five minutes', and what a message read was not counted until its first block was
+  written. A run that left a server going was waited on until the time limit, called
+  unfinished and given to the next model. A run with no reported cost counted as free, so
+  `--max-cost` let others follow. Stopped during the check, it exited 0 as if done, and
+  stopped twice, or just as an agent started, it could leave that agent running. Found and
+  re-measured with stand-ins for the model and the agents; no paid run was made.
 - **`adder doctor` takes about a third less time, and its figures are the same.** Over 26 GB and
   34,600 files: 10:29 to 6:43 on a busy laptop, 354 to 241 seconds of CPU. It worked out each
   turn's rates again for every figure, searched the transcript directory six times, opened every

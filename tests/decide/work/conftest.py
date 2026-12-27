@@ -55,6 +55,9 @@ do = json.load(open({str(plan)!r})).get(model.split('/')[-1], 'done')
 def say(**d): print(json.dumps(d), flush=True)
 def turn(n, text): say(type='turn_end', message=dict(content=[dict(type='text', text=text)],
     usage=dict(input=n, output=100, cacheRead=0, cacheWrite=0)))
+if do == 'server':
+    import subprocess
+    subprocess.Popen(['sleep', '15'], start_new_session=True)     # holds stdout open
 if do == 'dead':
     sys.exit('401 no such model on this account')
 if do == 'loop':
@@ -70,6 +73,25 @@ if do == 'hang':
     time.sleep(20)
 if do == 'write':
     open('done.txt', 'w').close()
+if do == 'refuses':
+    turn(1000, 'I will not')
+    sys.exit(1)
+if do == 'answers':
+    say(type='turn_end', message=dict(content=[dict(type='text', text='hm')]))
+    sys.exit(1)
+if do == 'unended':
+    import subprocess
+    subprocess.Popen(['sleep', '15'], start_new_session=True)
+    sys.stdout.write(json.dumps(dict(type='turn_end', message=dict(content=[dict(type='text',
+        text='last words')], usage=dict(input=1000, output=100))))); sys.stdout.flush()
+    raise SystemExit
+if do == 'stubborn':
+    import signal
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    say(type='ready'); time.sleep(60)
+if do == 'silent':
+    say(type='tool_execution_end', toolCallId='1', isError=False, result=dict(content=[]))
+    raise SystemExit
 turn(1000, model + ' done')
 """, encoding="utf-8")
     script.chmod(0o755)

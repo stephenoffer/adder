@@ -269,6 +269,14 @@ def test_the_check_does_not_see_adders_own_path(project, monkeypatch):
     assert worker_check.run_check(f'{sys.executable} -c "{code}"', project) == ""
 
 
+def test_a_signal_already_ignored_does_not_end_the_check(project):
+    was = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        assert worker_check.run_check(f"kill -HUP {os.getpid()}; sleep 0.5", project) == ""
+    finally:
+        signal.signal(signal.SIGHUP, was)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="process groups")
 @pytest.mark.parametrize("then, passed", [("wait", False), ("exit 0", True)])
 def test_nothing_the_check_started_outlives_it(project, then, passed):

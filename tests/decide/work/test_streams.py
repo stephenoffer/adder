@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from adder.decide.work.streams import RUNNERS, Said, Step, Usage, events
+from adder.decide.work.streams import RUNNERS, Billed, Said, Step, Usage, events
 
 CMD = {"command": "cat nope"}
 
@@ -129,3 +129,20 @@ class TestCommands:
 
     def test_allow_all_is_passed_on(self):
         assert "--yolo" in RUNNERS["qwen-code"].command("m", "x", allow_all=True)
+
+
+def test_claude_code_is_billed_for_all_it_wrote_and_not_for_its_first_token():
+    # As 2.1.358 prints it: the `assistant` record has the count from before the reply.
+    begun = {"input_tokens": 1000, "output_tokens": 1}
+    rows = [
+        {"type": "stream_event", "parent_tool_use_id": None, "event": {
+            "type": "message_start", "message": {"id": "m", "usage": begun}}},
+        {"type": "assistant", "message": {"id": "m", "usage": begun, "content": []}},
+        {"type": "stream_event", "parent_tool_use_id": None, "event": {
+            "type": "message_delta", "usage": {"output_tokens": 5000, "input_tokens": None}}},
+        {"type": "result", "subtype": "success", "total_cost_usd": 0.0026},
+    ]
+    start, first, last, bill = read("claude-code", rows)
+    assert start == first == Usage(1000, 0, 1, 0, 1000, "m")
+    assert last == Usage(1000, 0, 5000, 0, 1000, "m")
+    assert bill == Billed(0.0026)

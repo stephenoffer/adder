@@ -124,6 +124,14 @@ def command_for(cwd: str, config: Path | None = None) -> tuple[str, Path, str] |
     return None
 
 
+class CheckStoppedError(SystemExit):
+    """The check was ended by a signal: a clean exit for a hook, and `signum` for others."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(0)
+        self.signum = signum
+
+
 def run_check(command: str, root: Path, timeout: float = TIMEOUT_S) -> str:
     """"" if the command passed, else what to tell the worker.
 
@@ -143,14 +151,15 @@ def run_check(command: str, root: Path, timeout: float = TIMEOUT_S) -> str:
                 else:
                     p.kill()
 
-    def stopped(*_):
+    def stopped(signum, _frame):
         # Never raises: that skipped the cleanup when it came during the cleanup.
         # Ending the check is what ends the wait for it.
-        ended.append(True)
+        ended.append(signum)
         end()
 
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     ends = [getattr(signal, n) for n in ("SIGTERM", "SIGINT", "SIGHUP") if hasattr(signal, n)]
+    ends = [s for s in ends if signal.getsignal(s) is not signal.SIG_IGN]   # as under `nohup`
     with tempfile.TemporaryFile() as out:
         # Before the check starts: one that began first outlived a hook ended just then.
         before = {s: signal.signal(s, stopped) for s in ends}
@@ -173,7 +182,7 @@ def run_check(command: str, root: Path, timeout: float = TIMEOUT_S) -> str:
             for s, was in before.items():
                 signal.signal(s, was)
         if ended:
-            raise SystemExit(0)
+            raise CheckStoppedError(ended[0])
         if said or code == 0:
             return said
         out.seek(max(0, out.seek(0, os.SEEK_END) - TAIL_CHARS))

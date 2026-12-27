@@ -274,9 +274,12 @@ command (Claude Code, Copilot CLI, Qwen Code). Codex keeps its workspace sandbox
 and Kilo Code follow your own settings. Goose and Pi do not ask, whatever you pass.
 `--allow-all` lifts the limits of the others.
 
-**Cost.** The figure is tokens at list price, not your bill. Copilot CLI prints no input
-count, and a Codex or Goose run that was stopped prints none, so those say "cost not
-reported" and `--max-cost` cannot stop them part-way.
+**Cost.** The figure is tokens at list price, not your bill. For a finished Claude Code
+run it is the list-price total Claude Code itself prints, subagents included. Copilot
+CLI prints no input count, and a Codex or Goose run that was stopped prints none, so
+those say "cost not reported" and `--max-cost` cannot stop them part-way. One of them
+that finishes over your limit has still finished, and is reported so. With `--max-cost`,
+no other model is tried after one whose cost is unknown.
 
 ## Combinations
 

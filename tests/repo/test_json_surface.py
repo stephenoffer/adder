@@ -34,6 +34,9 @@ EXTRA: dict[str, list[str]] = {
     "budget": ["--period", "all"],
     "outcomes": [],
     "ledger": [],
+    # Without `--list` this starts a real agent, on the account of whoever runs the
+    # tests. It did, wherever one was installed, and failed in CI, where none is.
+    "work": ["--list"],
     "completion": ["bash"],
     # `live` looks up a directory, not a transcript root. Pointing it at one
     # with no session exercises the error path, which must also be JSON.
@@ -53,6 +56,8 @@ NO_ROOT = {"hosts", "policy", "classify", "pick", "models", "config", "outcomes"
            "auto",
            # `hook` takes a hook name and reads the event off stdin.
            "hook",
+           # `work` takes a task, and would hand the path to an agent as one.
+           "work",
            # `mcp` serves stdin until it closes; `--list` is its report.
            "mcp"}
 
@@ -98,6 +103,15 @@ def saved_hosts(isolated_home, monkeypatch, tmp_path):
     monkeypatch.setenv("ADDER_HOME", str(tmp_path / "adder-home"))
     hosts.save("v/m", [hosts.Host("acme/fp8", Entry(
         key="m", id="v/m", inp=1.0, out=2.0, context=1_000_000))], "2026-12-24")
+
+
+@pytest.fixture(autouse=True)
+def one_agent(monkeypatch):
+    """The same agent for `work` on every machine, and one it need not start to list."""
+    from adder.decide.work import run
+    from adder.decide.work.streams import RUNNERS
+
+    monkeypatch.setattr(run, "installed", lambda only="": [RUNNERS["claude-code"]])
 
 
 @pytest.fixture

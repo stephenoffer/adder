@@ -326,8 +326,8 @@ def report(b: Budget, items: list[Item], measured: Measured | None = None) -> st
     from adder.util.render import money, table, tokens
 
     lines = [
-        f"  Context {tokens(b.context)} on {b.model} · ~{b.remaining:,.0f} turns "
-        f"expected to remain · realized re-read {b.read_mult:.3f}x",
+        (f"  Context {tokens(b.context)} on {b.model} · ~{b.remaining:,.0f} turns "
+         f"expected to remain · realized re-read {b.read_mult:.3f}x"),
         f"  Brief budget: {b.describe()}",
     ]
     if measured and measured.n:
@@ -336,19 +336,19 @@ def report(b: Budget, items: list[Item], measured: Measured | None = None) -> st
             f"{tokens(measured.median())} above the {tokens(measured.floor)} "
             f"shared floor (p90 {tokens(measured.p90())}).")
     if not b.viable:
-        lines += ["", "  Finish the session. Restarting is the more expensive "
-                      "option at this horizon, whatever the brief says."]
+        lines += ["", ("  Finish the session. Restarting is the more expensive "
+                       "option at this horizon, whatever the brief says.")]
         return "\n".join(lines)
 
     if items:
-        lines += ["", "  What the brief has to name, ranked by what the next "
-                      "session would otherwise re-derive:", ""]
+        lines += ["", ("  What the brief has to name, ranked by what the next "
+                       "session would otherwise re-derive:"), ""]
         body = [[i.kind, _elide(i.name, head=i.kind == "ran"), i.calls,
                  tokens(i.tokens)] for i in items]
         lines += table(body, ["kind", "what", "calls", "tokens seen"],
                        align="<<>>")
-    lines += ["", f"  Writing the brief costs about {money(_write_cost(b))} once. "
-                  "Carrying the context it replaces costs that every turn."]
+    lines += ["", (f"  Writing the brief costs about {money(_write_cost(b))} once. "
+                   "Carrying the context it replaces costs that every turn.")]
     return "\n".join(lines)
 
 

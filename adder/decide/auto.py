@@ -618,9 +618,9 @@ def add_subagent_model(settings: dict, env: dict[str, str], model: str,
     out = json.loads(json.dumps(settings))
     had = _env_of(out).get(SUBAGENT_KEY)
     if not had and env.get(SUBAGENT_KEY):
-        return out, {}, [f'{SUBAGENT_KEY} is {env[SUBAGENT_KEY]!r} in this shell, not in '
-                         'settings.json; left alone. If you did not set it, an open session '
-                         'may have: run this again from a new terminal.']
+        return out, {}, [(f'{SUBAGENT_KEY} is {env[SUBAGENT_KEY]!r} in this shell, not in '
+                          'settings.json; left alone. If you did not set it, an open session '
+                          'may have: run this again from a new terminal.')]
     if had and (had == model or had != ours):
         return out, {}, [f'{SUBAGENT_KEY} is already {had!r}; left alone.']
     if not isinstance(out.setdefault('env', {}), dict):
@@ -889,9 +889,9 @@ def _interpreter_warnings(*, user: bool, plugin: bool, exe: str | None = None) -
     exe = sys.executable if exe is None else exe
     if not user or plugin or not _ephemeral(exe):
         return []
-    return [f'this adder runs from a temporary environment ({exe}), and the hooks '
-            'would be pinned to it. Install it to stay: `uv tool install '
-            'adder-cli` or `pipx install adder-cli`, then run this again.']
+    return [(f'this adder runs from a temporary environment ({exe}), and the hooks '
+             'would be pinned to it. Install it to stay: `uv tool install '
+             'adder-cli` or `pipx install adder-cli`, then run this again.')]
 
 
 def plan(*, cwd: Path | str | None = None, level: str = 'certain', user: bool = True,
@@ -1339,8 +1339,8 @@ def _render_plan(p: Plan, *, off: bool = False) -> list[str]:
             out.append(f'    remove skill /{name}')
         out.append(f'    in     {p.skills_path}')
     if off and p.plugin:
-        out += ['', '    (the adder plugin is still enabled, so its hooks go on '
-                'advising; `/plugin` disables it)']
+        out += ['', ('    (the adder plugin is still enabled, so its hooks go on '
+                 'advising; `/plugin` disables it)')]
     if off and p.agent_removes:
         out.append('')
         for name in p.agent_removes:
@@ -1356,23 +1356,23 @@ def _render_plan(p: Plan, *, off: bool = False) -> list[str]:
             out.append(f"    {'skills':<18}the reports, reachable from inside the "
                        "agent: /adder-doctor, /adder-context, /adder")
         if SUBAGENT_KEY in p.setting_changes:
-            out += [f"    {'subagents':<18}ones that name no model run on "
-                    f"{p.setting_changes[SUBAGENT_KEY].title()}. Before Claude Code",
+            out += [(f"    {'subagents':<18}ones that name no model run on "
+                     f"{p.setting_changes[SUBAGENT_KEY].title()}. Before Claude Code"),
                     f"    {'':<18}v2.1.251 this overrides the ones that do name one"]
         if WINDOW_KEY in p.setting_changes:
-            out += [f"    {'compaction':<18}at about {(WINDOW - 33_000) // 1000}K tokens instead "
-                    'of 367K, so less is re-read',
+            out += [(f"    {'compaction':<18}at about {(WINDOW - 33_000) // 1000}K tokens instead "
+                     'of 367K, so less is re-read'),
                     f"    {'':<18}every turn. `adder auto off` takes it back"]
         if p.config_after.get(PAUSE_KEY) and p.level != 'shadow':
-            out += [f"    {'pause':<18}after an hour idle, your first prompt to a large "
-                    'conversation is held once,',
-                    f"    {'':<18}with the price of going on and of starting fresh. Send it "
-                    'again to go on']
+            out += [(f"    {'pause':<18}after an hour idle, your first prompt to a large "
+                     'conversation is held once,'),
+                    (f"    {'':<18}with the price of going on and of starting fresh. Send it "
+                     'again to go on')]
         if p.config_after.get(CHECKS_KEY):
             models = ' or '.join('Sonnet' if w == WORKER_SONNET else 'Haiku'
                                  for w in _workers(p.config_after[CHECKS_KEY]))
-            out += [f"    {'checked-worker':<18}does code changes on {models}, and cannot finish while "
-                    'your check fails',
+            out += [(f"    {'checked-worker':<18}does code changes on {models}, and cannot finish while "
+                     'your check fails'),
                     f"    {'':<18}(3 tries, then your model takes over). Only as good as your tests"]
         out += ['', kv('refusals', {
             'shadow': 'shadow: none. It records what it would have refused, '
@@ -1380,10 +1380,10 @@ def _render_plan(p: Plan, *, off: bool = False) -> list[str]:
             'certain': 'certain: only calls that admit nothing new',
         }.get(p.level, 'full: also a large read with a cheaper equal'))]
         if p.level == 'shadow':
-            out += ['', '  Nothing is refused and nothing is injected, so this '
-                    'costs no', '  context and changes no behaviour. Read it '
-                    'back with `adder guard', '  --shadow` once a few sessions '
-                    'have run, then decide.']
+            out += ['', ('  Nothing is refused and nothing is injected, so this '
+                     'costs no'), ('  context and changes no behaviour. Read it '
+                     'back with `adder guard'), ('  --shadow` once a few sessions '
+                     'have run, then decide.')]
     for w in p.warnings:
         out += ['', f'  ! {w}']
     return out

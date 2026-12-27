@@ -121,8 +121,8 @@ def check_tools(root, sessions, total: float, *, window=None, rep=None) -> Check
         f"{money(at_stake)}",
         action=f"`adder tools` — {LEVERS.get(worst.name, 'bound the output at the call site')}",
         dollars=at_stake,
-        detail=[f"largest single result {tokens(worst.biggest)}; "
-                f"p90 {tokens(worst.p90_result())}"],
+        detail=[(f"largest single result {tokens(worst.biggest)}; "
+                 f"p90 {tokens(worst.p90_result())}")],
     )
 
 
@@ -247,8 +247,8 @@ def check_delegation(sessions, total: float) -> Check:
         action="`adder agents` — delegate reads over 20K tokens; a subagent has no "
                "warm cache to lose — and set `model:` on the types it lists",
         dollars=at_stake + down,
-        detail=([f"up to {money(down)} by running subagents on "
-                 f"{CURRENT['sonnet']} where they fit"] if down > 0.01 else []),
+        detail=([(f"up to {money(down)} by running subagents on "
+                  f"{CURRENT['sonnet']} where they fit")] if down > 0.01 else []),
     )
 
 
@@ -299,9 +299,9 @@ def check_quality(root, sessions, total: float, *, window=None, q=None) -> Check
     wasted = q.tool_errors * per_turn
 
     detail = [
-        f"correction rate {q.correction_rate:.1%} · "
-        f"turns per prompt {q.turns_per_prompt:.1f} · "
-        f"rework {q.rework_ratio:.2f} edits per file",
+        (f"correction rate {q.correction_rate:.1%} · "
+         f"turns per prompt {q.turns_per_prompt:.1f} · "
+         f"rework {q.rework_ratio:.2f} edits per file"),
     ]
     if q.api_errors:
         detail.append(f"{q.api_errors:,} client-side API failures "
@@ -478,8 +478,8 @@ def check_horizon(sessions) -> Check:
     return Check(
         "horizon", True,
         f"at turn 100, ~{med:,} turns typically remain (mean {mean:,.0f})",
-        detail=["the mean is what prices carry cost; the median is what to tell "
-                "a person"],
+        detail=[("the mean is what prices carry cost; the median is what to tell "
+                 "a person")],
     )
 
 
@@ -664,16 +664,16 @@ def check_guard(root=None) -> Check:
         if agent in dialect.AGENTS:
             return Check(
                 "guard", True, f"adder does not read {h.name}'s hook file",
-                detail=[f"`adder hook --print-config {agent}` prints a guard to paste "
-                        "there; it refuses re-reads of a file already in context"],
+                detail=[(f"`adder hook --print-config {agent}` prints a guard to paste "
+                         "there; it refuses re-reads of a file already in context")],
                 skipped=True)
         return Check(
             "guard", True,
             f"not available on {h.name} — it runs no pre-tool-call hook, so "
             "nothing here can prevent spend",
-            detail=["every report still works; `adder policy` still answers "
-                    "placement. Enforcement needs a harness that can refuse a "
-                    "tool call"],
+            detail=[("every report still works; `adder policy` still answers "
+                     "placement. Enforcement needs a harness that can refuse a "
+                     "tool call")],
             skipped=True)
     from adder.decide.auto import plugin_enabled
 

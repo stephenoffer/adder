@@ -243,8 +243,8 @@ def report(results: list[Recall]) -> str:
     """
     from adder.util.stats import wilson_interval
 
-    lines = [f"  {'model':<24}{'found':>10}{'recall':>10}{'95% CI low':>12}"
-             f"{'cost':>10}", "  " + "-" * 68]
+    lines = [(f"  {'model':<24}{'found':>10}{'recall':>10}{'95% CI low':>12}"
+              f"{'cost':>10}"), "  " + "-" * 68]
     for r in results:
         lo = wilson_interval(len(r.found), K)[0]
         lines.append(f"  {r.model:<24}{len(r.found):>4}/{K:<5}{r.rate:>9.0%}"

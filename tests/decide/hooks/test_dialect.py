@@ -195,8 +195,8 @@ class TestLevels:
 
 class TestFailingOpen:
     @pytest.mark.parametrize("stdin", ["", "[]", "{}", '{"hook_event_name": "PreToolUse"}',
-                                       '{"session_id": "s", "hook_event_name": "PreToolUse",'
-                                       ' "tool_name": "Bash", "tool_input": []}'])
+                                       ('{"session_id": "s", "hook_event_name": "PreToolUse",'
+                                        ' "tool_name": "Bash", "tool_input": []}')])
     def test_a_payload_it_does_not_know(self, stdin, capsys, monkeypatch, isolated_home):
         monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
         assert main(["--agent", "codex"]) == 0

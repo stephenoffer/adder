@@ -490,10 +490,10 @@ def render(sess: Session | None, *, sizes: list[int] | None = None,
     today = on or date.today()
     r = analyse(sess)
     out = [
-        f"  This session: {r.turns:,} turns · {r.context:,} tokens in context · "
-        f"${r.spent:,.2f} spent (${r.per_turn:.3f}/turn)",
-        f"  Model {r.model} · cache TTL {r.ttl} · "
-        f"context {r.context_pressure:.0%} of the {limit_str(r.model)} window",
+        (f"  This session: {r.turns:,} turns · {r.context:,} tokens in context · "
+         f"${r.spent:,.2f} spent (${r.per_turn:.3f}/turn)"),
+        (f"  Model {r.model} · cache TTL {r.ttl} · "
+         f"context {r.context_pressure:.0%} of the {limit_str(r.model)} window"),
     ]
     if r.projected_remaining:
         out.append(

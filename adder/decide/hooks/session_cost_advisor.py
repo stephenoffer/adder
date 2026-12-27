@@ -270,11 +270,11 @@ def main() -> int:
 
     per10k = r.admit_cost(10_000)
     parts = [
-        f"[session cost] {r.turns:,} turns, {r.context:,} tokens in context, "
-        f"${r.spent:,.2f} spent (${r.per_turn:.3f}/turn). "
-        f"One more turn costs ~${r.next_turn_cost:.3f}; every 10K tokens added now "
-        f"costs ~${per10k:,.2f} over the rest of this session "
-        f"(an output token written now costs {r.debt_multiple:.0f}x its sticker price)."
+        (f"[session cost] {r.turns:,} turns, {r.context:,} tokens in context, "
+         f"${r.spent:,.2f} spent (${r.per_turn:.3f}/turn). "
+         f"One more turn costs ~${r.next_turn_cost:.3f}; every 10K tokens added now "
+         f"costs ~${per10k:,.2f} over the rest of this session "
+         f"(an output token written now costs {r.debt_multiple:.0f}x its sticker price).")
     ]
     if r.context_pressure >= 0.75:
         # This model's provider's multipliers, not Anthropic's. Under automatic

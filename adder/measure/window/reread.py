@@ -899,8 +899,8 @@ def report(rep: RereadReport, sessions, *, top: int = 10,
 
     carry = _carry(sessions)
     shape = _session_shape(sessions)
-    lines = [f"  {rep.admissions:,} tool results across {rep.files:,} transcripts "
-             f"· {tokens(rep.total_tokens)} admitted"]
+    lines = [(f"  {rep.admissions:,} tool results across {rep.files:,} transcripts "
+              f"· {tokens(rep.total_tokens)} admitted")]
 
     repeats = rep.with_repeats(min_tokens=min_tokens)
     priced = sorted(((r, price_repeat(r, shape, carry, on=on)) for r in repeats),
@@ -941,8 +941,8 @@ def report(rep: RereadReport, sessions, *, top: int = 10,
             lines.append(f"    … {len(priced) - top} more, {money(rest)}")
 
     if priced_files:
-        lines += ["", f"  Read again: lines of a file the context already held — "
-                      f"{money(file_waste)} across {len(priced_files)} files", ""]
+        lines += ["", (f"  Read again: lines of a file the context already held — "
+                       f"{money(file_waste)} across {len(priced_files)} files"), ""]
         body = [[shorten(f"file:{p.path}"), "+".join(p.tools)[:12], p.calls,
                  len(p.unchanged), tokens(p.unchanged_tokens), money(c),
                  p.session[:8]]
@@ -970,8 +970,8 @@ def report(rep: RereadReport, sessions, *, top: int = 10,
     cands = rep.memory_candidates(min_tokens=min_tokens,
                                   min_sessions=min_sessions)
     if cands:
-        lines += ["", "  Recurring across sessions — each session paid to learn "
-                      "the same thing:", ""]
+        lines += ["", ("  Recurring across sessions — each session paid to learn "
+                       "the same thing:"), ""]
         body = []
         for rc in cands[:top]:
             cost = price_recurring(rc, shape, carry, on=on)
@@ -986,10 +986,10 @@ def report(rep: RereadReport, sessions, *, top: int = 10,
 
     stale = sum(r.superseded_tokens for r in rep.repeats.values())
     if stale:
-        lines += ["", f"  {tokens(stale)} of superseded copies are still resident: "
-                      "content a later call replaced but nothing evicted. Not "
-                      "recoverable by skipping a call — only by compacting or "
-                      "restarting."]
+        lines += ["", (f"  {tokens(stale)} of superseded copies are still resident: "
+                       "content a later call replaced but nothing evicted. Not "
+                       "recoverable by skipping a call — only by compacting or "
+                       "restarting.")]
     # The union, not the sum: a `cat` repeated verbatim appears in both tables.
     total, _ = recoverable(rep, shape, carry, min_tokens=min_tokens, on=on)
     if total > 1.0:

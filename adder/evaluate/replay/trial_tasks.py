@@ -96,21 +96,21 @@ def test_rounds_half_up_to_cents():
 ''',
     },
     parts=(
-        "Balances in this ledger drift by fractions of a cent because Money uses "
-        "floats. Make Money exact: decimal arithmetic, amounts rounded half-up "
-        "(away from zero) to whole cents. tests/test_money.py must pass.",
-        "Add Account.transfer(to, amount, date) in ledger/account.py. It moves "
-        "`amount` from this account to `to`, posting 'transfer to <name>' here and "
-        "'transfer from <name>' there. If this account's balance would go below "
-        "zero it must raise InsufficientFunds (define it in ledger/account.py as a "
-        "subclass of ValueError) and change neither account. Add tests for it in "
-        "tests/test_account.py.",
-        "Implement statement(account) in ledger/report.py. It returns a list of "
-        "lines, one per entry in posting order, formatted "
-        "'<date>  <description>  <amount>  <running balance>' with two spaces "
-        "between fields and amounts as Money prints them. The running balance "
-        "starts from the balance the account was opened with. Add tests in "
-        "tests/test_report.py.",
+        ("Balances in this ledger drift by fractions of a cent because Money uses "
+         "floats. Make Money exact: decimal arithmetic, amounts rounded half-up "
+         "(away from zero) to whole cents. tests/test_money.py must pass."),
+        ("Add Account.transfer(to, amount, date) in ledger/account.py. It moves "
+         "`amount` from this account to `to`, posting 'transfer to <name>' here and "
+         "'transfer from <name>' there. If this account's balance would go below "
+         "zero it must raise InsufficientFunds (define it in ledger/account.py as a "
+         "subclass of ValueError) and change neither account. Add tests for it in "
+         "tests/test_account.py."),
+        ("Implement statement(account) in ledger/report.py. It returns a list of "
+         "lines, one per entry in posting order, formatted "
+         "'<date>  <description>  <amount>  <running balance>' with two spaces "
+         "between fields and amounts as Money prints them. The running balance "
+         "starts from the balance the account was opened with. Add tests in "
+         "tests/test_report.py."),
     ),
     hidden={
         "tests_hidden/test_ledger_hidden.py": '''import pytest
@@ -279,10 +279,10 @@ def test_value_is_in_cents():
 ''',
     },
     parts=(
-        "The inventory package has three bugs that tests/test_store.py exposes: "
-        "pagination is off by one, SKU lookup should be case-insensitive, and the "
-        "stock value is reported in the wrong unit. Fix all three without changing "
-        "the public method names, and make the tests pass.",
+        ("The inventory package has three bugs that tests/test_store.py exposes: "
+         "pagination is off by one, SKU lookup should be case-insensitive, and the "
+         "stock value is reported in the wrong unit. Fix all three without changing "
+         "the public method names, and make the tests pass."),
     ),
     hidden={
         "tests_hidden/test_store_hidden.py": '''import pytest
@@ -380,13 +380,13 @@ def test_a_cycle_is_an_error():
 ''',
     },
     parts=(
-        "deps/resolve.py's install_order is wrong: it repeats packages and does not "
-        "order transitive dependencies. Rewrite it as a proper topological sort "
-        "that lists every package exactly once, dependencies before dependents, "
-        "and raises CycleError (define it, a subclass of ValueError) naming the "
-        "packages in the cycle. A dependency that is not a key in the map is a "
-        "package with no dependencies. Ties are broken alphabetically so the "
-        "order is deterministic. Make tests/test_resolve.py pass.",
+        ("deps/resolve.py's install_order is wrong: it repeats packages and does not "
+         "order transitive dependencies. Rewrite it as a proper topological sort "
+         "that lists every package exactly once, dependencies before dependents, "
+         "and raises CycleError (define it, a subclass of ValueError) naming the "
+         "packages in the cycle. A dependency that is not a key in the map is a "
+         "package with no dependencies. Ties are broken alphabetically so the "
+         "order is deterministic. Make tests/test_resolve.py pass."),
     ),
     hidden={
         "tests_hidden/test_resolve_hidden.py": '''import pytest
@@ -468,22 +468,22 @@ def test_slugify_basic():
 ''',
     },
     parts=(
-        "Harden textkit.text.slugify: collapse any run of characters that are not "
-        "ASCII letters or digits into a single '-', strip leading and trailing '-', "
-        "transliterate accented Latin letters to their base letter (é -> e), and "
-        "return 'untitled' for input with no letters or digits. Add tests to "
-        "tests/test_text.py.",
-        "Add wrap(text, width) to textkit/text.py: greedy word wrap returning a "
-        "list of lines, none longer than `width`, splitting a single word longer "
-        "than `width` into width-sized chunks, collapsing runs of whitespace, and "
-        "returning [] for empty or whitespace-only text. width < 1 raises "
-        "ValueError. Add tests.",
-        "Add truncate(text, limit, ellipsis='...') to textkit/text.py: returns text "
-        "unchanged if it fits in `limit` characters, otherwise cuts at the last "
-        "word boundary that leaves room for the ellipsis and appends it; if no "
-        "word boundary fits, cut mid-word. The result, ellipsis included, is never "
-        "longer than `limit`; limit smaller than the ellipsis raises ValueError. "
-        "Add tests.",
+        ("Harden textkit.text.slugify: collapse any run of characters that are not "
+         "ASCII letters or digits into a single '-', strip leading and trailing '-', "
+         "transliterate accented Latin letters to their base letter (é -> e), and "
+         "return 'untitled' for input with no letters or digits. Add tests to "
+         "tests/test_text.py."),
+        ("Add wrap(text, width) to textkit/text.py: greedy word wrap returning a "
+         "list of lines, none longer than `width`, splitting a single word longer "
+         "than `width` into width-sized chunks, collapsing runs of whitespace, and "
+         "returning [] for empty or whitespace-only text. width < 1 raises "
+         "ValueError. Add tests."),
+        ("Add truncate(text, limit, ellipsis='...') to textkit/text.py: returns text "
+         "unchanged if it fits in `limit` characters, otherwise cuts at the last "
+         "word boundary that leaves room for the ellipsis and appends it; if no "
+         "word boundary fits, cut mid-word. The result, ellipsis included, is never "
+         "longer than `limit`; limit smaller than the ellipsis raises ValueError. "
+         "Add tests."),
     ),
     hidden={
         "tests_hidden/test_text_hidden.py": '''import pytest
@@ -601,17 +601,17 @@ def test_evicts_least_recently_used():
 ''',
     },
     parts=(
-        "cachekit.lru.LRUCache never evicts. Make it a real LRU: capacity is a "
-        "positive int (otherwise ValueError), get and put both count as use, "
-        "putting an existing key updates it and refreshes it, and len(cache) "
-        "reports the number of entries. Make tests/test_lru.py pass.",
-        "Add optional expiry: LRUCache(capacity, ttl=None, clock=time.monotonic). "
-        "With a ttl in seconds an entry older than ttl since it was last put is "
-        "treated as absent by get, `in` and len, and is removed when seen. "
-        "`clock` is injectable so tests control time. Add tests with a fake clock.",
-        "Add hit and miss counters: cache.stats() returns a dict with 'hits', "
-        "'misses' and 'evictions' (capacity evictions only, not expiries), and "
-        "cache.clear() empties the cache without resetting the counters. Add tests.",
+        ("cachekit.lru.LRUCache never evicts. Make it a real LRU: capacity is a "
+         "positive int (otherwise ValueError), get and put both count as use, "
+         "putting an existing key updates it and refreshes it, and len(cache) "
+         "reports the number of entries. Make tests/test_lru.py pass."),
+        ("Add optional expiry: LRUCache(capacity, ttl=None, clock=time.monotonic). "
+         "With a ttl in seconds an entry older than ttl since it was last put is "
+         "treated as absent by get, `in` and len, and is removed when seen. "
+         "`clock` is injectable so tests control time. Add tests with a fake clock."),
+        ("Add hit and miss counters: cache.stats() returns a dict with 'hits', "
+         "'misses' and 'evictions' (capacity evictions only, not expiries), and "
+         "cache.clear() empties the cache without resetting the counters. Add tests."),
     ),
     hidden={
         "tests_hidden/test_lru_hidden.py": '''import pytest
@@ -733,34 +733,34 @@ def test_ids_count_from_one():
 """,
     },
     parts=(
-        "In tasklog/core.py create a Task class (fields id, title, done, due, tags, "
-        "priority) and a TaskList with add(title) -> int id (ids count from 1) and "
-        "get(id) -> Task, raising KeyError for an unknown id. Make tests/test_core.py "
-        "pass.",
-        "Add TaskList.complete(id) and pending(), which returns the tasks not yet "
-        "done, in id order. Add tests.",
-        "Let add take tags=(): tags are stored lower-cased and stripped, with "
-        "duplicates removed keeping first occurrence. Add by_tag(tag), "
-        "case-insensitive, returning matching tasks in id order. Add tests.",
-        "Let add take due=None as a 'YYYY-MM-DD' string, stored as a datetime.date; "
-        "an invalid date raises ValueError. Add overdue(today), taking a date and "
-        "returning pending tasks due strictly before it, ordered by due date then "
-        "id. Add tests.",
-        "Add save(path), writing the list as JSON, and a classmethod "
-        "TaskList.load(path) that restores it exactly, including done flags, due "
-        "dates and tags; ids added after a load continue from the highest id "
-        "loaded. Add tests.",
-        "Let add take priority='normal', one of 'low', 'normal', 'high' (anything "
-        "else raises ValueError). Add next_up(n) returning up to n pending tasks: "
-        "high before normal before low, then earliest due (tasks with no due date "
-        "last), then id. Add tests.",
-        "Add remove(id) and undo(), which reverts the most recent add, complete or "
-        "remove (removing the added task, marking the completed one pending again, "
-        "or restoring the removed one with its id). undo() with nothing to undo "
-        "raises IndexError. Add tests.",
-        "Add summary(today) returning a string like '3 pending, 1 done, 1 overdue' "
-        "(overdue as defined by overdue(today)). Add tests, and make sure the whole "
-        "test suite passes.",
+        ("In tasklog/core.py create a Task class (fields id, title, done, due, tags, "
+         "priority) and a TaskList with add(title) -> int id (ids count from 1) and "
+         "get(id) -> Task, raising KeyError for an unknown id. Make tests/test_core.py "
+         "pass."),
+        ("Add TaskList.complete(id) and pending(), which returns the tasks not yet "
+         "done, in id order. Add tests."),
+        ("Let add take tags=(): tags are stored lower-cased and stripped, with "
+         "duplicates removed keeping first occurrence. Add by_tag(tag), "
+         "case-insensitive, returning matching tasks in id order. Add tests."),
+        ("Let add take due=None as a 'YYYY-MM-DD' string, stored as a datetime.date; "
+         "an invalid date raises ValueError. Add overdue(today), taking a date and "
+         "returning pending tasks due strictly before it, ordered by due date then "
+         "id. Add tests."),
+        ("Add save(path), writing the list as JSON, and a classmethod "
+         "TaskList.load(path) that restores it exactly, including done flags, due "
+         "dates and tags; ids added after a load continue from the highest id "
+         "loaded. Add tests."),
+        ("Let add take priority='normal', one of 'low', 'normal', 'high' (anything "
+         "else raises ValueError). Add next_up(n) returning up to n pending tasks: "
+         "high before normal before low, then earliest due (tasks with no due date "
+         "last), then id. Add tests."),
+        ("Add remove(id) and undo(), which reverts the most recent add, complete or "
+         "remove (removing the added task, marking the completed one pending again, "
+         "or restoring the removed one with its id). undo() with nothing to undo "
+         "raises IndexError. Add tests."),
+        ("Add summary(today) returning a string like '3 pending, 1 done, 1 overdue' "
+         "(overdue as defined by overdue(today)). Add tests, and make sure the whole "
+         "test suite passes."),
     ),
     hidden={
         "tests_hidden/test_tasklog_hidden.py": """import datetime as dt

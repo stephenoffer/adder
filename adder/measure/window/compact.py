@@ -399,8 +399,8 @@ def versus_restart(sessions, *, model: str, context_tokens: int,
         why = (f"a restart writes only the {handoff_tokens:,}-token handoff; "
                f"compacting writes back {int(context_tokens * kept):,} tokens")
         return ("restart", gap, why)
-    return ("compact", -gap, "the surviving context is smaller than a fresh floor "
-                             "plus handoff; there is nothing to gain by leaving")
+    return ("compact", -gap, ("the surviving context is smaller than a fresh floor "
+                              "plus handoff; there is nothing to gain by leaving"))
 
 
 def _dominant_model(sessions) -> str:
@@ -435,9 +435,9 @@ def report(rep: CompactReport, sessions, *, top: int = 10,
     need = breakeven_remaining(read_mult=rep.read_mult, kept=rep.mean_kept(),
                                model=rep.model)
     lines = [
-        f"  {rep.n} compactions across {rep.sessions} sessions · "
-        f"median kept {rep.mean_kept():.0%} · re-read multiplier "
-        f"{rep.read_mult:.3f}x ({rep.source})",
+        (f"  {rep.n} compactions across {rep.sessions} sessions · "
+         f"median kept {rep.mean_kept():.0%} · re-read multiplier "
+         f"{rep.read_mult:.3f}x ({rep.source})"),
         "",
         f"  The rule: {breakeven_sentence(need, rep.mean_kept())}.",
         ("    Below that the rebuild costs more than the carry it avoids, so "
@@ -462,23 +462,23 @@ def report(rep: CompactReport, sessions, *, top: int = 10,
                               "left", "rebuild", "net", "verdict"],
                        align="<>>>>>>><")
         counts = ", ".join(f"{v} {k}" for k, v in rep.by_verdict().items())
-        lines += ["", f"  {counts} · rebuilds cost {money(rep.rebuild_total(on=on))}, "
-                      f"net {money(rep.net_total(on=on), sign=True)}"]
+        lines += ["", (f"  {counts} · rebuilds cost {money(rep.rebuild_total(on=on))}, "
+                       f"net {money(rep.net_total(on=on), sign=True)}")]
     else:
         lines.append("  No compactions on record. Either sessions end before the "
                      "ceiling, or they are being carried to it.")
 
     if rep.misses:
-        lines += ["", f"  Carried but never compacted — {money(rep.missed_total(on=on))} "
-                      "of avoidable carry:", ""]
+        lines += ["", (f"  Carried but never compacted — {money(rep.missed_total(on=on))} "
+                       "of avoidable carry:"), ""]
         body = [[m.session[:8], project_name(m.project)[:24], m.turns_above, tokens(m.mean_context),
                  money(m.saving(rep.mult(m.model, on), kept=rep.survival, on=on))]
                 for m in rep.misses[:top]]
         lines += table(body, ["session", "project", "turns above", "mean ctx",
                               "one compaction is worth"], align="<<>>>")
 
-    lines += ["", "  Not priced: what compaction deletes. A detail that has to be "
-                  "re-read afterwards is paid for twice (`adder reread`)."]
+    lines += ["", ("  Not priced: what compaction deletes. A detail that has to be "
+                   "re-read afterwards is paid for twice (`adder reread`).")]
     total = rep.missed_total(on=on)
     if total > 1.0:
         lines += ["", warn(f"  {money(total)} was spent carrying context past the "

@@ -254,8 +254,8 @@ class TestMerging:
         for where, body in (('plug/decide/hooks', 'print("mine")'),
                             ('wrap2', f'from {package} import {leaf} as g\ng.main()'),
                             ('wrap4', f'from {package} import (\n    {leaf},\n)'),
-                            ('wrap5', 'import runpy\nrunpy.run_path('
-                                      f'"/co/adder/decide/hooks/{h["script"]}")'),
+                            ('wrap5', ('import runpy\nrunpy.run_path('
+                                       f'"/co/adder/decide/hooks/{h["script"]}")')),
                             ('note', f'# "{h["module"]}"\nfrom {package} import run  # {leaf}'),
                             ('wrap3', f'import runpy\nrunpy.run_module("{h["module"]}")'),
                             ('wrap', f"import log\nfrom {h['module']} import main\nmain()")):

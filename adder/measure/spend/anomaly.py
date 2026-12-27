@@ -82,9 +82,9 @@ def _cause(turn: Turn, prev: Turn | None,
             # `trace.Session.cache_misses` and `cache.analyse` both already skip
             # turn 0 for this reason.
             return ("opening write",
-                    f"{tokens(turn.cache_write)} written to open the context; "
-                    f"there was no prior cache to read, so this is the cost of "
-                    f"starting, not of losing one")
+                    (f"{tokens(turn.cache_write)} written to open the context; "
+                     f"there was no prior cache to read, so this is the cost of "
+                     f"starting, not of losing one"))
         # Priced on the turn's own date, like the cost beside it in the same
         # finding. `on=None` means *today*, so a turn recorded before a rate
         # change was reported with a waste figure it was never billed.
@@ -96,18 +96,18 @@ def _cause(turn: Turn, prev: Turn | None,
         r = turn.rates(on)
         mult = (r.cache_read / r.inp) if r.inp else 1.0
         return ("prefix rebuild",
-                f"{tokens(turn.cache_write)} rewritten at {turn.ttl} rates "
-                f"instead of read at {mult:.2f}x — {money(waste)} of pure overhead")
+                (f"{tokens(turn.cache_write)} rewritten at {turn.ttl} rates "
+                 f"instead of read at {mult:.2f}x — {money(waste)} of pure overhead"))
     if prev is not None and turn.admitted_since(prev) >= JUMP_TOKENS:
         return ("context jump",
-                f"context grew {tokens(turn.admitted_since(prev))} in one turn "
-                f"({tokens(prev.context)} → {tokens(turn.context)})")
+                (f"context grew {tokens(turn.admitted_since(prev))} in one turn "
+                 f"({tokens(prev.context)} → {tokens(turn.context)})"))
     if turn.speed == "fast":
         return ("fast mode", "billed at 2x standard rates for latency")
     if turn.out >= 8_000:
         return ("long output",
-                f"{tokens(turn.out)} of output, of which "
-                f"{tokens(turn.thinking)} thinking")
+                (f"{tokens(turn.out)} of output, of which "
+                 f"{tokens(turn.thinking)} thinking"))
     return ("big context",
             f"no single event: the context is simply {tokens(turn.context)} now")
 

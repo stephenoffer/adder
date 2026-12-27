@@ -496,8 +496,8 @@ def composition(root: Path | str = DEFAULT_ROOT) -> Composition:
 def render_composition(c: Composition) -> list[str]:
     if not c.sessions:
         return []
-    out = ["", f"  What an opening holds (median of {c.sessions:,} sessions that "
-               "recorded it):",
+    out = ["", (f"  What an opening holds (median of {c.sessions:,} sessions that "
+                "recorded it):"),
            f"    opening context    {c.opening:>8,} tok   measured",
            f"    system prompt      {c.system:>8,} tok   estimated from its text"]
     for path, tok in list((c.files or {}).items())[:6]:
@@ -544,12 +544,12 @@ def report(root: Path | str = DEFAULT_ROOT, *, model: str | None = None,
 
     warm = op.cost(model, ttl=ttl, handoff_tokens=handoff_tokens, on=on)
     cold = op.rebuild_cost(model, ttl=ttl, handoff_tokens=handoff_tokens, on=on)
-    lines += ["", f"  One restart on {model}, carrying a "
-                  f"{handoff_tokens:,}-token handoff:",
+    lines += ["", (f"  One restart on {model}, carrying a "
+                   f"{handoff_tokens:,}-token handoff:"),
               f"    measured (prefix warm)   ${warm:>8,.4f}",
-              f"    assumed  (full rebuild)  ${cold:>8,.4f}   "
-              f"{op.discount(model, ttl=ttl, handoff_tokens=handoff_tokens, on=on):.1f}x "
-              f"more than it costs"]
+              (f"    assumed  (full rebuild)  ${cold:>8,.4f}   "
+               f"{op.discount(model, ttl=ttl, handoff_tokens=handoff_tokens, on=on):.1f}x "
+               f"more than it costs")]
 
     lines += ["", "  Evidence: share of the opening context served from cache, by how",
               "  long before it anything last ran on the same model.", "",
@@ -571,12 +571,12 @@ def report(root: Path | str = DEFAULT_ROOT, *, model: str | None = None,
                                  read_mult=mult, ttl=ttl,
                                  handoff_tokens=handoff_tokens, warm=False,
                                  observed_turns=observed, on=on)
-    lines += ["", "  What that does to the restart cadence "
-                  "(k* = sqrt(2W/(m*r*g)), so it moves as sqrt(W)):", "",
-              f"    on the assumed rebuild   {k_cold:>6,} turns   "
-              f"${at_cold:>7,.4f} per turn",
-              f"    on the measured opening  {k_warm:>6,} turns   "
-              f"${at_warm:>7,.4f} per turn",
+    lines += ["", ("  What that does to the restart cadence "
+                   "(k* = sqrt(2W/(m*r*g)), so it moves as sqrt(W)):"), "",
+              (f"    on the assumed rebuild   {k_cold:>6,} turns   "
+               f"${at_cold:>7,.4f} per turn"),
+              (f"    on the measured opening  {k_warm:>6,} turns   "
+               f"${at_warm:>7,.4f} per turn"),
               f"    run to {observed:,} turns{'':>10}${never:>7,.4f} per turn"]
     if at_warm > 0:
         lines.append(f"\n  Restarting at the measured optimum is {never / at_warm:.1f}x "
@@ -590,8 +590,8 @@ def report(root: Path | str = DEFAULT_ROOT, *, model: str | None = None,
                          f"keeps {carry.survival:.0%}, as here.")
     lines += ["",
               "  MODELLED: the handoff. A mid-task restart has to be told what the",
-              f"  previous one knew, and {handoff_tokens:,} tokens is a prior, not a "
-              "measurement.",
+              (f"  previous one knew, and {handoff_tokens:,} tokens is a prior, not a "
+               "measurement."),
               "  Vary it with --handoff; the cadence moves as its square root too."]
     return "\n".join(lines)
 

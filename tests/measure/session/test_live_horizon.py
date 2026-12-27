@@ -55,8 +55,8 @@ class TestACompactionEndsTheCarry:
                 ('{"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "280k"}}', 280_000),
                 (json.dumps({"autoCompactWindow": 150_000, "modelSettings": {
                     f"{model}[1m]": {"autoCompactWindow": 200_000}}}), 200_000),
-                ('{"autoCompactWindow": 150000, "modelSettings": {"other": '
-                 '{"autoCompactWindow": 200000}}}', 150_000),
+                (('{"autoCompactWindow": 150000, "modelSettings": {"other": '
+                  '{"autoCompactWindow": 200000}}}'), 150_000),
                 (json.dumps({"autoCompactWindow": 150_000, "modelSettings": {
                     model: {"autoCompactWindow": "auto"}}}), 0)):
             (home / "settings.json").write_text(text)

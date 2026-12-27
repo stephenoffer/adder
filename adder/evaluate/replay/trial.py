@@ -361,8 +361,8 @@ def report(results: list[Result]) -> str:
         by.setdefault(r.arm, []).append(r)
     if not results:
         return "  No results."
-    lines = [f"  {'arm':<20}{'runs':>6}{'passed':>9}{'95% CI':>15}{'total':>11}"
-             f"{'per run':>10}", "  " + "-" * 71]
+    lines = [(f"  {'arm':<20}{'runs':>6}{'passed':>9}{'95% CI':>15}{'total':>11}"
+              f"{'per run':>10}"), "  " + "-" * 71]
     for name, rs in by.items():
         k, n = sum(r.passed for r in rs), len(rs)
         lo, hi = wilson_interval(k, n)

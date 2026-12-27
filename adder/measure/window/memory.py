@@ -770,8 +770,8 @@ def report(rep: MemoryReport, *, top: int = 12) -> str:
 
     p = rep.pricing
     lines = [
-        f"  {len(rep.docs)} files feed the prefix · "
-        f"{tokens(rep.resident)} resident in every turn",
+        (f"  {len(rep.docs)} files feed the prefix · "
+         f"{tokens(rep.resident)} resident in every turn"),
         f"  {p.describe()}",
         "",
     ]
@@ -798,12 +798,12 @@ def report(rep: MemoryReport, *, top: int = 12) -> str:
     if len(rep.docs) > top:
         lines.append(f"    … {len(rep.docs) - top} more")
 
-    lines += ["", f"  Editing unit: {money(p.per_1k())} per 1,000 resident tokens "
-                  "per session "
-                  f"({money(p.window_cost(1_000, scope='project'))} across the "
-                  f"{p.project_sessions} sessions this project has on record; "
-                  f"{money(p.window_cost(1_000))} if it were in your user-level "
-                  f"file, which all {p.sessions} load)."]
+    lines += ["", (f"  Editing unit: {money(p.per_1k())} per 1,000 resident tokens "
+                   "per session "
+                   f"({money(p.window_cost(1_000, scope='project'))} across the "
+                   f"{p.project_sessions} sessions this project has on record; "
+                   f"{money(p.window_cost(1_000))} if it were in your user-level "
+                   f"file, which all {p.sessions} load).")]
 
     if rep.floor_tokens:
         lines.append(

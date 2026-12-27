@@ -256,8 +256,8 @@ class Plan:
                      if self.agent else f" -> {self.model} (effort={self.effort})")
         lines = [
             head,
-            f"  modelled saving ${self.saving:,.3f}  routing overhead ${self.overhead:,.3f}"
-            f"  confidence {self.confidence:.2f}",
+            (f"  modelled saving ${self.saving:,.3f}  routing overhead ${self.overhead:,.3f}"
+             f"  confidence {self.confidence:.2f}"),
         ]
         if self.infeasible:
             lines.append(f"  ! {self.infeasible}")
@@ -319,15 +319,15 @@ class Plan:
         if not worth:
             best = max(self.substitutes, key=lambda s: s.saving)
             return ["",
-                    f"  - cheapest cross-vendor subagent ({best.model}) saves "
-                    f"${best.saving:,.3f} against ${self.overhead:,.3f} of routing "
-                    f"overhead;",
+                    (f"  - cheapest cross-vendor subagent ({best.model}) saves "
+                     f"${best.saving:,.3f} against ${self.overhead:,.3f} of routing "
+                     f"overhead;"),
                     "    the placement was the lever, not the vendor"]
         out = ["",
-               "  Cheaper subagents that clear this tier's quality bar (a subagent "
-               "starts cold, so",
-               "  there is no model-scoped cache to rebuild; priced including "
-               "escalation):"]
+               ("  Cheaper subagents that clear this tier's quality bar (a subagent "
+                "starts cold, so"),
+               ("  there is no model-scoped cache to rebuild; priced including "
+                "escalation):")]
         out += [s.render() for s in worth]
         out.append(f"    {worth[0].reachable}")
         return out
@@ -867,8 +867,8 @@ def decide(
         return Plan(
             action="inline", tier=Tier.T2, model=session_model, effort="high",
             agent=None, saving=0.0, overhead=gate, confidence=0.0,
-            reasons=["no task text received; refusing to route "
-                     "(check that the task was passed through)"],
+            reasons=[("no task text received; refusing to route "
+                      "(check that the task was passed through)")],
         )
 
     v: Verdict = classify(task)
@@ -1124,8 +1124,8 @@ class Batch:
             return "nothing to route"
         head = [
             f"BATCH of {len(self.plans)}: {len(self.acted)} worth delegating",
-            f"  saving ${self.saving:,.3f} against ONE routing overhead "
-            f"${self.overhead:,.3f}  confidence {self.confidence:.0%}",
+            (f"  saving ${self.saving:,.3f} against ONE routing overhead "
+             f"${self.overhead:,.3f}  confidence {self.confidence:.0%}"),
         ]
         if not self.worth_it:
             head.append("  the batch does not clear its own turn; do these inline")

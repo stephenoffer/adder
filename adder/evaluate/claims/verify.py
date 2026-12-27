@@ -108,8 +108,8 @@ def report(cutover: date, root: Path | str = DEFAULT_ROOT) -> str:
         ("median context", b.median_ctx, a.median_ctx, "{:,.0f}"),
         ("turns / session", b.turns / max(1, b.sessions), a.turns / max(1, a.sessions), "{:,.0f}"),
     ]
-    out = [f"  Cutover {cutover}   before: {b.turns:,} turns / {b.sessions} sessions"
-           f"   after: {a.turns:,} turns / {a.sessions} sessions", ""]
+    out = [(f"  Cutover {cutover}   before: {b.turns:,} turns / {b.sessions} sessions"
+            f"   after: {a.turns:,} turns / {a.sessions} sessions"), ""]
     out.append(f"  {'metric':<24}{'before':>14}{'after':>14}{'change':>12}")
     for label, x, y, fmt in rows:
         out.append(f"  {label:<24}{fmt.format(x):>14}{fmt.format(y):>14}{_delta(x, y):>12}")

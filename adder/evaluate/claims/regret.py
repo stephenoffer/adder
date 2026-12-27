@@ -115,8 +115,8 @@ def report(lengths: list[int], model: str | None = None) -> str:
         return (f"  Need >={MIN_SESSIONS} sessions to cross-validate; "
                 f"have {len(lengths)}.")
     rows = evaluate(lengths, model=model)
-    lines = [f"  Leave-one-out decision regret over {len(lengths)} sessions "
-             f"(lower is better)", ""]
+    lines = [(f"  Leave-one-out decision regret over {len(lengths)} sessions "
+              f"(lower is better)"), ""]
     lines.append(f"  {'read':>8}{'summary':>9}{'context':>10}"
                  + "".join(f"{e:>12}" for e in ESTIMATORS) + "   best")
     for r in rows:

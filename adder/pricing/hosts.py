@@ -131,8 +131,8 @@ def rank(hosts: Iterable[Host], s: Session, *, min_bits: int = 0
     out: list[tuple[Host, str]] = []
     for h in hosts:
         if min_bits and (h.bits or 0) < min_bits:
-            out.append((h, f"{h.quantization or 'undeclared precision'}, "
-                           f"under {min_bits} bits"))
+            out.append((h, (f"{h.quantization or 'undeclared precision'}, "
+                            f"under {min_bits} bits")))
             continue
         cost = session_cost(h.entry, s)
         cold = session_cost(h.entry, s, warm=False)

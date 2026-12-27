@@ -344,8 +344,8 @@ def report(arms: list[ArmResult]) -> str:
     """
     from adder.util.stats import proportion_diff_ci
 
-    lines = [f"  {'model':<24}{'passed':>10}{'pass rate':>12}"
-             f"{'95% CI low':>12}{'cost':>10}", "  " + "-" * 70]
+    lines = [(f"  {'model':<24}{'passed':>10}{'pass rate':>12}"
+              f"{'95% CI low':>12}{'cost':>10}"), "  " + "-" * 70]
     for a in arms:
         lines.append(f"  {a.model:<24}{a.passed:>4}/{a.n:<5}{a.pass_rate:>11.0%}"
                      f"{wilson_lower_bound(a.task_passed, a.tasks):>12.0%}"

@@ -2311,15 +2311,15 @@ def capture_gap(cfg: Settings | None=None) -> list[str]:
     """
     cfg = cfg or Settings.resolve()
     out = [
-        'once per target: the second and later re-reads of the same file go '
-        'through. A guard that says no every time is a session that cannot '
-        'finish, and the model has no way to tell it what it knows',
-        f'at most {cfg.max_fires} findings a session, and no more than '
-        f'{cfg.max_fires} about any one tool',
-        'compaction clears the memory: after it, a re-read is the session '
-        'recovering what it lost rather than a duplicate',
-        'the rule asks by mtime, so in a tree several agents are working in it '
-        'declines whenever somebody else has touched the file',
+        ('once per target: the second and later re-reads of the same file go '
+         'through. A guard that says no every time is a session that cannot '
+         'finish, and the model has no way to tell it what it knows'),
+        (f'at most {cfg.max_fires} findings a session, and no more than '
+         f'{cfg.max_fires} about any one tool'),
+        ('compaction clears the memory: after it, a re-read is the session '
+         'recovering what it lost rather than a duplicate'),
+        ('the rule asks by mtime, so in a tree several agents are working in it '
+         'declines whenever somebody else has touched the file'),
     ]
     if not cfg.enforcing:
         out.insert(0, f'nothing predicted under {cfg.min_tokens:,} tokens is '

@@ -56,17 +56,17 @@ _SLICE = ("start_line", "end_line", "offset", "limit", "pages")
 
 _CONFIG = {
     "codex": ("~/.codex/hooks.json", BEFORE[0], AFTER[0], COMPACTING[0], "Bash", 10,
-              "Then run /hooks in Codex and trust the new entries: it ignores a hook "
-              "until you do."),
+              ("Then run /hooks in Codex and trust the new entries: it ignores a hook "
+               "until you do.")),
     "gemini": ("~/.gemini/settings.json", BEFORE[1], AFTER[1], COMPACTING[1],
                "read_file|run_shell_command", 10_000,
-               "Gemini CLI does not tell a hook which agent made a call, so a file the "
-               "main session read can be refused once to a subagent. It goes through "
-               "when asked again."),
+               ("Gemini CLI does not tell a hook which agent made a call, so a file the "
+                "main session read can be refused once to a subagent. It goes through "
+                "when asked again.")),
     "qwen": ("~/.qwen/settings.json", BEFORE[0], AFTER[0], COMPACTING[0],
              "^(read_file|run_shell_command)$", 10,
-             "Do not use this with tools.mode set to code_mode or repl. There a file a "
-             "script read was never shown to the model, and the hook cannot tell."),
+             ("Do not use this with tools.mode set to code_mode or repl. There a file a "
+              "script read was never shown to the model, and the hook cannot tell.")),
 }
 
 
@@ -87,8 +87,8 @@ def print_config(agent: str) -> str:
 # not here: it tells a hook nothing when a subagent finishes.
 _WORKER = {
     "codex": ("~/.codex/agents/checked-worker.toml",
-              "name = {name}\ndescription = {about}\nmodel = {model}\n"
-              "developer_instructions = {body}\n"),
+              ("name = {name}\ndescription = {about}\nmodel = {model}\n"
+               "developer_instructions = {body}\n")),
     "qwen": ("~/.qwen/agents/checked-worker.md",
              "---\nname: {name}\ndescription: {about}\nmodel: {model}\n---\n\n{text}"),
 }

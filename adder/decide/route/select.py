@@ -606,8 +606,8 @@ def rating_stand_in(cat: Catalog, ref: Entry) -> Entry:
 
 def _borrowed(ref: Entry, bar: Entry) -> list[str]:
     return [] if bar is ref else [
-        f"{ref.id} has no arena rating yet; the bar is {bar.id}'s, which "
-        f"probably understates it"]
+        (f"{ref.id} has no arena rating yet; the bar is {bar.id}'s, which "
+         f"probably understates it")]
 
 
 def rank(

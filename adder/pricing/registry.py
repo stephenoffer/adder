@@ -674,8 +674,8 @@ def how_to_price(models: list[str]) -> list[str]:
     own = [m for m in models if _whose_bill(m) and not m.startswith(FAST_MODE_ON)]
     fast = [m for m in models if m.startswith(FAST_MODE_ON)]
     listed = [m for m in models if m not in own and m not in fast]
-    return ([f"`adder models local {own[0]} --per-hour USD --input-tps N --output-tps N "
-             "--context N` turns what its hardware costs into a rate"] if own else []) + (
+    return ([(f"`adder models local {own[0]} --per-hour USD --input-tps N --output-tps N "
+              "--context N` turns what its hardware costs into a rate")] if own else []) + (
            [f"`adder models refresh`, or give {listed[0]} a rate in .adder/catalog.json"]
            if listed else []) + (
            [f"adder knows no rate for {fast[0]}, and a catalog entry cannot add one"]

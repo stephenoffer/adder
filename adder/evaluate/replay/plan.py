@@ -350,6 +350,68 @@ class Step:
         return self.read_cost + self.write_cost + self.rebuild_cost
 
 
+def _cuts(turns, chains) -> dict[int, int]:
+    """Each compaction, by turn, and the size of the context it cut."""
+    cut: dict[int, int] = {}
+    for c in set(chains):
+        own = [i for i, x in enumerate(chains) if x == c]
+        for k in compaction_turns([turns[i] for i in own]):
+            cut[own[k]] = turns[own[k - 1]].context
+    return cut
+
+
+def _came_back_cold(was, t) -> bool:
+    """What the hook would hold: a person came back after long enough, the cache really
+    was gone, and Claude Code had not compacted it for them. Without the first, a build
+    that ran for an hour counted as somebody free to start fresh.
+    """
+    return bool(was and t.typed and not t.compacted
+                and was.when and t.when
+                and (t.when - was.when).total_seconds() >= COLD_AFTER
+                and t.cache_read < 0.5 * min(was.context, t.context))
+
+
+def _step(t, on: date | None, adm: int, prev_out: int, held: int) -> Step:
+    """One turn's bill, split by what drives each part.
+
+    `adm` is what it admitted, `prev_out` what the turn before it wrote, and `held` how
+    much of the admission the context already had.
+    """
+    r = t.rates(on)
+    # Split the input bill by what drives each half. Reads and uncached
+    # input are proportional to the context being carried; writes are
+    # proportional to what the turn admitted. A regime that shrinks the
+    # context does not shrink the writes, and scaling both by context --
+    # which this used to do -- makes every split-heavy regime look
+    # cheaper than it is. Measured here, cache writes run at 2.1x
+    # admitted tokens, so they track admission, not context size.
+    # Each TTL bucket at its own rate, then spread evenly over the
+    # tokens written: which of them were the rebuild is not recorded.
+    w_cost = t.cache_write_cost(on)
+    w_rate = w_cost / t.cache_write if t.cache_write else 0.0
+    # Written beyond what was admitted is a rebuild of what was already
+    # there. Measured here, writes run at 2.1x admissions, so this is
+    # about half of every write dollar.
+    rebuilt = max(0, t.cache_write - adm) * w_rate
+    # Growth beyond what was newly sent came from the cache: two streams
+    # sharing a chain, and a step back to the larger. No hook could have
+    # sent it elsewhere, so it counts with the session's own output.
+    fresh = min(adm, (t.cache_write + t.uncached_in) or adm)
+    return Step(
+        t.input_cost(on) - w_cost, w_cost - rebuilt, t.output_cost(on),
+        t.context, adm, r.inp, r.out, t.model, t.ttl,
+        t.pricing_date(on), min(adm, held), side=bool(t.sidechain),
+        pinned=t.agent_type == "fork", us=t.geo == "us",
+        hour=(t.write_split()[1] / t.cache_write
+              if t.cache_write and t.cache_write_1h is not None
+              else float(t.ttl == "1h")),
+        own=max(min(adm, prev_out), adm - fresh),
+        rebuild_cost=rebuilt,
+        uncached_cost=t.uncached_in * r.inp / M,
+        read_rate=r.cache_read,
+        write_rate=w_rate * M if w_rate else r.cache_write)
+
+
 def prepare(sessions, on: date | None = None,
             dups: dict[tuple[str, str], int] | None = None
             ) -> list[tuple[int, int, list[Step]]]:
@@ -374,64 +436,22 @@ def prepare(sessions, on: date | None = None,
         before: dict = {}               # and that message itself
         last: dict[str, str] = {}       # each context's previous message
         chains = _chains(sess.turns)
-        cut: dict[int, int] = {}        # each compaction, and the context it cut
-        for c in set(chains):
-            own = [i for i, x in enumerate(chains) if x == c]
-            for k in compaction_turns([sess.turns[i] for i in own]):
-                cut[own[k]] = sess.turns[own[k - 1]].context
+        cut = _cuts(sess.turns, chains)
         # A run that took the default is on its parent's model. One that is not
         # had a model named in its agent file, which the record does not say.
         parents = {t.model for t in sess.main_turns}
         for i, (t, chain) in enumerate(zip(sess.turns, chains, strict=True)):
             was, before[chain] = before.get(chain), t
             asked, last[chain] = last.get(chain, ""), t.msg_id
-            r = t.rates(on)
-            # Split the input bill by what drives each half. Reads and uncached
-            # input are proportional to the context being carried; writes are
-            # proportional to what the turn admitted. A regime that shrinks the
-            # context does not shrink the writes, and scaling both by context --
-            # which this used to do -- makes every split-heavy regime look
-            # cheaper than it is. Measured here, cache writes run at 2.1x
-            # admitted tokens, so they track admission, not context size.
-            # Each TTL bucket at its own rate, then spread evenly over the
-            # tokens written: which of them were the rebuild is not recorded.
-            w_cost = t.cache_write_cost(on)
-            w_rate = w_cost / t.cache_write if t.cache_write else 0.0
-            # Written beyond what was admitted is a rebuild of what was already
-            # there. Measured here, writes run at 2.1x admissions, so this is
-            # about half of every write dollar.
-            rebuilt = max(0, t.cache_write - adm[i]) * w_rate
-            dup = min(adm[i], int((dups or {} if asked else {}).get(
-                (f"{sid}:{chain}" if chain else sid, asked), 0)))
-            # Growth beyond what was newly sent came from the cache: two streams
-            # sharing a chain, and a step back to the larger. No hook could have
-            # sent it elsewhere, so it counts with the session's own output.
-            fresh = min(adm[i], (t.cache_write + t.uncached_in) or adm[i])
-            steps.append(Step(t.input_cost(on) - w_cost, w_cost - rebuilt,
-                              t.output_cost(on),
-                              t.context, adm[i], r.inp, r.out, t.model, t.ttl,
-                              t.pricing_date(on), dup, side=bool(t.sidechain),
-                              chain=chain, pinned=t.agent_type == "fork",
-                              default=t.agent_default and t.model in parents, us=t.geo == "us",
-                              hour=(t.write_split()[1] / t.cache_write
-                                    if t.cache_write and t.cache_write_1h is not None
-                                    else float(t.ttl == "1h")),
-                              own=max(min(adm[i], prev_out[i]), adm[i] - fresh),
-                              rebuild_cost=rebuilt,
-                              uncached_cost=t.uncached_in * r.inp / M,
-                              compacted=cut.get(i, 0),
-                              # What the hook would hold: a person came back after long
-                              # enough, the cache really was gone, and Claude Code had not
-                              # compacted it for them. Without the first, a build that ran
-                              # for an hour counted as somebody free to start fresh.
-                              cold=bool(was and t.typed and not t.compacted
-                                        and was.when and t.when
-                                        and (t.when - was.when).total_seconds() >= COLD_AFTER
-                                        and t.cache_read < 0.5 * min(was.context, t.context)),
-                              opened=((opened.context, opened.input_cost(on))
-                                      if opened and t is first else None),
-                              effort_keep=keeps.get(t.effort or "high", {}), read_rate=r.cache_read,
-                              write_rate=w_rate * M if w_rate else r.cache_write))
+            held = int((dups or {} if asked else {}).get(
+                (f"{sid}:{chain}" if chain else sid, asked), 0))
+            steps.append(replace(
+                _step(t, on, adm[i], prev_out[i], held),
+                chain=chain, default=t.agent_default and t.model in parents,
+                compacted=cut.get(i, 0), cold=_came_back_cold(was, t),
+                opened=((opened.context, opened.input_cost(on))
+                        if opened and t is first else None),
+                effort_keep=keeps.get(t.effort or "high", {})))
         out.append((start_ctx, floor_ctx, steps))
     return out
 

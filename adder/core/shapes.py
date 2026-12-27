@@ -966,6 +966,45 @@ _SESSION_NAME = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
 _SESSION_ID = re.compile(r'"sessionId":\s*"([^"]*)"')
 
 
+def _may_hold(path: Path, sessions: set[str] | None, written_since: float) -> bool:
+    """Whether `path` is worth opening for these conversations, written this lately."""
+    if sessions is not None:
+        owners = [n for n in (path.stem, *(p.name for p in path.parents))
+                  if _SESSION_NAME.match(n)]
+        if owners and sessions.isdisjoint(owners):
+            return False
+    if written_since:
+        try:
+            return path.stat().st_mtime >= written_since
+        except OSError:
+            return False
+    return True
+
+
+def _calling_records(path: Path, window, sessions: set[str] | None) -> Iterable[dict]:
+    """The assistant records in `path` that call a tool. An unreadable file has none."""
+    try:
+        fh = path.open(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    with fh:
+        for line in fh:
+            if '"tool_use"' not in line:
+                continue
+            # All of them: a tool's own input may carry a `sessionId` too.
+            if (sessions is not None and (ids := _SESSION_ID.findall(line))
+                    and sessions.isdisjoint(ids)):
+                continue
+            try:
+                d = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if (isinstance(d, dict)
+                    and (window is None or window.keeps_record(d, path.parent.name))
+                    and d.get("type") == "assistant"):
+                yield d
+
+
 def iter_calls(root: Path | str = DEFAULT_ROOT, *, window=None,
                by_context: bool = False, sessions: set[str] | None = None,
                written_since: float = 0.0) -> Iterable[tuple[str, str, str, dict, str]]:
@@ -988,59 +1027,28 @@ def iter_calls(root: Path | str = DEFAULT_ROOT, *, window=None,
     forked session's file (4 files in 6,000) is left to the file it came from.
     """
     for path in transcripts(root, window=window):
-        if sessions is not None:
-            owners = [n for n in (path.stem, *(p.name for p in path.parents))
-                      if _SESSION_NAME.match(n)]
-            if owners and sessions.isdisjoint(owners):
-                continue
-        if written_since:
-            try:
-                if path.stat().st_mtime < written_since:
-                    continue
-            except OSError:
-                continue
-        try:
-            fh = path.open(encoding="utf-8", errors="replace")
-        except OSError:
+        if not _may_hold(path, sessions, written_since):
             continue
         seen: set[str] = set()
         model = ""
-        with fh:
-            for line in fh:
-                if '"tool_use"' not in line:
+        for d in _calling_records(path, window, sessions):
+            msg = mapping(d, "message")
+            model = str(msg.get("model") or model)
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            session = str(d.get("sessionId") or path.stem)
+            if by_context and d.get("agentId"):
+                session = f"{session}:{d['agentId']}"
+            for b in content:
+                if not isinstance(b, dict) or b.get("type") != "tool_use":
                     continue
-                # All of them: a tool's own input may carry a `sessionId` too.
-                if (sessions is not None and (ids := _SESSION_ID.findall(line))
-                        and sessions.isdisjoint(ids)):
+                uid = str(b.get("id") or "")
+                if uid and uid in seen:
                     continue
-                try:
-                    d = json.loads(line)
-                except (ValueError, RecursionError):
-                    continue
-                if not isinstance(d, dict):
-                    continue
-                if window is not None and not window.keeps_record(d, path.parent.name):
-                    continue
-                if d.get("type") != "assistant":
-                    continue
-                msg = mapping(d, "message")
-                model = str(msg.get("model") or model)
-                content = msg.get("content")
-                if not isinstance(content, list):
-                    continue
-                session = str(d.get("sessionId") or path.stem)
-                if by_context and d.get("agentId"):
-                    session = f"{session}:{d['agentId']}"
-                for b in content:
-                    if not isinstance(b, dict) or b.get("type") != "tool_use":
-                        continue
-                    uid = str(b.get("id") or "")
-                    if uid:
-                        if uid in seen:
-                            continue
-                        seen.add(uid)
-                    yield (session, model, str(b.get("name") or "?"),
-                           mapping(b, "input"), d.get("timestamp") or "")
+                seen.add(uid)
+                yield (session, model, str(b.get("name") or "?"),
+                       mapping(b, "input"), d.get("timestamp") or "")
 
 
 def refresh(root: Path | str = DEFAULT_ROOT, *, path: Path | None = None,

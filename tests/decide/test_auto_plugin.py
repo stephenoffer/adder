@@ -233,7 +233,7 @@ class TestTemporaryInterpreters:
     def test_a_user_install_from_one_is_warned_about(self):
         w = _interpreter_warnings(user=True, plugin=False,
                                   exe='/u/.cache/uv/archive-v0/a/bin/python')
-        assert w and 'uv tool install adder-cli' in w[0]
+        assert w and f'uv tool install {auto.INSTALL_FROM}`' in w[0]
 
     def test_the_plugin_does_not_use_it_so_no_warning(self):
         assert not _interpreter_warnings(user=True, plugin=True,

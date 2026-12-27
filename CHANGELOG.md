@@ -20,6 +20,11 @@ without a stated reason is a regression, not a change.
   `--max-cost` let others follow. Stopped during the check, it exited 0 as if done, and
   stopped twice, or just as an agent started, it could leave that agent running. Found and
   re-measured with stand-ins for the model and the agents; no paid run was made.
+- **The install command did not work.** The README, two guides and two of `adder auto on`'s
+  warnings said to install `adder-cli` from PyPI, where it has never been published. They now
+  install from GitHub, which was run. The README is rewritten: it no longer says most of a bill
+  is avoidable, since the best combination replayed comes to 1.89x, and it says which commands start
+  a model or use the network.
 - **`adder auto off` left its hooks behind on Windows** when adder ran from a checkout: the
   `:` in `D:\adder` read as two folders, so it took the lines for the user's own. `auto on`
   could not bring them up to date either. Tested with a Windows path, not on Windows.

@@ -47,8 +47,11 @@ part nobody else does.
 
 ## The distribution name
 
+The distribution is called `adder-cli`. It is not on PyPI yet, so until the first upload
+([releasing.md](releasing.md)) install it from the repository:
+
 ```bash
-pip install adder-cli
+uv tool install git+https://github.com/stephenoffer/adder
 ```
 
 The PyPI name `adder` is taken by an unrelated package: a single release, 13KB,

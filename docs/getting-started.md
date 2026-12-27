@@ -19,7 +19,7 @@ than a replacement for the built-in one.
 Outside a plugin, or for the command line:
 
 ```bash
-uv tool install adder-cli    # or `pipx install adder-cli`
+uv tool install git+https://github.com/stephenoffer/adder    # or `pipx install`
 adder auto on --full
 ```
 

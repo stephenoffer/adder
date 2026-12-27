@@ -27,7 +27,7 @@ server over stdio. Install it where the agent can start it, then print the
 snippet for that agent and paste it into the file the first line names:
 
 ```bash
-uv tool install adder-cli
+uv tool install git+https://github.com/stephenoffer/adder
 adder mcp --print-config codex     # ~/.codex/config.toml
 adder mcp --print-config gemini    # ~/.gemini/settings.json
 adder mcp --print-config cursor    # ~/.cursor/mcp.json

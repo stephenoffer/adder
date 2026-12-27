@@ -344,6 +344,9 @@ def agent_plan(target: Path, *, repo: Path | None = None,
 
 
 ADDER_EXE = 'adder'
+# Not `adder-cli`: PyPI has no such package until the first upload (docs/releasing.md), and
+# a name nobody holds is one anybody can take.
+INSTALL_FROM = 'git+https://github.com/stephenoffer/adder'
 
 
 def console_script() -> str | None:
@@ -864,8 +867,8 @@ def _scope_warnings(base: Path, settings_path: Path, config_path: Path, *,
     if not console_script():
         out.append(f'no `{ADDER_EXE}` on PATH here, and a project-scope install '
                    'writes `adder hook ...` so that it works on machines other '
-                   'than this one. Install with `pip install adder-cli` (or add '
-                   'the console script to PATH) before committing this.')
+                   f'than this one. Install with `uv tool install {INSTALL_FROM}` (or '
+                   'add the console script to PATH) before committing this.')
     return out
 
 
@@ -890,8 +893,8 @@ def _interpreter_warnings(*, user: bool, plugin: bool, exe: str | None = None) -
     if not user or plugin or not _ephemeral(exe):
         return []
     return [(f'this adder runs from a temporary environment ({exe}), and the hooks '
-             'would be pinned to it. Install it to stay: `uv tool install '
-             'adder-cli` or `pipx install adder-cli`, then run this again.')]
+             f'would be pinned to it. Install it to stay: `uv tool install {INSTALL_FROM}` '
+             'or `pipx install` the same, then run this again.')]
 
 
 def plan(*, cwd: Path | str | None = None, level: str = 'certain', user: bool = True,

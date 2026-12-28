@@ -16,7 +16,9 @@ marked `transcripts` and skipped in CI; see `pyproject.toml`.
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -108,6 +110,17 @@ def write_jsonl(tmp_path):
         (d / name).write_text("\n".join(json.dumps(r) for r in records))
         return d
     return _write
+
+
+@pytest.fixture
+def shell():
+    """A command line as arguments, for the shell Claude Code runs hooks in."""
+    if os.name != "nt":
+        return lambda line: ["/bin/sh", "-c", line]
+    bash = Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Git" / "bin" / "bash.exe"
+    if not bash.exists():
+        pytest.skip("needs Git Bash")
+    return lambda line: [str(bash), "-c", line]
 
 
 @pytest.fixture

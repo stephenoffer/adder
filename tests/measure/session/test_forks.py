@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import json
+from pathlib import Path
 
 import pytest
 
@@ -166,7 +167,7 @@ def test_merging_copies_does_not_change_what_is_cached(tmp_path, monkeypatch):
     monkeypatch.setattr(trace, "CACHE_PATH", tmp_path / "cache")
     root = _write(tmp_path, {"a": [_reply("s", 1, out=3, stop=None)], "b": [_reply("s", 1)]})
     load_sessions(root, use_cache=True)
-    by = {k.rsplit("/", 1)[1]: v[1][0] for k, v in trace._cache_load().items()}
+    by = {Path(k).name: v[1][0] for k, v in trace._cache_load().items()}
     assert (by["a.jsonl"].out, by["a.jsonl"].final) == (3, False)
     assert (by["b.jsonl"].out, by["b.jsonl"].final) == (1_000, True)
 

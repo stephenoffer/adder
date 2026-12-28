@@ -28,7 +28,7 @@ def project(tmp_path):
     return d
 
 
-@pytest.fixture(params=["", ":/nx", "/nx:", ".", None])
+@pytest.fixture(params=["", f"{os.pathsep}/nx", f"/nx{os.pathsep}", ".", None])
 def path(request):
     """PYTHONPATH as a shell profile leaves it. An empty entry is the project."""
     return request.param
@@ -47,15 +47,16 @@ def _run(cmd, project, tmp_path, path=str(REPO), **kw):
     return r.stdout
 
 
-def test_the_launcher(project, tmp_path, path):
-    assert "adder" in _run([str(REPO / "bin" / "adder"), "--version"], project, tmp_path, path)
+def test_the_launcher(project, tmp_path, path, shell):
+    launcher = (REPO / "bin" / "adder").as_posix()
+    assert "adder" in _run(shell(f"'{launcher}' --version"), project, tmp_path, path)
 
 
-def test_an_installed_hook(project, tmp_path, isolated_home, path):
+def test_an_installed_hook(project, tmp_path, isolated_home, path, shell):
     from adder.decide.auto import HOOKS, hook_command
 
     for h in HOOKS:
-        _run(hook_command(h), project, tmp_path, path, shell=True)
+        _run(shell(hook_command(h)), project, tmp_path, path)
 
 
 @pytest.mark.parametrize("version", [(3, 10), (3, 11)])

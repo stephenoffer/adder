@@ -580,7 +580,7 @@ def load_state(session: str, path: Path | None=None) -> GuardState:
     """This session's state. Never raises; a missing or corrupt file is empty."""
     p = Path(path) if path is not None else Settings.resolve().state_path
     try:
-        blob = json.loads(p.read_text(encoding="utf-8"))
+        blob = json.loads(_patiently(lambda: p.read_text(encoding="utf-8")))
         state = GuardState.from_json((blob or {}).get(session) or {})
         # A session's first call cannot know from its own state whether the
         # PostToolUse hook is installed, and fell back to recording at issue
@@ -631,6 +631,50 @@ def _merge(disk: dict, mine: dict, base: dict) -> dict:
     return out
 
 
+def _patiently(act):
+    """`act()`, tried again while Windows says another process has the file open.
+
+    It refuses a read during a replace and a replace during a read, for a moment. Taken
+    as final, the first emptied every session's memory and the second lost this save.
+    """
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            return act()
+        except PermissionError:
+            if sys.platform != "win32" or time.monotonic() > deadline:
+                raise
+            time.sleep(0.005)
+
+
+@contextlib.contextmanager
+def _mutex(p: Path):
+    """`_locked`, on Windows. The system releases it if this process dies."""
+    import ctypes
+    from ctypes import wintypes
+
+    if sys.platform != "win32":                      # neither lock exists here
+        yield
+        return
+    k = ctypes.WinDLL("kernel32")
+    k.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+    k.CreateMutexW.restype = wintypes.HANDLE
+    k.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.ReleaseMutex.argtypes = k.CloseHandle.argtypes = (wintypes.HANDLE,)
+    name = os.path.normcase(os.path.abspath(p)).encode("utf-8", "replace")
+    handle = k.CreateMutexW(None, False, "Local\\adder-" + hashlib.sha1(name).hexdigest())
+    # 0 is ours; 0x80 is ours because whoever held it died.
+    held = bool(handle) and k.WaitForSingleObject(handle, 2000) in (0, 0x80)
+    try:
+        yield
+    finally:
+        if held:
+            k.ReleaseMutex(handle)
+        if handle:
+            k.CloseHandle(handle)
+
+
 @contextlib.contextmanager
 def _locked(p: Path):
     """An exclusive advisory lock on the directory holding `p`.
@@ -639,12 +683,14 @@ def _locked(p: Path):
     new file this tool writes under `~/.claude`, and rather than `p` itself,
     because the atomic replace swaps `p`'s inode out from under a waiter.
     Bounded: after two seconds a hook writes unlocked, which is no worse than
-    before the lock existed. No-op where there is no `flock`.
+    before the lock existed. Windows has no `flock` and cannot open a directory,
+    so there it is a mutex named after `p`, which leaves no file behind either.
     """
     try:
         import fcntl
     except ImportError:
-        yield
+        with _mutex(p):
+            yield
         return
     fd = -1
     try:
@@ -682,7 +728,7 @@ def save_state(session: str, state: GuardState, path: Path | None=None) -> None:
 
 def _save_locked(p: Path, session: str, state: GuardState) -> None:
     try:
-        blob = json.loads(p.read_text(encoding="utf-8"))
+        blob = json.loads(_patiently(lambda: p.read_text(encoding="utf-8")))
         if not isinstance(blob, dict):
             blob = {}
     except (OSError, ValueError):
@@ -713,7 +759,7 @@ def _save_locked(p: Path, session: str, state: GuardState) -> None:
         tmp = p.with_name(f'{p.name}.{os.getpid()}.tmp')
         try:
             tmp.write_text(json.dumps(blob), encoding="utf-8")
-            tmp.replace(p)
+            _patiently(lambda: tmp.replace(p))
         finally:
             tmp.unlink(missing_ok=True)
     except OSError:
@@ -956,8 +1002,10 @@ def needs_pricing(tool: str, tool_input: dict, *, sizes: SizeModel | None=None, 
     sizes = sizes or empty_model()
     if tool == 'Read':
         fp = tool_input.get('file_path')
-        if fp and (not tool_input.get('limit')) and (str(fp) in state.reads or str(fp) in state.wrote):
-            return True
+        if fp and not tool_input.get('limit'):
+            key = _read_key(fp, cwd)
+            if key in state.reads or key in state.wrote:
+                return True
     if tool == 'Bash':
         cmd = tool_input.get('command') or ''
         # Ahead of the `advised` short-circuit on purpose. Having said
@@ -1936,7 +1984,7 @@ def ships_hook(path: Path) -> bool:
     """
     if path.parts[-4:-1] == ('adder', 'decide', 'hooks'):
         return True
-    if path.parts[-3:-1] != ('.claude', 'hooks') or not path.is_absolute():
+    if path.parts[-3:-1] != ('.claude', 'hooks') or not path.root:
         return False
     root = path.parents[2]
     return (root / 'adder' / 'decide').is_dir() or (

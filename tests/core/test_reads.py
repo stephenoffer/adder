@@ -13,6 +13,10 @@ first is how the guard ends up refusing the read that would have got the rest.
 
 from __future__ import annotations
 
+import ntpath
+from os.path import normpath
+from types import SimpleNamespace
+
 import pytest
 
 from adder.core import reads
@@ -111,28 +115,46 @@ class TestWordsThatAreNotFiles:
 
 class TestResolve:
     def test_an_absolute_path_is_normalised(self):
-        assert reads.resolve("/a/b/../c.py") == "/a/c.py"
+        assert reads.resolve("/repo/b/../c.py") == normpath("/repo/c.py")
 
     def test_a_relative_path_needs_a_directory(self):
         assert reads.resolve("c.py") == ""
 
     def test_a_relative_path_resolves_against_the_one_given(self):
-        assert reads.resolve("c.py", "/repo") == "/repo/c.py"
+        assert reads.resolve("c.py", "/repo") == normpath("/repo/c.py")
 
     def test_nothing_resolves_to_nothing(self):
         assert reads.resolve("") == ""
+
+    @pytest.mark.parametrize("command", [
+        "cat /c/Users/a.py", "cat c:/Users/a.py", r"cat 'C:\Users\a.py'", r'cat "C:\Users\a.py"',
+        "cat a.py"])
+    def test_every_way_windows_writes_a_path_is_one_file(self, monkeypatch, command):
+        """Git Bash says `/c/Users` and Read says `C:\\Users`; no re-read was seen."""
+        monkeypatch.setattr(reads, "os", SimpleNamespace(path=ntpath, environ={}))
+        (read,) = reads.tool_targets("Read", {"file_path": r"C:\Users\a.py"})
+        assert reads.tool_targets("Bash", {"command": command}, cwd="/c/Users") == [read]
+
+    def test_only_the_start_of_a_windows_path_is_a_drive(self, monkeypatch):
+        monkeypatch.setattr(reads, "os", SimpleNamespace(path=ntpath, environ={}))
+        assert reads.resolve("/repo/b/c.py") == r"\repo\b\c.py"
+
+    @pytest.mark.parametrize("command", [r"cat C:\Users\a.py", r'cat "a\$b"', r'cat "a\\b"'])
+    def test_a_backslash_the_shell_acts_on_is_not_a_name(self, command):
+        assert reads.read_targets(command) == []
 
 
 class TestToolTargets:
     def test_a_list_of_targets_can_be_sorted(self):
         """`frozen=True` without `order=True` raises on `sorted()`."""
         ts = reads.tool_targets("Bash", {"command": "cat /b.py /a.py"})
-        assert [t.path for t in sorted(ts)] == ["/a.py", "/b.py"]
+        assert [t.path for t in sorted(ts)] == [normpath("/a.py"), normpath("/b.py")]
 
     def test_read_and_cat_name_the_same_file(self):
         by_tool = reads.tool_targets("Read", {"file_path": "/repo/a.py"})
         by_shell = reads.tool_targets("Bash", {"command": "cat a.py"}, cwd="/repo")
-        assert [t.path for t in by_tool] == [t.path for t in by_shell] == ["/repo/a.py"]
+        assert [t.path for t in by_tool] == [t.path for t in by_shell] == [
+            normpath("/repo/a.py")]
         assert by_tool[0].whole and by_shell[0].whole
 
     def test_a_bounded_read_is_a_slice_on_both_sides(self):
@@ -163,7 +185,7 @@ class TestWholeReads:
         # that thinks it is refuses the read that would have got the rest.
         big = tmp_path / "big.log"
         big.write_text("x" * 5_000)
-        cmd = {"command": f"cat {big}"}
+        cmd = {"command": f"cat '{big}'"}
         assert reads.whole_reads("Bash", cmd, max_chars=10_000) == [str(big)]
         assert reads.whole_reads("Bash", cmd, max_chars=1_000) == []
 
@@ -188,19 +210,19 @@ class TestWholeReads:
         assert reads.max_bash_output_chars() == reads.DEFAULT_MAX_BASH_OUTPUT_CHARS
         f = tmp_path / "mid.log"
         f.write_text("x" * 49_000)
-        assert reads.whole_reads("Bash", {"command": f"cat {f}"}) == []
+        assert reads.whole_reads("Bash", {"command": f"cat '{f}'"}) == []
 
     def test_a_background_command_admits_nothing(self, tmp_path):
         f = tmp_path / "a.py"
         f.write_text("x")
-        cmd = {"command": f"cat {f}", "run_in_background": True}
+        cmd = {"command": f"cat '{f}'", "run_in_background": True}
         assert reads.whole_reads("Bash", cmd) == []
 
     def test_two_files_share_one_ceiling(self, tmp_path):
         a, b = tmp_path / "a.log", tmp_path / "b.log"
         a.write_text("x" * 600)
         b.write_text("x" * 600)
-        cmd = {"command": f"cat {a} {b}"}
+        cmd = {"command": f"cat '{a}' '{b}'"}
         assert reads.whole_reads("Bash", cmd, max_chars=1_000) == []
         assert reads.whole_reads("Bash", cmd, max_chars=2_000) == [str(a), str(b)]
 
@@ -218,7 +240,7 @@ class TestWholeReads:
         """
         big = tmp_path / "big.log"
         big.write_text("x" * 60_000)
-        cmd = {"command": f"cat {big}"}
+        cmd = {"command": f"cat '{big}'"}
         assert reads.tool_targets("Bash", cmd)[0].whole is True
         assert reads.whole_reads("Bash", cmd, max_chars=30_000) == []
 

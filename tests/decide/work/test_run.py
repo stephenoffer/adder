@@ -163,6 +163,7 @@ class TestWork:
         assert "NOT DONE" in capsys.readouterr().out
 
 
+@pytest.mark.skipif(os.name != "posix", reason="/bin/sh")
 def test_output_already_here_is_read_however_long_the_reading_takes(monkeypatch):
     monkeypatch.setattr(run, "GRACE_S", 0.3)
     p = subprocess.Popen(["/bin/sh", "-c", "yes x | head -c 400000; printf last"],

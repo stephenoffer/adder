@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from adder.core.shapes import SizeModel
+from adder.decide import guard
 from adder.decide.guard import (
     GUARDED,
     OBSERVED,
@@ -466,7 +467,7 @@ class TestReadAfterWrite:
 
     def test_reading_back_a_file_this_session_wrote_fires(self, cfg, sizes, tmp_path):
         f = tmp_path / "new.py"
-        f.write_text(("x" * 79 + "\n") * 500)
+        f.write_text(("x" * 79 + "\n") * 500, newline="\n")
         state = self._wrote(f, when=f.stat().st_mtime)
         v = decide("Read", {"file_path": str(f)}, model=OPUS, remaining_turns=300,
                    sizes=sizes, state=state, cfg=cfg)
@@ -648,7 +649,7 @@ class TestSubagentReturns:
     def test_a_duplicate_is_refused_on_a_model_with_no_price(self, tmp_path, tool):
         f = tmp_path / "a.py"
         f.write_text("x = 1\n" * 4_000)
-        call = {"file_path": str(f)} if tool == "Read" else {"command": f"cat {f}"}
+        call = {"file_path": str(f)} if tool == "Read" else {"command": f"cat '{f}'"}
         state, on = GuardState(reads={str(f): f.stat().st_mtime}), Settings(enforce="certain")
         v = decide(tool, call, model="nope-model", remaining_turns=400, cfg=on, state=state)
         assert v.deny and v.saving == 0.0
@@ -657,7 +658,7 @@ class TestSubagentReturns:
         f = tmp_path / "empty.py"
         f.write_text("")
         state = GuardState(reads={str(f): f.stat().st_mtime})
-        for tool, call in (("Read", {"file_path": str(f)}), ("Bash", {"command": f"cat {f}"})):
+        for tool, call in (("Read", {"file_path": str(f)}), ("Bash", {"command": f"cat '{f}'"})):
             assert not decide(tool, call, model=OPUS, remaining_turns=400, state=state,
                               cfg=Settings(enforce="certain")).fire
 
@@ -1385,7 +1386,27 @@ class TestParallelHooksDoNotLoseEachOthersState:
         save_state("s", st, p)
         assert load_state("s", p).fires == 1
 
-    def test_eight_processes_at_once(self, tmp_path):
+    @pytest.mark.parametrize("platform", ["win32", "linux"])
+    def test_only_windows_waits_for_a_file_in_use(self, monkeypatch, platform):
+        """There it is another hook for a moment; elsewhere it is a file we may not read."""
+        monkeypatch.setattr(guard.sys, "platform", platform)
+        tries = []
+
+        def act():
+            tries.append(1)
+            if len(tries) < 3:
+                raise PermissionError
+            return "read"
+
+        if platform == "win32":
+            assert guard._patiently(act) == "read"
+        else:
+            with pytest.raises(PermissionError):
+                guard._patiently(act)
+            assert len(tries) == 1
+
+    @pytest.mark.parametrize("again", range(3))              # it lost one only sometimes
+    def test_eight_processes_at_once(self, tmp_path, again):
         import subprocess
         import sys
 
@@ -1472,7 +1493,7 @@ class TestAReadCountsOnceItHasLanded:
         f = tmp_path / "s.txt"
         f.write_text("hello")
         state = GuardState(post_seen=1)
-        cmd = {"command": f"cat {f}"}
+        cmd = {"command": f"cat '{f}'"}
         observe("Bash", cmd, state, Verdict(False, "watched"))
         resp = {"stdout": "hello", "stderr": "", "interrupted": False,
                 "isImage": False, "noOutputExpected": False, **extra}
@@ -1485,7 +1506,7 @@ class TestAReadCountsOnceItHasLanded:
         f = tmp_path / "s.txt"
         f.write_text("hello")
         state = GuardState(post_seen=1)
-        cmd = {"command": f"cat {f}"}
+        cmd = {"command": f"cat '{f}'"}
         observe("Bash", cmd, state, Verdict(False, "watched"))
         confirm("Bash", cmd, {"stdout": "hello", "stderr": "", "interrupted": False,
                               "isImage": False, "noOutputExpected": False}, state)

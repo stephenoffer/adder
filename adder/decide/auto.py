@@ -443,10 +443,12 @@ def _as_written(command: str, h: dict) -> bool:
     if words and words[0].startswith("PYTHONPATH="):
         entries = words[0].partition("=")[2]
         where = Path(entries)
-        # Only ever one checkout, or nothing. It may have moved since. Split on `:`, a
-        # Windows drive read as two, and `off` left every hook it had been asked to remove.
-        if os.pathsep in entries or (str(where) != "." and where.is_dir()
-                                     and not (where / "adder" / "decide").is_dir()):
+        # Only ever one checkout, or nothing. It may have moved since. The `:` of a Windows
+        # drive read as two, and `off` left every hook it had been asked to remove. Any
+        # other `:` is a second folder there too, since the shell is Git Bash.
+        folder = re.sub(r"^[A-Za-z]:(?=[\\/])", "", entries) if os.pathsep == ";" else entries
+        if ":" in folder or os.pathsep in folder or (
+                str(where) != "." and where.is_dir() and not (where / "adder" / "decide").is_dir()):
             return False
         words = words[1:]
     portable = [ADDER_EXE, "hook", h["name"]]
@@ -455,7 +457,7 @@ def _as_written(command: str, h: dict) -> bool:
     if not words or not re.fullmatch(r"python[\d.]*t?(\.exe)?", Path(words[0]).name.lower()):
         return False
     rest = words[1:]
-    if len(rest) == 1 and not Path(rest[0]).is_absolute():
+    if len(rest) == 1 and not Path(rest[0]).root:          # `/x` has no drive on Windows
         return False
     return (rest in (["-m", h["module"]], ["-P", "-m", h["module"]])
             or rest == ["-c", BOOT.format(module=h["module"])]
@@ -1181,8 +1183,9 @@ def apply(p: Plan) -> list[str]:
         src_name = next(k for k, v in SKILLS.items() if v == name)
         dst = p.skills_path / name / 'SKILL.md'
         dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_text((skills_dir(p.repo) / src_name / 'SKILL.md').read_text(
-            encoding='utf-8'), encoding='utf-8')
+        # As bytes: `off` removes a copy only while it is exactly this, and text mode
+        # changes the line endings on Windows.
+        dst.write_bytes((skills_dir(p.repo) / src_name / 'SKILL.md').read_bytes())
     if p.skill_writes:
         done.append(f'{p.skills_path}: {len(p.skill_writes)} skill(s)')
     for name in p.skill_removes:

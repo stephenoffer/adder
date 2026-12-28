@@ -78,6 +78,12 @@ _REDIRECT_WORD = re.compile(r"^(?:[0-9]*[<>]{1,2}&?[0-9]*|&>>?)$")
 # command line is not the path that was opened.
 _UNSAFE = re.compile(r"[*?\[\]{}$`\\!\n]")
 
+# Inside double quotes the shell still acts on a backslash before one of these.
+_ESCAPES_IN_DOUBLE_QUOTES = re.compile(r'\\[\\$`"]')
+
+# How Git Bash, which runs Claude Code's commands on Windows, writes `C:\Users`.
+_GIT_BASH_DRIVE = re.compile(r"^/([A-Za-z])(?=/|$)")
+
 # Flags that swallow the word after them. Only the ones belonging to the
 # programs above, because that is the only place this is consulted -- a general
 # table would be a claim about every program in POSIX.
@@ -160,8 +166,12 @@ def _unquote(word: str) -> str:
     return word
 
 
-def _is_pathlike(word: str) -> bool:
-    """Whether this word can only be a filename by the time the shell ran it."""
+def _is_pathlike(word: str, *, quoted: str = "") -> bool:
+    """Whether this word can only be a filename by the time the shell ran it.
+
+    `quoted` is the quote it was written in. A backslash there is part of the name,
+    which is how a Windows path has to be written; outside one it is an escape.
+    """
     if not word or word in ("-", ".", ".."):
         return False
     if _REDIRECT_WORD.match(word) or word[0] in "<>&|":
@@ -173,6 +183,8 @@ def _is_pathlike(word: str) -> bool:
         # (`shapes._words`: real transcripts contain unbalanced quotes and a
         # hook may not raise), so the check belongs here.
         return False
+    if quoted == "'" or (quoted and not _ESCAPES_IN_DOUBLE_QUOTES.search(word)):
+        word = word.replace("\\", "")
     return not _UNSAFE.search(word)
 
 
@@ -203,7 +215,7 @@ def _file_args(prog: str, args: list[str]) -> list[str]:
             i += 1
             continue
         word = _unquote(a)
-        if _is_pathlike(word):
+        if _is_pathlike(word, quoted="" if word == a else a[0]):
             out.append(word)
         i += 1
     return out
@@ -320,15 +332,28 @@ def resolve(path: str, cwd: str | None = None) -> str:
     than guessed. Guessing would key it against whatever directory the *report*
     happens to run in, which is how one file becomes two identities and two
     files become one.
+
+    On Windows a command says `/c/Users/a.py` where Read says `C:\\Users\\a.py`. Taken
+    as two files, a re-read through the shell was never seen or refused.
     """
     if not path:
         return ""
-    p = os.path.expanduser(path)
-    if not os.path.isabs(p):
+    p = _native(os.path.expanduser(path))
+    # A leading slash is absolute to every shell here, and to `ntpath` only before 3.13.
+    if not (os.path.isabs(p) or p.startswith("/")):
         if not cwd:
             return ""
-        p = os.path.join(str(cwd), p)
+        p = os.path.join(_native(str(cwd)), p)
     return os.path.normpath(p)
+
+
+def _native(path: str) -> str:
+    """A Windows path in one spelling, drive letter in capitals. Others unchanged."""
+    if os.path.sep != "\\":
+        return path
+    path = _GIT_BASH_DRIVE.sub(r"\1:", path)
+    path = path + "/" if re.fullmatch(r"[A-Za-z]:", path) else path
+    return path[0].upper() + path[1:] if path[1:2] == ":" else path
 
 
 def tool_targets(tool: str, inp: dict | None, *, cwd: str | None = None) -> list[ReadTarget]:

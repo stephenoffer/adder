@@ -115,7 +115,7 @@ class TestWordsThatAreNotFiles:
 
 class TestResolve:
     def test_an_absolute_path_is_normalised(self):
-        assert reads.resolve("/a/b/../c.py") == normpath("/a/c.py")
+        assert reads.resolve("/repo/b/../c.py") == normpath("/repo/c.py")
 
     def test_a_relative_path_needs_a_directory(self):
         assert reads.resolve("c.py") == ""

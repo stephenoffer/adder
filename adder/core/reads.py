@@ -82,7 +82,7 @@ _UNSAFE = re.compile(r"[*?\[\]{}$`\\!\n]")
 _ESCAPES_IN_DOUBLE_QUOTES = re.compile(r'\\[\\$`"]')
 
 # How Git Bash, which runs Claude Code's commands on Windows, writes `C:\Users`.
-_GIT_BASH_DRIVE = re.compile(r"/([A-Za-z])(?=/|$)")
+_GIT_BASH_DRIVE = re.compile(r"^/([A-Za-z])(?=/|$)")
 
 # Flags that swallow the word after them. Only the ones belonging to the
 # programs above, because that is the only place this is consulted -- a general
@@ -351,7 +351,7 @@ def _native(path: str) -> str:
     """A Windows path in one spelling, drive letter in capitals. Others unchanged."""
     if os.path.sep != "\\":
         return path
-    path = _GIT_BASH_DRIVE.sub(r"\1:", path, count=1) if path.startswith("/") else path
+    path = _GIT_BASH_DRIVE.sub(r"\1:", path)
     path = path + "/" if re.fullmatch(r"[A-Za-z]:", path) else path
     return path[0].upper() + path[1:] if path[1:2] == ":" else path
 

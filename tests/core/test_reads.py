@@ -135,6 +135,10 @@ class TestResolve:
         (read,) = reads.tool_targets("Read", {"file_path": r"C:\Users\a.py"})
         assert reads.tool_targets("Bash", {"command": command}, cwd="/c/Users") == [read]
 
+    def test_only_the_start_of_a_windows_path_is_a_drive(self, monkeypatch):
+        monkeypatch.setattr(reads, "os", SimpleNamespace(path=ntpath, environ={}))
+        assert reads.resolve("/repo/b/c.py") == r"\repo\b\c.py"
+
     @pytest.mark.parametrize("command", [r"cat C:\Users\a.py", r'cat "a\$b"', r'cat "a\\b"'])
     def test_a_backslash_the_shell_acts_on_is_not_a_name(self, command):
         assert reads.read_targets(command) == []

@@ -188,7 +188,7 @@ class TestMerging:
         beside = {'hooks': {h['event']: [{'hooks': [{'type': 'command', 'command': elsewhere}]}]}}
         assert len(merge(beside)[0]['hooks'][h['event']]) == 2
         assert unmerge(merge(beside)[0])[0] == beside
-        for cmd in (elsewhere, f"PYTHONPATH={tmp_path} {module}", f'python3 {mine}', f'python3 {name}',
+        for cmd in (elsewhere, f"PYTHONPATH={tmp_path.as_posix()} {module}", f'python3 {mine.as_posix()}', f'python3 {name}',
                     f'python3 "$CLAUDE_PROJECT_DIR"/{name}', f'python3 ~/{name}',
                     f'{module} || true', f"python-sandbox.sh -m {h['module']}"):
             have = {'hooks': {h['event']: [{'hooks': [{'type': 'command', 'command': cmd}]}]}}
@@ -262,7 +262,7 @@ class TestMerging:
             (tmp_path / where).mkdir(parents=True)
             (tmp_path / where / h['script']).write_text(body)
             (tmp_path / where / 'mine.py').write_text(body)
-        cmd = line.format(t=tmp_path, s=h['script'], n=h['name'], m=h['module'])
+        cmd = line.format(t=tmp_path.as_posix(), s=h['script'], n=h['name'], m=h['module'])
         have = {'hooks': {h['event']: [{'hooks': [{'type': 'command', 'command': cmd}]}]}}
         (tmp_path / '.claude').mkdir()
         (tmp_path / '.claude' / 'settings.json').write_text(json.dumps(have))
@@ -279,19 +279,19 @@ class TestMerging:
         script.parent.mkdir(parents=True)
         script.write_text('from adder.decide.guard import decide')
         have = {'hooks': {'PreToolUse': [{'hooks': [
-            {'type': 'command', 'command': f'python3 {script}'}]}]}}
+            {'type': 'command', 'command': f'python3 {script.as_posix()}'}]}]}}
         assert unmerge(have)[0] == {}
 
     def test_a_script_nobody_can_read_is_left_alone(self, tmp_path):
         script = tmp_path / '.claude' / 'hooks' / HOOKS[0]['script']
         script.mkdir(parents=True)                       # opening it fails, as mode 0 does
-        assert not auto._is_ours(f'python3 {script}')
+        assert not auto._is_ours(f'python3 {script.as_posix()}')
 
     def test_the_forwarding_script_in_a_checkout_is_still_ours(self, monkeypatch):
         root = Path(auto.__file__).parents[2]
         monkeypatch.chdir(root)
         for h in HOOKS:
-            for where in ('"$CLAUDE_PROJECT_DIR"', str(root)):
+            for where in ('"$CLAUDE_PROJECT_DIR"', root.as_posix()):
                 shim = f"{where}/.claude/hooks/{h['script']}"
                 if (root / '.claude' / 'hooks' / h['script']).exists():
                     assert auto._is_ours(f'python3 {shim}', h)
@@ -300,7 +300,7 @@ class TestMerging:
         h = HOOKS[0]
         ours = Path(auto.__file__).parent / 'hooks' / Path(h['script']).name
         have = {'hooks': {h['event']: [{'hooks': [{'type': 'command',
-                                                   'command': f'/usr/bin/python3 {ours}'}]}]}}
+                                                   'command': f'/usr/bin/python3 {ours.as_posix()}'}]}]}}
         assert f"{h['event']}: {h['script']} (updated)" in merge(have)[1]
 
     def test_a_group_with_no_list_of_hooks_is_left_alone(self):
@@ -341,12 +341,13 @@ class TestRemoving:
     def test_a_checkout_on_a_windows_drive_is_one_folder(self, monkeypatch):
         """Its `:` read as two folders, so `off` left every hook in place."""
         monkeypatch.setattr(auto.os, 'pathsep', ';')
-        ours, two = (f"PYTHONPATH='{p}' /usr/bin/python3 -P -m {HOOKS[0]['module']}"
-                     for p in (r'D:\code\adder', r'D:\code\adder;D:\mine'))
+        ours, *others = (f"PYTHONPATH='{p}' /usr/bin/python3 -P -m {HOOKS[0]['module']}"
+                     for p in (r'D:\code\adder', r'D:\code\adder;D:\mine', '/d/adder:/mine'))
         entry = {'hooks': [{'type': 'command', 'command': ours}]}
-        kept = {'hooks': {'PreToolUse': [{'hooks': [{'type': 'command', 'command': two}]}]}}
         assert auto.unmerge({'hooks': {'PreToolUse': [entry]}})[0] == {}
-        assert auto.unmerge(kept)[0] == kept
+        for two in others:                                # a second folder is the user's
+            kept = {'hooks': {'PreToolUse': [{'hooks': [{'type': 'command', 'command': two}]}]}}
+            assert auto.unmerge(kept)[0] == kept
 
     def test_it_removes_what_merge_added(self):
         out, changed = unmerge(merge({})[0])
@@ -456,7 +457,7 @@ class TestApplying:
                     assert 'adder.decide.hooks.' in cmd
 
     def test_the_written_command_imports_adder_from_any_directory(self, clean_home,
-                                                                  tmp_path):
+                                                                  tmp_path, shell):
         """From a bare checkout, `-m adder...` found the package only while the
         working directory was the checkout, and every hook elsewhere exited 1
         with `No module named 'adder'` -- a non-blocking error, so nothing was
@@ -471,7 +472,7 @@ class TestApplying:
         env = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}
         away = tmp_path / 'elsewhere'
         away.mkdir()
-        r = subprocess.run(cmd, shell=True, cwd=away, env=env, input='{}',
+        r = subprocess.run(shell(cmd), cwd=away, env=env, input='{}',
                            capture_output=True, text=True, timeout=60, check=False)
         assert 'No module named' not in r.stderr
         assert r.returncode == 0

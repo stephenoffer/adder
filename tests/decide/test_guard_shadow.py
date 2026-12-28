@@ -151,7 +151,7 @@ class TestItCanSayNo:
         state = _seen(big)
         v = _read(big, state, SHADOW, sizes)
         observe("Read", {"file_path": str(big)}, state, v)
-        observe("Bash", {"command": f"cat {big}"}, state,
+        observe("Bash", {"command": f"cat '{big}'"}, state,
                 Verdict(False, "went round it"))
         assert sum(state.contradicted.values()) == 1
 

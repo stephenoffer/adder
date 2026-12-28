@@ -956,8 +956,10 @@ def needs_pricing(tool: str, tool_input: dict, *, sizes: SizeModel | None=None, 
     sizes = sizes or empty_model()
     if tool == 'Read':
         fp = tool_input.get('file_path')
-        if fp and (not tool_input.get('limit')) and (str(fp) in state.reads or str(fp) in state.wrote):
-            return True
+        if fp and not tool_input.get('limit'):
+            key = _read_key(fp, cwd)
+            if key in state.reads or key in state.wrote:
+                return True
     if tool == 'Bash':
         cmd = tool_input.get('command') or ''
         # Ahead of the `advised` short-circuit on purpose. Having said
@@ -1936,7 +1938,7 @@ def ships_hook(path: Path) -> bool:
     """
     if path.parts[-4:-1] == ('adder', 'decide', 'hooks'):
         return True
-    if path.parts[-3:-1] != ('.claude', 'hooks') or not path.is_absolute():
+    if path.parts[-3:-1] != ('.claude', 'hooks') or not path.root:
         return False
     root = path.parents[2]
     return (root / 'adder' / 'decide').is_dir() or (

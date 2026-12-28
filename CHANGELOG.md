@@ -28,6 +28,12 @@ without a stated reason is a regression, not a change.
 - **The README leads with the measured trials.** It adds the two December ones together:
   Sonnet 5.6 with adder passed 28 of 28 for 2.8x less than Opus 5.5, which passed 27. No run was
   repeated and no figure changed. Savings on a whole bill are now percentages.
+- **On Windows, a file read through the shell and by Read counted as two files.** Commands
+  there say `/c/Users/a.py`, or `C:\Users\a.py` in quotes, and neither matched Read's own path,
+  so a repeat was neither reported nor refused. Of 103,144 real commands from a Mac, one is
+  read differently: a quoted backslash is now part of the name.
+- **`adder auto off` left the skills behind on Windows**, because copying one changed its line
+  endings and it no longer looked like adder's own.
 - **`adder auto off` left its hooks behind on Windows** when adder ran from a checkout: the
   `:` in `D:\adder` read as two folders, so it took the lines for the user's own. `auto on`
   could not bring them up to date either. Tested with a Windows path, not on Windows.

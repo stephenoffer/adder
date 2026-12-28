@@ -10,7 +10,7 @@ directly rather than through a dollar figure.
 from __future__ import annotations
 
 import json
-import sys
+from os.path import normpath
 
 import pytest
 
@@ -281,7 +281,6 @@ class TestReadOnly:
         assert {p: p.stat().st_mtime_ns for p in root.rglob("*")} == before
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX paths")
 class TestTheSameFileReadAnotherWay:
     """The blind spot a harness decides the size of.
 
@@ -302,7 +301,7 @@ class TestTheSameFileReadAnotherWay:
         # Nothing repeats as an *identity* -- three distinct commands, three
         # distinct results.
         assert not rep.with_repeats(min_tokens=1)
-        p = rep.paths[("s", "/a.py")]
+        p = rep.paths[("s", normpath("/a.py"))]
         assert p.calls == 3
         assert len(p.unchanged) == 2
 
@@ -311,7 +310,7 @@ class TestTheSameFileReadAnotherWay:
             ("Read", {"file_path": "/a.py"}, BIG),
             ("Bash", {"command": "cat /a.py"}, BIG),
         ])
-        p = reread.scan(root).paths[("s", "/a.py")]
+        p = reread.scan(root).paths[("s", normpath("/a.py"))]
         assert p.calls == 2 and p.tools == ["Bash", "Read"]
 
     def test_a_relative_path_resolves_against_the_session_cwd(self, root):
@@ -319,7 +318,7 @@ class TestTheSameFileReadAnotherWay:
             ("Bash", {"command": "cat a.py"}, BIG),
             ("Bash", {"command": "head -20 a.py"}, OTHER),
         ], cwd="/repo")
-        assert reread.scan(root).paths[("s", "/repo/a.py")].calls == 2
+        assert reread.scan(root).paths[("s", normpath("/repo/a.py"))].calls == 2
 
     def test_a_relative_path_with_no_cwd_is_not_guessed(self, root):
         write(root, [("Bash", {"command": "cat a.py"}, BIG)] * 2)
@@ -337,7 +336,7 @@ class TestTheSameFileReadAnotherWay:
             ("Edit", {"file_path": "/a.py"}, "ok"),
             ("Bash", {"command": "cat /a.py"}, OTHER),
         ])
-        p = reread.scan(root).paths[("s", "/a.py")]
+        p = reread.scan(root).paths[("s", normpath("/a.py"))]
         assert len(p.repeats) == 1
         assert p.unchanged == []
 
@@ -348,7 +347,7 @@ class TestTheSameFileReadAnotherWay:
             ("Edit", {"file_path": "/a.py"}, "ok"),
             ("Bash", {"command": "cat /a.py"}, OTHER),
         ])
-        p = reread.scan(root).paths[("s", "/a.py")]
+        p = reread.scan(root).paths[("s", normpath("/a.py"))]
         assert len(p.repeats) == 2 and len(p.unchanged) == 1
 
     def test_an_edit_to_another_file_excuses_nothing(self, root):
@@ -357,14 +356,14 @@ class TestTheSameFileReadAnotherWay:
             ("Edit", {"file_path": "/b.py"}, "ok"),
             ("Bash", {"command": "cat /a.py"}, BIG),
         ])
-        assert len(reread.scan(root).paths[("s", "/a.py")].unchanged) == 1
+        assert len(reread.scan(root).paths[("s", normpath("/a.py"))].unchanged) == 1
 
     def test_two_sessions_reading_one_file_are_not_a_re_read(self, root):
         write(root, [("Bash", {"command": "cat /a.py"}, BIG)], sid="s")
         write(root, [("Bash", {"command": "cat /a.py"}, BIG)], sid="t")
         rep = reread.scan(root)
-        assert rep.paths[("s", "/a.py")].calls == 1
-        assert rep.paths[("t", "/a.py")].calls == 1
+        assert rep.paths[("s", normpath("/a.py"))].calls == 1
+        assert rep.paths[("t", normpath("/a.py"))].calls == 1
 
 
 class TestCountedOnce:
@@ -446,7 +445,6 @@ class TestSayingItCannotSee:
         assert "Read again" in text
         assert "pyproject.toml" in text
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX paths")
     def test_json_carries_the_file_view_and_the_flag(self, root, capsys):
         write(root, [
             ("Bash", {"command": "cat /a.py"}, FILE),
@@ -456,7 +454,7 @@ class TestSayingItCannotSee:
         doc = json.loads(capsys.readouterr().out)
         assert doc["shell_reads_unobservable"] is False
         assert doc["shell_results_naming_a_file"] == 2
-        assert doc["files_read_again"][0]["path"] == "/a.py"
+        assert doc["files_read_again"][0]["path"] == normpath("/a.py")
         assert doc["recoverable"] > 0
 
 
@@ -506,7 +504,7 @@ class TestHeldInThisContext:
         write(root, [("Read", {"file_path": "/a.py", "offset": i}, self._lines(i, i + 50))
                      for i in (0, 50, 100, 150)])
         rep = reread.scan(root)
-        assert len(rep.paths[("s", "/a.py")].repeats) == 3
+        assert len(rep.paths[("s", normpath("/a.py"))].repeats) == 3
         assert not reread.avoidable_admissions(rep, min_tokens=1)
 
     def test_only_the_overlap_of_two_slices_counts(self, root):
@@ -514,7 +512,7 @@ class TestHeldInThisContext:
                      ("Read", {"file_path": "/a.py", "offset": 50}, self._lines(50, 150))])
         rep = reread.scan(root)
         (a,) = reread.avoidable_admissions(rep, min_tokens=1)
-        whole = rep.paths[("s", "/a.py")].admissions[1].tokens
+        whole = rep.paths[("s", normpath("/a.py"))].admissions[1].tokens
         assert a.tokens == pytest.approx(whole / 2, rel=0.05)
         # A refusal would have cost the new half, so the guard's row has none of it.
         assert reread.avoidable_by_turn(rep, min_tokens=1) == {}
@@ -523,14 +521,14 @@ class TestHeldInThisContext:
         numbered = "\n".join(f"{i}\t{x}" for i, x in enumerate(FILE.split("\n"), 1))
         write(root, [("Read", {"file_path": "/a.py"}, numbered),
                      ("Bash", {"command": "cat /a.py"}, FILE)])
-        p = reread.scan(root).paths[("s", "/a.py")]
+        p = reread.scan(root).paths[("s", normpath("/a.py"))]
         assert p.unchanged_tokens == p.admissions[1].tokens
 
     def test_a_few_common_lines_are_not_a_slice(self, root):
         common = "import os, sys, json\nfrom pathlib import Path"
         write(root, [("Read", {"file_path": "/a.py"}, common + "\n" + self._lines(0, 50)),
                      ("Read", {"file_path": "/a.py"}, common + "\n" + self._lines(50, 100))])
-        assert reread.scan(root).paths[("s", "/a.py")].unchanged == []
+        assert reread.scan(root).paths[("s", normpath("/a.py"))].unchanged == []
 
     def test_a_subagent_does_not_hold_what_its_parent_read(self, root):
         write(root, [("Read", {"file_path": "/a.py"}, FILE)])
@@ -551,7 +549,7 @@ class TestHeldInThisContext:
         (root / "proj" / "s.jsonl").write_text("\n".join(json.dumps(r) for r in recs))
         rep = reread.scan(root)
         assert [a.turn for a in reread.avoidable_admissions(rep, min_tokens=1)] == [3]
-        assert rep.paths[("s", "/a.py")].unchanged_tokens < rep.total_tokens / 2
+        assert rep.paths[("s", normpath("/a.py"))].unchanged_tokens < rep.total_tokens / 2
 
     def test_a_copy_is_carried_only_for_its_own_contexts_turns(self, root, make_turn):
         from dataclasses import replace
@@ -592,7 +590,7 @@ class TestHeldInThisContext:
         numbered = "\n".join(f"{i}→{x}" for i, x in enumerate(log.split("\n"), 1))
         write(root, [("Bash", {"command": "cat /a.log"}, log),
                      ("Read", {"file_path": "/a.log"}, numbered)])
-        p = reread.scan(root).paths[("s", "/a.log")]
+        p = reread.scan(root).paths[("s", normpath("/a.log"))]
         assert p.unchanged_tokens == p.admissions[1].tokens
 
     EDIT = ("Edit", {"file_path": "/a.py"}, "ok")
@@ -607,7 +605,7 @@ class TestHeldInThisContext:
     def test_an_edit_excuses_the_re_read_after_a_small_read(self, root, between):
         """It excused only the next read, whatever that was."""
         write(root, [self.READ, self.EDIT, between, self.READ])
-        p = reread.scan(root).paths[("s", "/a.py")]
+        p = reread.scan(root).paths[("s", normpath("/a.py"))]
         assert p.unchanged_tokens <= p.admissions[1].tokens + 1
         assert reread.avoidable_by_turn(reread.scan(root), min_tokens=1) == {}
 
@@ -737,7 +735,7 @@ class TestHeldInThisContext:
         edit = records([("Edit", {"file_path": "/a.py"}, "ok")], sid="e")
         edit[0]["timestamp"] = "2026-08-01T10:00:45Z"
         self._put(root, "s/subagents/agent-a1.jsonl", edit, agentId="a1", isSidechain=True)
-        assert reread.scan(root).paths[("s", "/a.py")].unchanged == []
+        assert reread.scan(root).paths[("s", normpath("/a.py"))].unchanged == []
 
     def test_an_answer_copied_ahead_of_its_call_still_counts(self, root):
         write(root, [self.READ, self.READ])

@@ -40,10 +40,14 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from adder.core.settings import PROJECT_FILE, project_file, user_file
 from adder.decide import guard
 from adder.util.launch import BOOT, module_args
+
+if TYPE_CHECKING:
+    import argparse
 
 # The three hooks, in the order they matter. `event` is the Claude Code hook
 # event; `matcher` is only meaningful for PreToolUse.
@@ -899,6 +903,95 @@ def _interpreter_warnings(*, user: bool, plugin: bool, exe: str | None = None) -
              'or `pipx install` the same, then run this again.')]
 
 
+def _with_session_settings(settings: dict, config: dict, env: dict[str, str] | None, *,
+                           user: bool, subagents: str, compact: bool
+                           ) -> tuple[dict, dict, list[str]]:
+    """The settings with the model and window options in them, what was written, and notes."""
+    after, wrote, notes = settings, {}, []
+    record = config.get(RECORD)
+    ours = record.get(SUBAGENT_KEY) if isinstance(record, dict) else None
+    subagent_model = functools.partial(add_subagent_model, model=subagents, ours=ours)
+    for asked, add, what in ((subagents, subagent_model, 'subagent model'),
+                             (compact, add_compact_window, 'auto-compact window')):
+        if asked and user:
+            after, did, said = add(after, dict(os.environ if env is None else env))
+            wrote, notes = {**wrote, **did}, notes + said
+        elif asked:
+            notes.append(f"the {what} is yours, not the repository's, so --project "
+                         'does not write it.')
+    return after, wrote, notes
+
+
+def _with_own_choices(config: dict, base: Path, *, user: bool, pause: bool, check: str,
+                      worker: str) -> tuple[dict, list[str]]:
+    """The config with `--pause-cold` and `--check` in it, and what to tell the user.
+
+    Both are one person's choices, so at project scope they are declined, not written.
+    """
+    tuned, notes = dict(config), []
+    if pause and user:
+        tuned[PAUSE_KEY] = True
+    elif pause:
+        notes.append("whether your prompts are held is yours, not the repository's, so "
+                     '--project does not write it.')
+    if check and user:
+        before = tuned.get(CHECKS_KEY)
+        had = before.get(str(base)) if isinstance(before, dict) else None
+        worker = worker or (str(had.get('worker') or '') if isinstance(had, dict) else '')
+        tuned[CHECKS_KEY] = {**(before if isinstance(before, dict) else {}), str(base):
+                             {'command': check, 'worker': worker} if worker == 'sonnet' else check}
+        if not (base / '.git').exists() and any((d / '.git').exists() for d in base.parents):
+            notes.append(f'the check covers sessions started in {base} or below it, and not the '
+                         'rest of the repository. Run this from the top of it to cover it all.')
+    elif check:
+        notes.append("the check runs on your machine, so it is kept in your own config. "
+                     '--project does not write it.')
+    return tuned, notes
+
+
+def _no_hooks_here() -> str:
+    """Why the configured harness would never fire these hooks, or '' when it would."""
+    # `plan` writes Claude Code's hook block, and a hook block is only worth
+    # writing to something that fires hooks. This command used to
+    # write it whatever was driving: a Codex or Aider user configured their
+    # harness, ran `auto on --full`, got a success message and three hooks
+    # nothing would ever call. Silent non-function is the worst outcome
+    # available here, because the reports keep working and look like proof
+    # that it is on.
+    from adder.core import harness as _harness
+    from adder.core import settings as _settings
+    from adder.decide.hooks import dialect
+
+    h = _harness.get(_settings.get('harness'))
+    if h.supports_hooks:
+        return ''
+    agent = h.name.split('-')[0]
+    if agent in dialect.AGENTS:
+        return (
+            f"harness is {h.name!r}, which has its own hook file. This command writes "
+            f"Claude Code's,\n"
+            f"    so these would never fire.\n"
+            f"    `adder hook --print-config {agent}` prints the block to paste. It "
+            f"refuses a re-read of\n"
+            f"    a file the context already holds.\n"
+            + ("    Add `--check COMMAND --worker MODEL` for a worker your tests check.\n"
+               if agent in dialect.CHECKERS else "") +
+            "    If this is a Claude Code machine, set harness=claude-code "
+            "in .adder.json or ADDER_HARNESS")
+    return (
+        f"harness is {h.name!r}, which does not run pre-tool-call hooks, "
+        f"so these would never fire.\n"
+        f"    The reports all work on {h.name} — `adder doctor`, `trace`, "
+        f"`savings`, `carry` — and\n"
+        f"    so does `adder policy` for placement. Enforcement needs a "
+        f"harness that can refuse\n"
+        f"    a tool call.\n"
+        f"    If {h.name} does run hooks, describe it with ADDER_HARNESSES "
+        f"and set supports_hooks;\n"
+        f"    if this is a Claude Code machine, set harness=claude-code "
+        f"in .adder.json or ADDER_HARNESS")
+
+
 def plan(*, cwd: Path | str | None = None, level: str = 'certain', user: bool = True,
          repo: Path | None = None, env: dict[str, str] | None = None,
          thresholds: dict | None = None, plugin: bool | None = None,
@@ -943,7 +1036,7 @@ def plan(*, cwd: Path | str | None = None, level: str = 'certain', user: bool = 
                       else merge(current, repo=repo, portable=not user))
     config = _read_json(config_path)
     was = str(config.get('guard_enforce', 'off'))
-    wrote, notes = {}, []
+    notes = []
     if only_here and changes:
         # These also serve every project the plugin is not enabled in. Removing
         # them from here left those with a checked worker that nothing checked.
@@ -951,39 +1044,16 @@ def plan(*, cwd: Path | str | None = None, level: str = 'certain', user: bool = 
         notes.append('the plugin is enabled in this project only, so your user-wide hooks stay for '
                      'the others, and each runs twice here. Enable the plugin user-wide, then '
                      'run this again to remove them.')
-    record = config.get(RECORD)
-    ours = record.get(SUBAGENT_KEY) if isinstance(record, dict) else None
-    subagent_model = functools.partial(add_subagent_model, model=subagents, ours=ours)
-    for asked, add, what in ((subagents, subagent_model, 'subagent model'),
-                             (compact, add_compact_window, 'auto-compact window')):
-        if asked and user:
-            after, did, said = add(after, dict(os.environ if env is None else env))
-            wrote, notes = {**wrote, **did}, notes + said
-        elif asked:
-            notes.append(f"the {what} is yours, not the repository's, so --project "
-                         'does not write it.')
+    after, wrote, said = _with_session_settings(
+        after, config, env, user=user, subagents=subagents, compact=compact)
+    notes += said
+    tuned, said = _with_own_choices(config, base, user=user, pause=pause, check=check,
+                                    worker=worker)
+    notes += said
     # `full` moves the thresholds as well as the level. `certain` deliberately
     # does not: it refuses only the calls that admit nothing new, and how large
     # a call has to be before the guard *speaks* is a separate question that
     # the user's existing configuration already answers.
-    tuned = dict(config)
-    if pause and user:
-        tuned[PAUSE_KEY] = True
-    elif pause:
-        notes.append("whether your prompts are held is yours, not the repository's, so "
-                     '--project does not write it.')
-    if check and user:
-        before = tuned.get(CHECKS_KEY)
-        had = before.get(str(base)) if isinstance(before, dict) else None
-        worker = worker or (str(had.get('worker') or '') if isinstance(had, dict) else '')
-        tuned[CHECKS_KEY] = {**(before if isinstance(before, dict) else {}), str(base):
-                             {'command': check, 'worker': worker} if worker == 'sonnet' else check}
-        if not (base / '.git').exists() and any((d / '.git').exists() for d in base.parents):
-            notes.append(f'the check covers sessions started in {base} or below it, and not the '
-                         'rest of the repository. Run this from the top of it to cover it all.')
-    elif check:
-        notes.append("the check runs on your machine, so it is kept in your own config. "
-                     '--project does not write it.')
     if level == 'full':
         tuned.update(ENFORCING_THRESHOLDS if thresholds is None else thresholds)
     if wrote:
@@ -1020,44 +1090,7 @@ def plan(*, cwd: Path | str | None = None, level: str = 'certain', user: bool = 
     elif not _parses(config_path):
         p.blocked = f'{config_path} exists but is not valid JSON; fix it first'
     else:
-        # Everything above writes Claude Code's hook block, and a hook block is
-        # only worth writing to something that fires hooks. This command used to
-        # write it whatever was driving: a Codex or Aider user configured their
-        # harness, ran `auto on --full`, got a success message and three hooks
-        # nothing would ever call. Silent non-function is the worst outcome
-        # available here, because the reports keep working and look like proof
-        # that it is on.
-        from adder.core import harness as _harness
-        from adder.core import settings as _settings
-        from adder.decide.hooks import dialect
-
-        h = _harness.get(_settings.get('harness'))
-        agent = h.name.split('-')[0]
-        if not h.supports_hooks and agent in dialect.AGENTS:
-            p.blocked = (
-                f"harness is {h.name!r}, which has its own hook file. This command writes "
-                f"Claude Code's,\n"
-                f"    so these would never fire.\n"
-                f"    `adder hook --print-config {agent}` prints the block to paste. It "
-                f"refuses a re-read of\n"
-                f"    a file the context already holds.\n"
-                + ("    Add `--check COMMAND --worker MODEL` for a worker your tests check.\n"
-                   if agent in dialect.CHECKERS else "") +
-                "    If this is a Claude Code machine, set harness=claude-code "
-                "in .adder.json or ADDER_HARNESS")
-        elif not h.supports_hooks:
-            p.blocked = (
-                f"harness is {h.name!r}, which does not run pre-tool-call hooks, "
-                f"so these would never fire.\n"
-                f"    The reports all work on {h.name} — `adder doctor`, `trace`, "
-                f"`savings`, `carry` — and\n"
-                f"    so does `adder policy` for placement. Enforcement needs a "
-                f"harness that can refuse\n"
-                f"    a tool call.\n"
-                f"    If {h.name} does run hooks, describe it with ADDER_HARNESSES "
-                f"and set supports_hooks;\n"
-                f"    if this is a Claude Code machine, set harness=claude-code "
-                f"in .adder.json or ADDER_HARNESS")
+        p.blocked = _no_hooks_here()
     return p
 
 
@@ -1444,9 +1477,8 @@ def _confirm(prompt: str) -> bool:
         return False
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parser() -> argparse.ArgumentParser:
     import argparse
-    import sys
 
     ap = argparse.ArgumentParser(
         prog='adder auto',
@@ -1494,21 +1526,91 @@ def main(argv: list[str] | None = None) -> int:
                          'transcripts instead of the shipped ones (slow: it '
                          'replays every recorded tool call, three times)')
     ap.add_argument('--json', action='store_true', help='machine-readable status')
-    a = ap.parse_args(argv)
+    return ap
+
+
+def _status_json(s: Status) -> dict:
+    return {'installed': [str(p) for p in s.installed],
+            'plugin': s.plugin, 'checks': s.checks, 'level': s.level, 'active': s.active,
+            'hooks_missing': s.hooks_missing,
+            'sessions': s.sessions, 'fires': s.fires,
+            'prevented': round(s.prevented, 4),
+            'promised': round(s.promised, 4),
+            'overhead': round(s.overhead, 4),
+            'uptake': round(s.uptake, 4),
+            'measured_uptake': s.measured_uptake,
+            'ratio': round(s.ratio, 4)}
+
+
+def _tune_thresholds() -> dict | None:
+    """Replay the recorded calls, print the table, and return the best thresholds, if any."""
+    print('\n  Replaying your recorded tool calls at three settings. '
+          'This takes a minute.\n')
+    points = tune()
+    from adder.util.render import money, table
+    rows = [[f'{t.min_tokens:,}', f'${t.min_cost:.2f}', f'{t.refusals:,}',
+             money(t.prevented), money(t.overhead), money(t.net),
+             f'{t.parse_rate:.0%}'] for t in points]
+    print('\n'.join(table(rows, ['floor', 'gate', 'refusals', 'prevented',
+                                 'overhead', 'net', 'parses'],
+                          align='>>>>>>>')))
+    pick = best(points)
+    if pick is None:
+        print('\n  Nothing to learn from — falling back to the shipped '
+              'thresholds.')
+        return None
+    thresholds = {**ENFORCING_THRESHOLDS, 'guard_min_tokens': pick.min_tokens,
+                  'guard_min_cost': pick.min_cost}
+    print(f'\n  Best on your data: floor {pick.min_tokens:,} tok, gate '
+          f'${pick.min_cost:.2f}.')
+    return thresholds
+
+
+def _conflict(a: argparse.Namespace) -> str:
+    """What to say about options that contradict each other, or ''."""
+    if a.worker and not a.check:
+        return 'adder auto: --worker says who --check hands work to, so it needs --check COMMAND'
+    if a.shadow and (a.subagents or a.compact_sooner or a.pause_cold or a.check):
+        return ('  --shadow changes nothing about how a session runs, and '
+                '--sonnet-subagents, --haiku-subagents, --compact-sooner, --pause-cold and '
+                '--check do.')
+    if a.shadow and a.full:
+        return ('  --shadow and --full are different answers to the same '
+                'question. --shadow refuses nothing.')
+    return ''
+
+
+def _learn_sizes() -> None:
+    """Fit the size model to local history, and say what came of it."""
+    # Learned now rather than on the first tool call: the model is what
+    # turns "this Bash call is probably big" from a guess into a
+    # measurement, and the first session after activation is as entitled to
+    # it as the tenth.
+    try:
+        from adder.core.shapes import refresh
+        m = refresh(force=True)
+        if m.calls:
+            print(f'  learned result sizes from {m.calls:,} local tool calls')
+        else:
+            # A fresh machine has no transcripts to learn from, and "learned
+            # from 0 calls" reads as a failure. It is not one: the shipped
+            # prior is what the guard uses until there is history, and the
+            # PreCompact hook re-learns without being asked.
+            print('  no local history yet — using the shipped size prior, '
+                  'and re-learning as you work')
+    except Exception:
+        print('  (could not learn result sizes; the shipped prior is in use)')
+
+
+def main(argv: list[str] | None = None) -> int:
+    import sys
+
+    a = _parser().parse_args(argv)
 
     if a.action == 'status':
         s = status()
         if a.json:
-            print(json.dumps({'installed': [str(p) for p in s.installed],
-                              'plugin': s.plugin, 'checks': s.checks, 'level': s.level, 'active': s.active,
-                              'hooks_missing': s.hooks_missing,
-                              'sessions': s.sessions, 'fires': s.fires,
-                              'prevented': round(s.prevented, 4),
-                              'promised': round(s.promised, 4),
-                              'overhead': round(s.overhead, 4),
-                              'uptake': round(s.uptake, 4),
-                              'measured_uptake': s.measured_uptake,
-                              'ratio': round(s.ratio, 4)}, indent=2))
+            print(json.dumps(_status_json(s), indent=2))
         else:
             print(render_status(s))
         return 0
@@ -1519,37 +1621,10 @@ def main(argv: list[str] | None = None) -> int:
         if not a.full:
             print('  --tune only has thresholds to tune at --full.', file=sys.stderr)
             return 2
-        print('\n  Replaying your recorded tool calls at three settings. '
-              'This takes a minute.\n')
-        points = tune()
-        from adder.util.render import money, table
-        rows = [[f'{t.min_tokens:,}', f'${t.min_cost:.2f}', f'{t.refusals:,}',
-                 money(t.prevented), money(t.overhead), money(t.net),
-                 f'{t.parse_rate:.0%}'] for t in points]
-        print('\n'.join(table(rows, ['floor', 'gate', 'refusals', 'prevented',
-                                     'overhead', 'net', 'parses'],
-                              align='>>>>>>>')))
-        pick = best(points)
-        if pick is None:
-            print('\n  Nothing to learn from — falling back to the shipped '
-                  'thresholds.')
-        else:
-            thresholds = {**ENFORCING_THRESHOLDS, 'guard_min_tokens': pick.min_tokens,
-                          'guard_min_cost': pick.min_cost}
-            print(f'\n  Best on your data: floor {pick.min_tokens:,} tok, gate '
-                  f'${pick.min_cost:.2f}.')
-    if a.worker and not a.check:
-        print('adder auto: --worker says who --check hands work to, so it needs --check COMMAND',
-              file=sys.stderr)
-        return 2
-    if a.shadow and (a.subagents or a.compact_sooner or a.pause_cold or a.check):
-        print('  --shadow changes nothing about how a session runs, and '
-              '--sonnet-subagents, --haiku-subagents, --compact-sooner, --pause-cold and '
-              '--check do.', file=sys.stderr)
-        return 2
-    if a.shadow and a.full:
-        print('  --shadow and --full are different answers to the same '
-              'question. --shadow refuses nothing.', file=sys.stderr)
+        thresholds = _tune_thresholds()
+    wrong = _conflict(a)
+    if wrong:
+        print(wrong, file=sys.stderr)
         return 2
     level = 'shadow' if a.shadow else ('full' if a.full else 'certain')
     p = (plan_off(user=a.user) if off else
@@ -1578,24 +1653,7 @@ def main(argv: list[str] | None = None) -> int:
     for d in done:
         print(f'  wrote  {d}')
     if not off:
-        # Learned now rather than on the first tool call: the model is what
-        # turns "this Bash call is probably big" from a guess into a
-        # measurement, and the first session after activation is as entitled to
-        # it as the tenth.
-        try:
-            from adder.core.shapes import refresh
-            m = refresh(force=True)
-            if m.calls:
-                print(f'  learned result sizes from {m.calls:,} local tool calls')
-            else:
-                # A fresh machine has no transcripts to learn from, and "learned
-                # from 0 calls" reads as a failure. It is not one: the shipped
-                # prior is what the guard uses until there is history, and the
-                # PreCompact hook re-learns without being asked.
-                print('  no local history yet — using the shipped size prior, '
-                      'and re-learning as you work')
-        except Exception:
-            print('  (could not learn result sizes; the shipped prior is in use)')
+        _learn_sizes()
         print('\n  Active in every new session. `adder auto status` for what it '
               'has saved.\n')
     else:

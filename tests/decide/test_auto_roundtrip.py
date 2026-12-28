@@ -216,12 +216,12 @@ class TestSonnetSubagents:
     def test_it_is_opt_in(self, home, tmp_path):
         path = self.settings(home)
         apply(plan(cwd=tmp_path, env={}))
-        assert json.loads(path.read_text())['env'] == {'NAME': 'Zoë'}
+        assert json.loads(path.read_text(encoding='utf-8'))['env'] == {'NAME': 'Zoë'}
 
     def test_on_then_off(self, home, tmp_path):
         path = self.settings(home)
         p = self.on(tmp_path)
-        assert json.loads(path.read_text())['env'] == {'NAME': 'Zoë', SUBAGENT_KEY: 'sonnet'}
+        assert json.loads(path.read_text(encoding='utf-8'))['env'] == {'NAME': 'Zoë', SUBAGENT_KEY: 'sonnet'}
         apply(plan_off(cwd=tmp_path))
         assert path.read_text(encoding='utf-8') == self.ORIGINAL
         assert RECORD not in json.loads(p.config_path.read_text())

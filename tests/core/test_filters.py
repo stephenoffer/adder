@@ -346,6 +346,8 @@ def test_a_half_hour_offset_keeps_the_unpriced_turn_on_its_day(monkeypatch, writ
 
     from adder.core.trace import load_sessions
 
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is POSIX-only")
     monkeypatch.setenv("TZ", "Asia/Kolkata")
     time.tzset()
     try:

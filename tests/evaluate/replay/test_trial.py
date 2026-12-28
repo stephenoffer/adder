@@ -4,6 +4,7 @@ spends money or writes anywhere without being asked."""
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -19,7 +20,7 @@ def _lay(root, files):
     for rel, text in files.items():
         p = root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text)
+        p.write_text(text, encoding="utf-8")
 
 
 def _suite(root):
@@ -196,7 +197,7 @@ class TestTheCheckedArm:
                 line = json.load(fh)["hooks"]["SubagentStop"][0]["hooks"][0]["command"]
             work = kw["cwd"]
             assert (work / ".claude" / "agents" / "checked-worker.md").is_file()
-            seen["check"] = worker_check.command_for(str(work), Path(line.split()[-1]))
+            seen["check"] = worker_check.command_for(str(work), Path(shlex.split(line)[-1]))
             return SimpleNamespace(stdout=json.dumps({"total_cost_usd": 0.1, "num_turns": 3}))
 
         monkeypatch.setattr(trial.subprocess, "run", run)

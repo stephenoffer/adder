@@ -107,7 +107,7 @@ class TestTheRefusal:
         agent.read()
         tool = "Bash" if agent.name == "codex" else "run_shell_command"
         out = agent.send(EVENTS[agent.name][0], tool_name=tool,
-                         tool_input={"command": f"cat {agent.file}"})
+                         tool_input={"command": f"cat '{agent.file}'"})
         assert _refused(out)
 
 
@@ -246,7 +246,7 @@ class TestPrintCheck:
 
         # Claude Code's own check, on another worker, is not this agent's.
         for where, check in ((isolated_home / ".claude", {"command": "exit 0", "worker": "sonnet"}),
-                             (dialect.check_file(agent).parent, "echo 1 failed; exit 1")):
+                             (dialect.check_file(agent).parent, "echo 1 failed&& exit 1")):
             where.mkdir(exist_ok=True)
             (where / "adder.json").write_text(json.dumps({"checks": {str(tmp_path.resolve()): check}}))
 

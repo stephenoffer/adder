@@ -474,7 +474,7 @@ class TestItWatchesWrites:
                                                         capsys, tmp_path):
         _wire(monkeypatch, remaining=300)
         f = tmp_path / "new.py"
-        f.write_text(("x" * 79 + "\n") * 500)
+        f.write_text(("x" * 79 + "\n") * 500, newline="\n")
         _run(guard, {"tool_name": "Write", "session_id": "s1",
                      "tool_input": {"file_path": str(f), "content": f.read_text()}},
              monkeypatch, capsys)

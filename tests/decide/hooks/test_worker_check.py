@@ -147,6 +147,7 @@ def test_a_check_registered_in_a_worktree_runs_there(project, tmp_path, relative
     tree = tmp_path / "tree"
     git(project, "worktree", "add", "-q", str(tree))
     if relative:                                 # as `worktree.useRelativePaths` writes them
+        (tree / ".git").unlink()                 # hidden on Windows, so not writable in place
         (tree / ".git").write_text("gitdir: ../repo/.git/worktrees/tree\n")
         (project / ".git/worktrees/tree/gitdir").write_text("../../../../tree/.git\n")
         assert stop(tree)                        # through the main checkout

@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from adder.core.shapes import SizeModel
+from adder.decide import guard
 from adder.decide.guard import (
     GUARDED,
     OBSERVED,
@@ -1385,7 +1386,27 @@ class TestParallelHooksDoNotLoseEachOthersState:
         save_state("s", st, p)
         assert load_state("s", p).fires == 1
 
-    def test_eight_processes_at_once(self, tmp_path):
+    @pytest.mark.parametrize("platform", ["win32", "linux"])
+    def test_only_windows_waits_for_a_file_in_use(self, monkeypatch, platform):
+        """There it is another hook for a moment; elsewhere it is a file we may not read."""
+        monkeypatch.setattr(guard.sys, "platform", platform)
+        tries = []
+
+        def act():
+            tries.append(1)
+            if len(tries) < 3:
+                raise PermissionError
+            return "read"
+
+        if platform == "win32":
+            assert guard._patiently(act) == "read"
+        else:
+            with pytest.raises(PermissionError):
+                guard._patiently(act)
+            assert len(tries) == 1
+
+    @pytest.mark.parametrize("again", range(3))              # it lost one only sometimes
+    def test_eight_processes_at_once(self, tmp_path, again):
         import subprocess
         import sys
 

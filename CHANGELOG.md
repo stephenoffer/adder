@@ -32,6 +32,8 @@ without a stated reason is a regression, not a change.
   there say `/c/Users/a.py`, or `C:\Users\a.py` in quotes, and neither matched Read's own path,
   so a repeat was neither reported nor refused. Of 103,144 real commands from a Mac, one is
   read differently: a quoted backslash is now part of the name.
+- **Hooks running at once on Windows could lose what the guard remembered.** Its lock did
+  nothing there, so a save could overwrite another's. Now they wait for each other.
 - **`adder auto off` left the skills behind on Windows**, because copying one changed its line
   endings and it no longer looked like adder's own.
 - **`adder auto off` left its hooks behind on Windows** when adder ran from a checkout: the
